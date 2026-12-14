@@ -27,6 +27,10 @@ Return or a click opens it. The pages visited are kept in
 | Ctrl+Tab, Ctrl+Page Down | Next tab |
 | Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
 | Ctrl+L | Go to the address field |
+| Ctrl+F | Find in the page |
+| F3, Ctrl+G | Next match; with Shift, the one before |
+| Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
+| Ctrl+0 | Zoom back to 100% |
 | Escape | Close the completions, then put the address back |
 | Ctrl+Q | Quit |
 
@@ -44,6 +48,19 @@ ask before you leave it, show as a dialog over the page. The page takes
 no input until you answer, but the tabs and toolbar still work, and the
 dialog waits on its tab while you look at another. Return answers OK;
 Escape cancels.
+
+The find bar along the foot of the window searches the page, ignoring
+case and going round the end, and counts the matches. Return goes to
+the next match, Shift+Return to the one before, and Escape closes the
+bar. Each tab keeps its own zoom level; the toolbar shows it when it
+is not 100%, and a click on it puts it back.
+
+A file the page cannot show, or a link that says to download, goes to
+your download directory (`XDG_DOWNLOAD_DIR`, else `~/Downloads`), under
+the name the server suggests, numbered when a file of that name exists.
+A bar along the foot lists downloads with their progress. Click one
+that finished to open it; its close box cancels one still going, and
+otherwise takes it off the bar.
 
 ## Building
 

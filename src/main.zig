@@ -4,13 +4,15 @@
 //! the window (src/platform.zig). The address field completes from the
 //! pages visited (src/history.zig). A page's context menu and <select>
 //! options are toolkit menus (src/menu.zig); its alert, confirm and
-//! prompt dialogs are drawn over it (src/script_dialog.zig).
+//! prompt dialogs are drawn over it (src/script_dialog.zig). Find in
+//! page and the downloads (src/downloads.zig) have bars along the foot.
 //!
 //!   waystep-browser [URL...]
 //!
 //! Ctrl+T opens a tab, Ctrl+W closes one, Ctrl+Tab and Ctrl+Page Down go
 //! to the next and Ctrl+Shift+Tab and Ctrl+Page Up to the one before.
-//! Ctrl+L goes to the address field, Ctrl+Q or closing the window quits.
+//! Ctrl+L goes to the address field, Ctrl+F finds in the page, Ctrl+=,
+//! Ctrl+- and Ctrl+0 zoom, and Ctrl+Q or closing the window quits.
 
 const std = @import("std");
 const c = @import("c");
@@ -29,6 +31,7 @@ const History = history_mod.History;
 const menu = @import("menu.zig");
 const script_dialog = @import("script_dialog.zig");
 const ScriptDialog = script_dialog.ScriptDialog;
+const Downloads = @import("downloads.zig").Downloads;
 
 const gpa = std.heap.c_allocator;
 
@@ -36,6 +39,45 @@ const address_id = Id.of("address", 0);
 /// The widest a tab grows.
 const tab_max_w = 220;
 const max_completions = 8;
+const find_id = Id.of("find", 0);
+/// The most matches find in page counts.
+const max_matches = 1000;
+/// The zoom levels Ctrl+= and Ctrl+- step through, as other browsers do.
+const zoom_steps = [_]f64{ 0.3, 0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.2, 1.33, 1.5, 1.7, 2, 2.4, 3 };
+
+/// The zoom level after `level`, one step up or down, held at the ends.
+fn zoomStep(level: f64, up: bool) f64 {
+    if (up) {
+        for (zoom_steps) |z| if (z > level + 0.001) return z;
+        return zoom_steps[zoom_steps.len - 1];
+    }
+    var i = zoom_steps.len;
+    while (i > 0) {
+        i -= 1;
+        if (zoom_steps[i] < level - 0.001) return zoom_steps[i];
+    }
+    return zoom_steps[0];
+}
+
+test zoomStep {
+    try std.testing.expectEqual(@as(f64, 1.1), zoomStep(1, true));
+    try std.testing.expectEqual(@as(f64, 0.9), zoomStep(1, false));
+    // Between steps: to the next one either way.
+    try std.testing.expectEqual(@as(f64, 1.2), zoomStep(1.15, true));
+    try std.testing.expectEqual(@as(f64, 1.1), zoomStep(1.15, false));
+    try std.testing.expectEqual(@as(f64, 3), zoomStep(3, true));
+    try std.testing.expectEqual(@as(f64, 0.3), zoomStep(0.3, false));
+}
+
+/// The find bar, along the foot of the window.
+const Find = struct {
+    open: bool = false,
+    field: ui.TextField,
+    /// What the last search of the page shown came to.
+    result: union(enum) { none, found: u32, not_found } = .none,
+};
+
+const Step = enum { fresh, next, previous };
 
 /// One web page in the window.
 const Tab = struct {
@@ -96,6 +138,8 @@ const App = struct {
     history: History,
     completion: Completion = .{},
     home: ?[]const u8,
+    find: Find,
+    downloads: Downloads = undefined,
     menus: menu.Menus,
     /// What the open menu is for: a page's context menu, whose items are
     /// held until one is chosen, or a <select>'s options.
@@ -140,6 +184,10 @@ const App = struct {
         connect(wv, "context-menu", &onContextMenu, t);
         connect(wv, "show-option-menu", &onShowOptionMenu, t);
         connect(wv, "script-dialog", &onScriptDialog, t);
+        connect(wv, "decide-policy", &onDecidePolicy, t);
+        const fc = c.webkit_web_view_get_find_controller(wv);
+        connect(fc, "counted-matches", &onCountedMatches, t);
+        connect(fc, "failed-to-find-text", &onFailedToFind, t);
         // A blank page still draws, so the tab is not left black. A
         // page's window loads what its opener asks for.
         if (related == null) c.webkit_web_view_load_uri(wv, if (uri) |u| u.ptr else "about:blank");
@@ -164,6 +212,10 @@ const App = struct {
         };
         app.platform.show(t.page);
         app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        // The find bar searches the page shown, and only it is lit.
+        for (app.tabs.items) |o| if (o != t) c.webkit_find_controller_search_finish(c.webkit_web_view_get_find_controller(o.web_view));
+        app.find.result = .none;
+        if (app.find.open) app.search(.fresh);
         app.address.setText(gpa, t.uri()) catch {};
         app.closeCompletion();
         app.updateTitle();
@@ -175,6 +227,7 @@ const App = struct {
         app.menus.close();
         const t = app.tabs.orderedRemove(i);
         _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
+        _ = c.g_signal_handlers_disconnect_matched(c.webkit_web_view_get_find_controller(t.web_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         if (t.dialog) |d| d.finish(false);
         t.page.destroy();
         c.g_object_unref(t.web_view);
@@ -284,6 +337,15 @@ const App = struct {
             };
             x += bw + 4;
         }
+        // The zoom level, when it is not 100%; a click puts it back.
+        const level = c.webkit_web_view_get_zoom_level(wv);
+        if (@abs(level - 1) > 0.001) {
+            var zb: [16]u8 = undefined;
+            const s = std.fmt.bufPrint(&zb, "{d}%", .{@as(i64, @intFromFloat(@round(level * 100)))}) catch "";
+            const bw = u.buttonWidth(s, 50);
+            if (u.button(Id.of("zoom", 0), .{ .x = x, .y = y, .w = bw, .h = bh }, s, .{})) app.zoom(.reset);
+            x += bw + 4;
+        }
         const fh = u.theme.metrics.field_height;
         const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = w - x - 4, .h = fh };
         app.address_rect = field;
@@ -300,7 +362,13 @@ const App = struct {
         const co = &app.completion;
         co.row_h = u.theme.metrics.row_height;
         co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
-        app.platform.place(.{ .x = 0, .y = app.barHeight(), .w = w, .h = app.win.height - app.barHeight() });
+        // The page, then the find bar and the downloads along the foot.
+        const dl_h = app.downloads.height(u);
+        const find_h = if (app.find.open) bh + 8 else 0;
+        const page_h = @max(0, app.win.height - app.barHeight() - find_h - dl_h);
+        app.platform.place(.{ .x = 0, .y = app.barHeight(), .w = w, .h = page_h });
+        if (app.find.open) try app.findBar(.{ .x = 0, .y = app.barHeight() + page_h, .w = w, .h = find_h });
+        if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = w, .h = dl_h });
 
         if (app.tab().dialog) |d| {
             const r = d.bounds(u, app.platform.rect);
@@ -316,6 +384,114 @@ const App = struct {
                 .cancel => app.answer(false),
             }
         }
+    }
+
+    /// The find bar in `r`: the text to find, Previous and Next, how many
+    /// matches there are, and Close.
+    fn findBar(app: *App, r: Rect) !void {
+        const u = &app.ui;
+        const pal = &u.theme.palette;
+        const f = u.theme.fonts.normal;
+        const bh = u.theme.metrics.button_height;
+        const fh = u.theme.metrics.field_height;
+        u.fill(r, pal.gray);
+        u.fill(.{ .x = r.x, .y = r.y, .w = r.w, .h = 1 }, pal.outline);
+        const y = r.y + 4;
+        var x = r.x + 4;
+        const fw = std.math.clamp(r.w - 420, 80, 260);
+        // Shift+Return finds the one before.
+        const shift = u.event == .key and u.event.key.mods.shift;
+        switch (try u.textField(find_id, &app.find.field, .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = fw, .h = fh }, .{ .placeholder = "Find in page" })) {
+            .submitted => app.search(if (shift) .previous else .next),
+            .edited => app.search(.fresh),
+            .none => {},
+        }
+        x += fw + 4;
+        const any = app.find.field.text.items.len > 0;
+        inline for (.{ .{ "Previous", Step.previous }, .{ "Next", Step.next } }) |b| {
+            const bw = u.buttonWidth(b[0], 60);
+            if (u.button(Id.of(b[0], 1), .{ .x = x, .y = y, .w = bw, .h = bh }, b[0], .{ .enabled = any })) app.search(b[1]);
+            x += bw + 4;
+        }
+        const close_w = u.buttonWidth("Close", 60);
+        var buf: [64]u8 = undefined;
+        const status: []const u8 = switch (app.find.result) {
+            .none => "",
+            .not_found => "Not found",
+            .found => |n| if (n == 1) "1 match" else if (n > max_matches) "More than 1000 matches" else std.fmt.bufPrint(&buf, "{d} matches", .{n}) catch "",
+        };
+        var fit_buf: [256]u8 = undefined;
+        u.text(f, x + 8, y + @divTrunc(bh - @as(i32, @intCast(f.height)), 2), pal.black, ui.fit(f, status, r.x + r.w - close_w - 16 - x, &fit_buf));
+        if (u.button(Id.of("find-close", 0), .{ .x = r.x + r.w - 4 - close_w, .y = y, .w = close_w, .h = bh }, "Close", .{})) app.closeFind();
+    }
+
+    /// Shows the find bar with its text chosen, ready to type over.
+    fn openFind(app: *App) void {
+        app.find.open = true;
+        app.ui.focus = find_id;
+        app.find.field.select(0, app.find.field.text.items.len);
+        app.closeCompletion();
+        app.platform.focus(false);
+        app.search(.fresh);
+        app.win.redraw();
+    }
+
+    fn closeFind(app: *App) void {
+        app.find.open = false;
+        app.find.result = .none;
+        c.webkit_find_controller_search_finish(c.webkit_web_view_get_find_controller(app.tab().web_view));
+        if (app.ui.focus == find_id) app.ui.focus = null;
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
+    /// F3 and Ctrl+G: the next match, or the one before; the bar opens
+    /// when it is closed.
+    fn findStep(app: *App, back: bool) void {
+        if (!app.find.open) return app.openFind();
+        app.search(if (back) .previous else .next);
+    }
+
+    /// Searches the page shown for the find bar's text, ignoring case and
+    /// round the end: afresh, which lights every match and counts them,
+    /// or on to the next or the one before.
+    fn search(app: *App, step: Step) void {
+        const fc = c.webkit_web_view_get_find_controller(app.tab().web_view);
+        const s = app.find.field.text.items;
+        app.win.redraw();
+        if (s.len == 0) {
+            c.webkit_find_controller_search_finish(fc);
+            app.find.result = .none;
+            return;
+        }
+        if (step != .fresh) {
+            // The page's search is for other text, or was finished.
+            const cur = c.webkit_find_controller_get_search_text(fc);
+            if (cur == null or !std.mem.eql(u8, std.mem.span(cur), s)) return app.search(.fresh);
+        }
+        switch (step) {
+            .fresh => {
+                const z = gpa.dupeSentinel(u8, s, 0) catch return;
+                defer gpa.free(z);
+                const opts: u32 = @intCast(c.WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | c.WEBKIT_FIND_OPTIONS_WRAP_AROUND);
+                c.webkit_find_controller_search(fc, z.ptr, opts, max_matches);
+                c.webkit_find_controller_count_matches(fc, z.ptr, opts, max_matches);
+            },
+            .next => c.webkit_find_controller_search_next(fc),
+            .previous => c.webkit_find_controller_search_previous(fc),
+        }
+    }
+
+    /// Zooms the page shown a step in or out, or back to 100%.
+    fn zoom(app: *App, how: enum { in, out, reset }) void {
+        const wv = app.tab().web_view;
+        const level = c.webkit_web_view_get_zoom_level(wv);
+        c.webkit_web_view_set_zoom_level(wv, switch (how) {
+            .in => zoomStep(level, true),
+            .out => zoomStep(level, false),
+            .reset => 1,
+        });
+        app.win.redraw();
     }
 
     /// The row of tabs along the top, `strip` high, and the button that
@@ -439,6 +615,7 @@ const App = struct {
         const co = &app.completion;
         switch (ev) {
             .key => |k| {
+                if (k.sym == c.XKB_KEY_F3) return app.findStep(k.mods.shift);
                 if (k.mods.ctrl and !k.mods.alt) switch (k.sym) {
                     c.XKB_KEY_q => return app.disp.quit(),
                     c.XKB_KEY_l => {
@@ -449,6 +626,11 @@ const App = struct {
                         return;
                     },
                     c.XKB_KEY_t => return app.openBlank(),
+                    c.XKB_KEY_f => return app.openFind(),
+                    c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
+                    c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
+                    c.XKB_KEY_minus, c.XKB_KEY_KP_Subtract => return app.zoom(.out),
+                    c.XKB_KEY_0, c.XKB_KEY_KP_0 => return app.zoom(.reset),
                     c.XKB_KEY_w => return app.closeTab(app.current),
                     c.XKB_KEY_Tab, c.XKB_KEY_Page_Down => return app.cycle(1),
                     c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return app.cycle(-1),
@@ -456,6 +638,7 @@ const App = struct {
                 };
                 // The menus over the window have no keyboard of their own.
                 if (app.menus.key(k.sym)) return;
+                if (u.focus == find_id and k.sym == c.XKB_KEY_Escape) return app.closeFind();
                 if (app.pageHasKeyboard()) {
                     _ = app.platform.input(ev);
                     return;
@@ -552,6 +735,11 @@ const App = struct {
         const app: *App = @ptrCast(@alignCast(ctx));
         if (ev == .key_release and !app.pageHasKeyboard()) return;
         if (ev == .axis and app.tab().dialog != null) return;
+        // Ctrl and the wheel zoom the page.
+        if (ev == .axis and app.disp.mods.ctrl and app.platform.owns(ev.axis.x, ev.axis.y)) {
+            if (ev.axis.notches_y != 0) app.zoom(if (ev.axis.notches_y < 0) .in else .out);
+            return;
+        }
         if (ev == .axis and app.completion.open and app.completion.rect.contains(.{ .x = ev.axis.x, .y = ev.axis.y })) return;
         app.platform.precise(ev);
     }
@@ -744,6 +932,37 @@ const App = struct {
         return 1;
     }
 
+    /// What the page cannot show, such as an archive, is downloaded
+    /// rather than dropped; WebKit already downloads attachments.
+    fn onDecidePolicy(_: *c.WebKitWebView, d: *c.WebKitPolicyDecision, kind: c.WebKitPolicyDecisionType, _: *Tab) callconv(.c) c.gboolean {
+        if (kind != c.WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return 0;
+        const rd: *c.WebKitResponsePolicyDecision = @ptrCast(d);
+        if (c.webkit_response_policy_decision_is_main_frame_main_resource(rd) == 0) return 0;
+        if (c.webkit_response_policy_decision_is_mime_type_supported(rd) != 0) return 0;
+        // No Content leaves the page as it is.
+        if (c.webkit_uri_response_get_status_code(c.webkit_response_policy_decision_get_response(rd)) == 204) return 0;
+        c.webkit_policy_decision_download(d);
+        return 1;
+    }
+
+    fn onDownloadStarted(_: *c.WebKitNetworkSession, dl: *c.WebKitDownload, app: *App) callconv(.c) void {
+        app.downloads.add(dl);
+    }
+
+    fn onCountedMatches(_: *c.WebKitFindController, n: c.guint, t: *Tab) callconv(.c) void {
+        const app = t.app;
+        if (app.tab() != t or !app.find.open) return;
+        app.find.result = if (n == 0) .not_found else .{ .found = n };
+        app.win.redraw();
+    }
+
+    fn onFailedToFind(_: *c.WebKitFindController, t: *Tab) callconv(.c) void {
+        const app = t.app;
+        if (app.tab() != t or !app.find.open) return;
+        app.find.result = .not_found;
+        app.win.redraw();
+    }
+
     /// Answers the shown tab's dialog.
     fn answer(app: *App, ok: bool) void {
         const t = app.tab();
@@ -801,6 +1020,7 @@ pub fn main(init: std.process.Init) !void {
         .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
         .history = History.load(gpa, historyPath(init.environ_map)),
         .home = home,
+        .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
         .menus = undefined,
     };
     app.disp = try client.Display.connect();
@@ -815,6 +1035,8 @@ pub fn main(init: std.process.Init) !void {
         .close = App.onWindowClose,
     }, "Web Browser", "waystep-browser", 1024, 768);
     app.win.setMinSize(320, 240);
+    app.downloads = .{ .win = app.win };
+    connect(c.webkit_network_session_get_default(), "download-started", &App.onDownloadStarted, app);
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
 
@@ -838,4 +1060,5 @@ test {
     _ = @import("history.zig");
     _ = @import("menu.zig");
     _ = @import("script_dialog.zig");
+    _ = @import("downloads.zig");
 }
