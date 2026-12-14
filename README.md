@@ -60,6 +60,10 @@ the next match, Shift+Return to the one before, and Escape closes the
 bar. Each tab keeps its own zoom level; the toolbar shows it when it
 is not 100%, and a click on it puts it back.
 
+When a page's web process crashes or runs out of memory, its tab says
+so in place of the page, keeping the page's title and address, and the
+other tabs carry on. Reload, or Return, starts the page again.
+
 A file the page cannot show, or a link that says to download, goes to
 your download directory (`XDG_DOWNLOAD_DIR`, else `~/Downloads`), under
 the name the server suggests, numbered when a file of that name exists.

@@ -6,6 +6,7 @@
 //! options are toolkit menus (src/menu.zig); its alert, confirm and
 //! prompt dialogs are drawn over it (src/script_dialog.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
+//! A tab whose page crashed offers to reload it (src/crash_page.zig).
 //!
 //!   waystep-browser [URL...]
 //!
@@ -34,6 +35,7 @@ const script_dialog = @import("script_dialog.zig");
 const ScriptDialog = script_dialog.ScriptDialog;
 const Downloads = @import("downloads.zig").Downloads;
 const Bookmarks = @import("bookmarks.zig").Bookmarks;
+const crash_page = @import("crash_page.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -88,9 +90,31 @@ const Tab = struct {
     page: *Page,
     /// The page's alert, confirm or prompt waiting for an answer.
     dialog: ?*ScriptDialog = null,
+    /// Why the page's web process ended, until the page loads again,
+    /// and the address and title it had: WebKit forgets them.
+    crashed: ?struct {
+        reason: c.WebKitWebProcessTerminationReason,
+        uri: []u8,
+        title: []u8,
+    } = null,
+
+    /// Whether the page is kept from input: it waits for its dialog's
+    /// answer, or its process is gone.
+    fn blocked(t: *const Tab) bool {
+        return t.dialog != null or t.crashed != null;
+    }
+
+    /// The page is loading again, in a new process.
+    fn recovered(t: *Tab) void {
+        const k = t.crashed orelse return;
+        t.crashed = null;
+        gpa.free(k.uri);
+        gpa.free(k.title);
+    }
 
     /// What its tab and the window are called.
     fn title(t: *const Tab) []const u8 {
+        if (t.crashed) |k| return k.title;
         const s = c.webkit_web_view_get_title(t.web_view);
         if (s != null and s[0] != 0) return std.mem.span(s);
         const u = c.webkit_web_view_get_uri(t.web_view);
@@ -100,6 +124,7 @@ const Tab = struct {
 
     /// Its address as the field shows it: empty for a blank page.
     fn uri(t: *const Tab) []const u8 {
+        if (t.crashed) |k| return k.uri;
         const u = c.webkit_web_view_get_uri(t.web_view);
         if (u == null or std.mem.eql(u8, std.mem.span(u), "about:blank")) return "";
         return std.mem.span(u);
@@ -191,6 +216,7 @@ const App = struct {
         connect(wv, "show-option-menu", &onShowOptionMenu, t);
         connect(wv, "script-dialog", &onScriptDialog, t);
         connect(wv, "decide-policy", &onDecidePolicy, t);
+        connect(wv, "web-process-terminated", &onWebProcessTerminated, t);
         const fc = c.webkit_web_view_get_find_controller(wv);
         connect(fc, "counted-matches", &onCountedMatches, t);
         connect(fc, "failed-to-find-text", &onFailedToFind, t);
@@ -235,6 +261,7 @@ const App = struct {
         _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         _ = c.g_signal_handlers_disconnect_matched(c.webkit_web_view_get_find_controller(t.web_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         if (t.dialog) |d| d.finish(false);
+        t.recovered();
         t.page.destroy();
         c.g_object_unref(t.web_view);
         gpa.destroy(t);
@@ -295,7 +322,7 @@ const App = struct {
     /// Keys go to the page unless a toolbar control has the keyboard or
     /// the page waits for its dialog's answer.
     fn pageHasKeyboard(app: *const App) bool {
-        return app.ui.focus == null and (app.tabs.items.len == 0 or app.tab().dialog == null);
+        return app.ui.focus == null and (app.tabs.items.len == 0 or !app.tab().blocked());
     }
 
     // ---- laying out ----
@@ -387,6 +414,15 @@ const App = struct {
         if (app.find.open) try app.findBar(.{ .x = 0, .y = app.barHeight() + page_h, .w = w, .h = find_h });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = w, .h = dl_h });
 
+        if (app.tab().crashed) |k| {
+            // Over the page, which is flushed first as under a dialog.
+            const r = app.platform.rect;
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            if (crash_page.pass(u, r, k.reason, k.uri)) c.webkit_web_view_reload(app.tab().web_view);
+        }
         if (app.tab().dialog) |d| {
             const r = d.bounds(u, app.platform.rect);
             // On a scaled output the window's text is drawn when it is
@@ -732,7 +768,7 @@ const App = struct {
                     if (co.rowAt(p.x, p.y)) |i| app.choose(i);
                     return;
                 }
-                if (app.tab().dialog == null and app.platform.owns(p.x, p.y)) {
+                if (!app.tab().blocked() and app.platform.owns(p.x, p.y)) {
                     // A click on the page gives it the keyboard.
                     if (u.focus != null) {
                         u.focus = null;
@@ -750,7 +786,7 @@ const App = struct {
         // While its dialog shows, the page sees only the release of a
         // button pressed on it before.
         const page_held = if (app.platform.active) |pg| pg.held != 0 else false;
-        const to_page = app.tab().dialog == null or (ev == .release and page_held);
+        const to_page = !app.tab().blocked() or (ev == .release and page_held);
         if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
             return;
@@ -782,7 +818,7 @@ const App = struct {
     fn precise(ctx: *anyopaque, ev: client.Precise) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         if (ev == .key_release and !app.pageHasKeyboard()) return;
-        if (ev == .axis and app.tab().dialog != null) return;
+        if (ev == .axis and app.tab().blocked()) return;
         // Ctrl and the wheel zoom the page.
         if (ev == .axis and app.disp.mods.ctrl and app.platform.owns(ev.axis.x, ev.axis.y)) {
             if (ev.axis.notches_y != 0) app.zoom(if (ev.axis.notches_y < 0) .in else .out);
@@ -819,6 +855,11 @@ const App = struct {
     fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
         const app = t.app;
         app.win.redraw();
+        // A new process took up the page.
+        if (event == c.WEBKIT_LOAD_STARTED and t.crashed != null) {
+            t.recovered();
+            if (app.tab() == t) app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        }
         if (event != c.WEBKIT_LOAD_COMMITTED) return;
         const u = std.mem.span(c.webkit_web_view_get_uri(wv) orelse return);
         for ([_][]const u8{ "http:", "https:", "file:" }) |scheme| {
@@ -1017,6 +1058,35 @@ const App = struct {
         app.win.redraw();
     }
 
+    /// The page's web process ended: it crashed or ran out of memory.
+    /// The tab says so until the page is loaded again.
+    fn onWebProcessTerminated(_: *c.WebKitWebView, reason: c.WebKitWebProcessTerminationReason, t: *Tab) callconv(.c) void {
+        const app = t.app;
+        std.log.warn("the web process for {s} ended ({s})", .{ t.uri(), if (reason == c.WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) "out of memory" else "crashed" });
+        if (t.crashed == null) {
+            const u = gpa.dupe(u8, t.uri()) catch return;
+            const ti = gpa.dupe(u8, t.title()) catch {
+                gpa.free(u);
+                return;
+            };
+            t.crashed = .{ .reason = reason, .uri = u, .title = ti };
+        }
+        // Nothing is left to answer.
+        if (t.dialog) |d| {
+            t.dialog = null;
+            if (app.tab() == t and app.ui.focus == script_dialog.field_id) app.ui.focus = null;
+            d.finish(false);
+        }
+        if (app.tab() == t) {
+            app.menus.close();
+            _ = app.platform.input(.leave);
+            app.platform.focus(false);
+            if (app.ui.focus != address_id) app.address.setText(gpa, t.uri()) catch {};
+            app.updateTitle();
+        }
+        app.win.redraw();
+    }
+
     /// Answers the shown tab's dialog.
     fn answer(app: *App, ok: bool) void {
         const t = app.tab();
@@ -1117,4 +1187,5 @@ test {
     _ = @import("script_dialog.zig");
     _ = @import("downloads.zig");
     _ = @import("bookmarks.zig");
+    _ = @import("crash_page.zig");
 }
