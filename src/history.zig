@@ -85,29 +85,13 @@ pub const History = struct {
         h.save();
     }
 
-    /// Writes the file whole, through a temporary file, so a crash
-    /// leaves the old one.
+    /// Writes the file whole (see `writeFile`).
     pub fn save(h: *const History) void {
         const p = h.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(h.gpa);
         for (h.entries.items) |e| buf.print(h.gpa, "{d}\t{d}\t{s}\t{s}\n", .{ e.visits, e.last, e.uri, e.title }) catch return;
-        const tmp = std.fmt.allocPrintSentinel(h.gpa, "{s}.new", .{p}, 0) catch return;
-        defer h.gpa.free(tmp);
-        const fd = c.open(tmp.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
-        if (fd < 0) return;
-        var rest: []const u8 = buf.items;
-        while (rest.len > 0) {
-            const n = c.write(fd, rest.ptr, rest.len);
-            if (n <= 0) {
-                _ = c.close(fd);
-                _ = c.unlink(tmp.ptr);
-                return;
-            }
-            rest = rest[@intCast(n)..];
-        }
-        _ = c.close(fd);
-        _ = c.rename(tmp.ptr, p.ptr);
+        writeFile(h.gpa, p, buf.items);
     }
 
     /// The entries matching what was typed, best first, into `out`. Each
@@ -159,7 +143,29 @@ fn frecency(e: Entry, now: i64) f64 {
     return @as(f64, @floatFromInt(e.visits)) * weight;
 }
 
-fn readFile(gpa: Allocator, path: [:0]const u8) ?[]u8 {
+/// Writes `path` whole, through a temporary file, so a crash leaves the
+/// old one.
+pub fn writeFile(gpa: Allocator, path: [:0]const u8, data: []const u8) void {
+    const tmp = std.fmt.allocPrintSentinel(gpa, "{s}.new", .{path}, 0) catch return;
+    defer gpa.free(tmp);
+    const fd = c.open(tmp.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+    if (fd < 0) return;
+    var rest = data;
+    while (rest.len > 0) {
+        const n = c.write(fd, rest.ptr, rest.len);
+        if (n <= 0) {
+            _ = c.close(fd);
+            _ = c.unlink(tmp.ptr);
+            return;
+        }
+        rest = rest[@intCast(n)..];
+    }
+    _ = c.close(fd);
+    _ = c.rename(tmp.ptr, path.ptr);
+}
+
+/// `path`'s contents, or null when it cannot be read.
+pub fn readFile(gpa: Allocator, path: [:0]const u8) ?[]u8 {
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
     if (fd < 0) return null;
     defer _ = c.close(fd);

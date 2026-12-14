@@ -92,6 +92,10 @@ pub fn build(b: *std.Build) void {
     mod.addCSourceFile(.{ .file = b.path("src/wpe_platform.c"), .flags = &.{ "-Wall", "-Wextra" } });
     const exe = b.addExecutable(.{ .name = "waystep-browser", .root_module = mod });
     b.installArtifact(exe);
+    // The desktop file, so menus list the browser and it can be made the
+    // default for web pages.
+    const datadir = b.option([]const u8, "datadir", "Data directory, relative to the prefix (default: share)") orelse "share";
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("data/waystep-browser.desktop"), .{ .custom = datadir }, "applications/waystep-browser.desktop").step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addPassthruArgs();

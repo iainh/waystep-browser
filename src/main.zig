@@ -11,7 +11,8 @@
 //!
 //! Ctrl+T opens a tab, Ctrl+W closes one, Ctrl+Tab and Ctrl+Page Down go
 //! to the next and Ctrl+Shift+Tab and Ctrl+Page Up to the one before.
-//! Ctrl+L goes to the address field, Ctrl+F finds in the page, Ctrl+=,
+//! Ctrl+L goes to the address field, Ctrl+D bookmarks the page (the
+//! Bookmarks menu lists them, src/bookmarks.zig), Ctrl+F finds in it, Ctrl+=,
 //! Ctrl+- and Ctrl+0 zoom, and Ctrl+Q or closing the window quits.
 
 const std = @import("std");
@@ -32,6 +33,7 @@ const menu = @import("menu.zig");
 const script_dialog = @import("script_dialog.zig");
 const ScriptDialog = script_dialog.ScriptDialog;
 const Downloads = @import("downloads.zig").Downloads;
+const Bookmarks = @import("bookmarks.zig").Bookmarks;
 
 const gpa = std.heap.c_allocator;
 
@@ -136,6 +138,7 @@ const App = struct {
     address: ui.TextField,
     address_rect: Rect = .{},
     history: History,
+    bookmarks: Bookmarks,
     completion: Completion = .{},
     home: ?[]const u8,
     find: Find,
@@ -147,6 +150,9 @@ const App = struct {
         none,
         context: std.ArrayList(*c.WebKitContextMenuItem),
         option: *c.WebKitOptionMenu,
+        /// The Bookmarks menu: entry 0 bookmarks the page, the rest
+        /// are the bookmarks.
+        bookmarks,
     } = .none,
     /// While a pass paints: its paint, and a script dialog's rectangle
     /// once the window under it is flushed.
@@ -337,6 +343,17 @@ const App = struct {
             };
             x += bw + 4;
         }
+        // Bookmarks, a menu that opens on the press, as menus do.
+        {
+            const bw = u.buttonWidth("Bookmarks", 60);
+            const r: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
+            if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
+                u.event = .none;
+                app.openBookmarks(r);
+            }
+            _ = u.button(Id.of("bookmarks", 0), r, "Bookmarks", .{});
+            x += bw + 4;
+        }
         // The zoom level, when it is not 100%; a click puts it back.
         const level = c.webkit_web_view_get_zoom_level(wv);
         if (@abs(level - 1) > 0.001) {
@@ -480,6 +497,36 @@ const App = struct {
             .next => c.webkit_find_controller_search_next(fc),
             .previous => c.webkit_find_controller_search_previous(fc),
         }
+    }
+
+    /// The Bookmarks menu, below `under`: an entry that bookmarks the page
+    /// shown, checked when it is, then the bookmarks.
+    fn openBookmarks(app: *App, under: Rect) void {
+        app.menus.close();
+        const a = app.menus.alloc();
+        const list = app.bookmarks.items.items;
+        const items = a.alloc(menu.Item, 2 + @max(list.len, 1)) catch return;
+        const uri = app.tab().uri();
+        items[0] = .{ .label = "Bookmark This Page", .id = 0, .enabled = uri.len > 0, .check = app.bookmarks.find(uri) != null };
+        items[1] = .{ .separator = true };
+        if (list.len == 0) items[2] = .{ .label = "No bookmarks", .enabled = false };
+        const f = app.ui.theme.fonts.normal;
+        for (list, 0..) |b, i| {
+            // Long titles fit a menu of a sensible width.
+            const buf = a.create([256]u8) catch return;
+            items[2 + i] = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = 1 + i };
+        }
+        app.menu_for = .bookmarks;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// Ctrl+D: bookmarks the page shown, or removes its bookmark.
+    fn toggleBookmark(app: *App) void {
+        const t = app.tab();
+        const uri = t.uri();
+        if (uri.len == 0) return;
+        _ = app.bookmarks.toggle(uri, t.title());
+        app.win.redraw();
     }
 
     /// Zooms the page shown a step in or out, or back to 100%.
@@ -627,6 +674,7 @@ const App = struct {
                     },
                     c.XKB_KEY_t => return app.openBlank(),
                     c.XKB_KEY_f => return app.openFind(),
+                    c.XKB_KEY_d => return app.toggleBookmark(),
                     c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
                     c.XKB_KEY_minus, c.XKB_KEY_KP_Subtract => return app.zoom(.out),
@@ -912,6 +960,12 @@ const App = struct {
                 c.webkit_option_menu_close(om);
                 c.g_object_unref(om);
             },
+            .bookmarks => if (chosen) |i| {
+                if (i == 0) return app.toggleBookmark();
+                const z = gpa.dupeSentinel(u8, app.bookmarks.items.items[i - 1].uri, 0) catch return;
+                defer gpa.free(z);
+                app.loadUri(z);
+            },
         }
     }
 
@@ -984,13 +1038,13 @@ fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: ?*an
     _ = c.g_signal_connect_data(instance, signal.ptr, @ptrCast(handler), data, null, 0);
 }
 
-/// The history file, its directory made: in $XDG_DATA_HOME, else
-/// ~/.local/share.
-fn historyPath(env: *const std.process.Environ.Map) ?[:0]u8 {
+/// The browser's file `name`, its directory made: in $XDG_DATA_HOME,
+/// else ~/.local/share.
+fn dataPath(env: *const std.process.Environ.Map, name: []const u8) ?[:0]u8 {
     const dir = if (env.get("XDG_DATA_HOME")) |d| (if (d.len > 0 and d[0] == '/') gpa.dupe(u8, d) catch return null else null) else null;
     const base = dir orelse std.fmt.allocPrint(gpa, "{s}/.local/share", .{env.get("HOME") orelse return null}) catch return null;
     defer gpa.free(base);
-    const path = std.fmt.allocPrintSentinel(gpa, "{s}/waystep-browser/history", .{base}, 0) catch return null;
+    const path = std.fmt.allocPrintSentinel(gpa, "{s}/waystep-browser/{s}", .{ base, name }, 0) catch return null;
     // Each directory on the way, as mkdir -p.
     var i: usize = 1;
     const last = std.mem.lastIndexOfScalar(u8, path, '/').?;
@@ -1018,7 +1072,8 @@ pub fn main(init: std.process.Init) !void {
         .ui = u,
         .lib = lib,
         .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
-        .history = History.load(gpa, historyPath(init.environ_map)),
+        .history = History.load(gpa, dataPath(init.environ_map, "history")),
+        .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
         .home = home,
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
         .menus = undefined,
@@ -1061,4 +1116,5 @@ test {
     _ = @import("menu.zig");
     _ = @import("script_dialog.zig");
     _ = @import("downloads.zig");
+    _ = @import("bookmarks.zig");
 }

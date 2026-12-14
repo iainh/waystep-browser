@@ -27,12 +27,17 @@ Return or a click opens it. The pages visited are kept in
 | Ctrl+Tab, Ctrl+Page Down | Next tab |
 | Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
 | Ctrl+L | Go to the address field |
+| Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
 | Ctrl+0 | Zoom back to 100% |
 | Escape | Close the completions, then put the address back |
 | Ctrl+Q | Quit |
+
+The Bookmarks menu in the toolbar lists your bookmarks, and its first
+entry bookmarks the page shown, checked when it is bookmarked. They
+are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A middle click on a tab closes it, and a link that opens a new window
 opens a tab after its own.
@@ -71,6 +76,15 @@ from the extras overlay provides it.
 
 ```sh
 zig build -Doptimize=ReleaseSafe --prefix /usr/local install
+```
+
+This installs `waystep-browser.desktop` in `share/applications` too
+(`-Ddatadir` changes `share`), so menus list the browser. To make it
+the browser that `waystep-default browser` and links in other programs
+open:
+
+```sh
+xdg-mime default waystep-browser.desktop x-scheme-handler/https x-scheme-handler/http text/html
 ```
 
 ## Checking it under WayStep
