@@ -33,6 +33,18 @@ Return or a click opens it. The pages visited are kept in
 A middle click on a tab closes it, and a link that opens a new window
 opens a tab after its own.
 
+A right click on a page shows WebKit's menu for what is under the
+pointer, such as a link's Open Link in New Window and Copy Link. A
+`<select>` lists its options below it, with option groups and the one
+chosen lit. Both are toolkit menus: Up, Down, Home, End and the page
+keys move through them, Return chooses and Escape closes.
+
+A page's `alert()`, `confirm()` and `prompt()`, and the question it may
+ask before you leave it, show as a dialog over the page. The page takes
+no input until you answer, but the tabs and toolbar still work, and the
+dialog waits on its tab while you look at another. Return answers OK;
+Escape cancels.
+
 ## Building
 
 It needs Zig 0.17.1, WayStep's source tree beside it (`../waystep`), and

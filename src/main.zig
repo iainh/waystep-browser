@@ -2,7 +2,9 @@
 //! of tabs and a toolbar with Back, Forward, Reload and an address field
 //! sit over the page shown, which WebKit renders into a surface below
 //! the window (src/platform.zig). The address field completes from the
-//! pages visited (src/history.zig).
+//! pages visited (src/history.zig). A page's context menu and <select>
+//! options are toolkit menus (src/menu.zig); its alert, confirm and
+//! prompt dialogs are drawn over it (src/script_dialog.zig).
 //!
 //!   waystep-browser [URL...]
 //!
@@ -24,6 +26,9 @@ const GLibLoop = @import("glib_loop.zig").GLibLoop;
 const url = @import("url.zig");
 const history_mod = @import("history.zig");
 const History = history_mod.History;
+const menu = @import("menu.zig");
+const script_dialog = @import("script_dialog.zig");
+const ScriptDialog = script_dialog.ScriptDialog;
 
 const gpa = std.heap.c_allocator;
 
@@ -37,6 +42,8 @@ const Tab = struct {
     app: *App,
     web_view: *c.WebKitWebView,
     page: *Page,
+    /// The page's alert, confirm or prompt waiting for an answer.
+    dialog: ?*ScriptDialog = null,
 
     /// What its tab and the window are called.
     fn title(t: *const Tab) []const u8 {
@@ -89,6 +96,18 @@ const App = struct {
     history: History,
     completion: Completion = .{},
     home: ?[]const u8,
+    menus: menu.Menus,
+    /// What the open menu is for: a page's context menu, whose items are
+    /// held until one is chosen, or a <select>'s options.
+    menu_for: union(enum) {
+        none,
+        context: std.ArrayList(*c.WebKitContextMenuItem),
+        option: *c.WebKitOptionMenu,
+    } = .none,
+    /// While a pass paints: its paint, and a script dialog's rectangle
+    /// once the window under it is flushed.
+    paint_to: ?*ui.Paint = null,
+    dialog_rect: ?Rect = null,
 
     fn tab(app: *const App) *Tab {
         return app.tabs.items[app.current];
@@ -118,6 +137,9 @@ const App = struct {
         connect(wv, "create", &onCreate, t);
         connect(wv, "ready-to-show", &onReadyToShow, t);
         connect(wv, "close", &onClose, t);
+        connect(wv, "context-menu", &onContextMenu, t);
+        connect(wv, "show-option-menu", &onShowOptionMenu, t);
+        connect(wv, "script-dialog", &onScriptDialog, t);
         // A blank page still draws, so the tab is not left black. A
         // page's window loads what its opener asks for.
         if (related == null) c.webkit_web_view_load_uri(wv, if (uri) |u| u.ptr else "about:blank");
@@ -134,6 +156,12 @@ const App = struct {
     fn select(app: *App, i: usize) void {
         app.current = i;
         const t = app.tab();
+        app.menus.close();
+        // A prompt the tab shows has the keyboard.
+        if (app.ui.focus == script_dialog.field_id) app.ui.focus = null;
+        if (t.dialog) |d| if (d.kind == c.WEBKIT_SCRIPT_DIALOG_PROMPT) {
+            app.ui.focus = script_dialog.field_id;
+        };
         app.platform.show(t.page);
         app.platform.focus(app.win.focused and app.pageHasKeyboard());
         app.address.setText(gpa, t.uri()) catch {};
@@ -144,8 +172,10 @@ const App = struct {
 
     /// Closes tab `i`, and the window with its last tab.
     fn closeTab(app: *App, i: usize) void {
+        app.menus.close();
         const t = app.tabs.orderedRemove(i);
         _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
+        if (t.dialog) |d| d.finish(false);
         t.page.destroy();
         c.g_object_unref(t.web_view);
         gpa.destroy(t);
@@ -177,7 +207,7 @@ const App = struct {
         app.address.setText(gpa, uri) catch {};
         app.closeCompletion();
         app.ui.focus = null;
-        app.platform.focus(app.win.focused);
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
     }
 
     /// Lists what the field's text completes to.
@@ -203,9 +233,10 @@ const App = struct {
         app.loadUri(z);
     }
 
-    /// Keys go to the page unless a toolbar control has the keyboard.
+    /// Keys go to the page unless a toolbar control has the keyboard or
+    /// the page waits for its dialog's answer.
     fn pageHasKeyboard(app: *const App) bool {
-        return app.ui.focus == null;
+        return app.ui.focus == null and (app.tabs.items.len == 0 or app.tab().dialog == null);
     }
 
     // ---- laying out ----
@@ -270,6 +301,21 @@ const App = struct {
         co.row_h = u.theme.metrics.row_height;
         co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
         app.platform.place(.{ .x = 0, .y = app.barHeight(), .w = w, .h = app.win.height - app.barHeight() });
+
+        if (app.tab().dialog) |d| {
+            const r = d.bounds(u, app.platform.rect);
+            // On a scaled output the window's text is drawn when it is
+            // flushed: the window goes first, or it would show through.
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            switch (try d.pass(u, r)) {
+                .none => {},
+                .ok => app.answer(true),
+                .cancel => app.answer(false),
+            }
+        }
     }
 
     /// The row of tabs along the top, `strip` high, and the button that
@@ -345,11 +391,14 @@ const App = struct {
 
     fn paint(ctx: *anyopaque, p: *ui.Paint) ?Rect {
         const app: *App = @ptrCast(@alignCast(ctx));
+        app.paint_to = p;
+        app.dialog_rect = null;
+        defer app.paint_to = null;
         app.ui.begin(.none, p.surface());
         app.pass() catch |e| std.log.err("drawing the window: {t}", .{e});
         app.ui.end();
         app.ui.changed = false;
-        return null;
+        return app.dialog_rect;
     }
 
     /// The completion list, over the page.
@@ -405,6 +454,8 @@ const App = struct {
                     c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return app.cycle(-1),
                     else => {},
                 };
+                // The menus over the window have no keyboard of their own.
+                if (app.menus.key(k.sym)) return;
                 if (app.pageHasKeyboard()) {
                     _ = app.platform.input(ev);
                     return;
@@ -450,7 +501,7 @@ const App = struct {
                     if (co.rowAt(p.x, p.y)) |i| app.choose(i);
                     return;
                 }
-                if (app.platform.owns(p.x, p.y)) {
+                if (app.tab().dialog == null and app.platform.owns(p.x, p.y)) {
                     // A click on the page gives it the keyboard.
                     if (u.focus != null) {
                         u.focus = null;
@@ -465,7 +516,11 @@ const App = struct {
             .scroll => |s| if (co.open and co.rect.contains(.{ .x = s.x, .y = s.y })) return,
             else => {},
         }
-        if (ev != .key and ev != .press and app.platform.input(ev)) {
+        // While its dialog shows, the page sees only the release of a
+        // button pressed on it before.
+        const page_held = if (app.platform.active) |pg| pg.held != 0 else false;
+        const to_page = app.tab().dialog == null or (ev == .release and page_held);
+        if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
             return;
         }
@@ -496,6 +551,7 @@ const App = struct {
     fn precise(ctx: *anyopaque, ev: client.Precise) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         if (ev == .key_release and !app.pageHasKeyboard()) return;
+        if (ev == .axis and app.tab().dialog != null) return;
         if (ev == .axis and app.completion.open and app.completion.rect.contains(.{ .x = ev.axis.x, .y = ev.axis.y })) return;
         app.platform.precise(ev);
     }
@@ -551,7 +607,159 @@ const App = struct {
         const app = t.app;
         if (app.indexOf(t)) |i| app.closeTab(i);
     }
+
+    /// The page's context menu, at the pointer. Its items are held, as
+    /// WebKit empties the menu once the signal is handled.
+    fn onContextMenu(_: *c.WebKitWebView, cm: *c.WebKitContextMenu, _: *c.WebKitHitTestResult, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        if (app.tab() != t or t.dialog != null) return 1;
+        app.menus.close();
+        var held: std.ArrayList(*c.WebKitContextMenuItem) = .empty;
+        const items = contextItems(app.menus.alloc(), cm, &held) catch {
+            for (held.items) |it| c.g_object_unref(it);
+            held.deinit(gpa);
+            return 1;
+        };
+        app.menu_for = .{ .context = held };
+        var x: c_int = 0;
+        var y: c_int = 0;
+        _ = c.webkit_context_menu_get_position(cm, &x, &y);
+        const r = app.platform.rect;
+        app.menus.open(app.win, .{ .anchor = .{ r.x + x, r.y + y, 1, 1 } }, items, 0, null, app.menuTarget());
+        return 1;
+    }
+
+    /// `cm`'s entries as the menus show them, each item held in `held`,
+    /// whose index is its id.
+    fn contextItems(a: std.mem.Allocator, cm: *c.WebKitContextMenu, held: *std.ArrayList(*c.WebKitContextMenuItem)) ![]menu.Item {
+        const items = try a.alloc(menu.Item, c.webkit_context_menu_get_n_items(cm));
+        for (items, 0..) |*m, i| {
+            const it = c.webkit_context_menu_get_item_at_position(cm, @intCast(i)) orelse return error.NoItem;
+            if (c.webkit_context_menu_item_is_separator(it) != 0) {
+                m.* = .{ .separator = true };
+                continue;
+            }
+            try held.append(gpa, @ptrCast(c.g_object_ref(it)));
+            m.* = .{ .label = try menu.withoutMnemonic(a, cText(c.webkit_context_menu_item_get_title(it))), .id = held.items.len - 1 };
+            if (c.webkit_context_menu_item_get_submenu(it)) |sub| {
+                m.sub = try contextItems(a, sub, held);
+            } else if (c.webkit_context_menu_item_get_gaction(it)) |action| {
+                m.enabled = c.g_action_get_enabled(action) != 0;
+                if (c.g_action_get_state(action)) |state| {
+                    defer c.g_variant_unref(state);
+                    if (c.g_variant_classify(state) == c.G_VARIANT_CLASS_BOOLEAN) m.check = c.g_variant_get_boolean(state) != 0;
+                }
+            }
+        }
+        return items;
+    }
+
+    /// A <select>'s options, under it, as wide as it is, the one chosen
+    /// lit.
+    fn onShowOptionMenu(_: *c.WebKitWebView, om: *c.WebKitOptionMenu, at: *c.WebKitRectangle, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        if (app.tab() != t or t.dialog != null) return 0;
+        app.menus.close();
+        const a = app.menus.alloc();
+        const items = a.alloc(menu.Item, c.webkit_option_menu_get_n_items(om)) catch return 0;
+        var selected: ?usize = null;
+        for (items, 0..) |*m, i| {
+            const it = c.webkit_option_menu_get_item(om, @intCast(i));
+            m.* = .{
+                .label = a.dupe(u8, cText(c.webkit_option_menu_item_get_label(it))) catch "",
+                .id = i,
+                .enabled = c.webkit_option_menu_item_is_enabled(it) != 0,
+                .group = c.webkit_option_menu_item_is_group_label(it) != 0,
+                .indent = c.webkit_option_menu_item_is_group_child(it) != 0,
+            };
+            if (selected == null and c.webkit_option_menu_item_is_selected(it) != 0) selected = i;
+        }
+        app.menu_for = .{ .option = @ptrCast(@alignCast(c.g_object_ref(om))) };
+        connect(om, "close", &onOptionMenuClose, app);
+        const r = app.platform.rect;
+        app.menus.open(app.win, .{ .anchor = .{ r.x + at.x, r.y + at.y + at.height, at.width, 1 } }, items, at.width, selected, app.menuTarget());
+        return 1;
+    }
+
+    /// WebKit closed the <select>'s options itself, as when the page
+    /// went away.
+    fn onOptionMenuClose(om: *c.WebKitOptionMenu, app: *App) callconv(.c) void {
+        if (app.menu_for != .option or app.menu_for.option != om) return;
+        app.menu_for = .none;
+        _ = c.g_signal_handlers_disconnect_matched(om, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, app);
+        c.g_object_unref(om);
+        app.menus.close();
+    }
+
+    fn menuTarget(app: *App) menu.Target {
+        return .{ .ctx = app, .choose = onMenuChoose, .dismissed = onMenuDismissed };
+    }
+
+    fn onMenuChoose(ctx: *anyopaque, id: usize) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.releaseMenu(id);
+    }
+
+    fn onMenuDismissed(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.releaseMenu(null);
+    }
+
+    /// Answers what the menus were for with entry `chosen`, or none, and
+    /// lets it go.
+    fn releaseMenu(app: *App, chosen: ?usize) void {
+        const was = app.menu_for;
+        app.menu_for = .none;
+        switch (was) {
+            .none => {},
+            .context => |held| {
+                var list = held;
+                if (chosen) |i| if (c.webkit_context_menu_item_get_gaction(list.items[i])) |action| c.g_action_activate(action, null);
+                for (list.items) |it| c.g_object_unref(it);
+                list.deinit(gpa);
+            },
+            .option => |om| {
+                _ = c.g_signal_handlers_disconnect_matched(om, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, app);
+                if (chosen) |i| c.webkit_option_menu_activate_item(om, @intCast(i));
+                c.webkit_option_menu_close(om);
+                c.g_object_unref(om);
+            },
+        }
+    }
+
+    /// The page's alert(), confirm() or prompt(), or its question before
+    /// leaving: shown over the page whenever its tab is.
+    fn onScriptDialog(_: *c.WebKitWebView, d: *c.WebKitScriptDialog, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        if (t.dialog != null) return 0;
+        t.dialog = ScriptDialog.create(d, t.uri(), &app.ui) catch return 0;
+        if (app.tab() == t) {
+            app.menus.close();
+            app.closeCompletion();
+            _ = app.platform.input(.leave);
+            app.ui.focus = if (t.dialog.?.kind == c.WEBKIT_SCRIPT_DIALOG_PROMPT) script_dialog.field_id else null;
+            app.platform.focus(false);
+        }
+        app.win.redraw();
+        return 1;
+    }
+
+    /// Answers the shown tab's dialog.
+    fn answer(app: *App, ok: bool) void {
+        const t = app.tab();
+        const d = t.dialog orelse return;
+        t.dialog = null;
+        if (app.ui.focus == script_dialog.field_id) app.ui.focus = null;
+        d.finish(ok);
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
 };
+
+/// A C string WebKit gave, empty when null.
+fn cText(s: [*c]const u8) []const u8 {
+    return if (s == null) "" else std.mem.span(s);
+}
 
 fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: ?*anyopaque) void {
     _ = c.g_signal_connect_data(instance, signal.ptr, @ptrCast(handler), data, null, 0);
@@ -593,8 +801,10 @@ pub fn main(init: std.process.Init) !void {
         .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
         .history = History.load(gpa, historyPath(init.environ_map)),
         .home = home,
+        .menus = undefined,
     };
     app.disp = try client.Display.connect();
+    app.menus = .init(app.disp, &app.ui.theme);
     app.win = try app.disp.window(.{
         .ctx = app,
         .paint = App.paint,
@@ -626,4 +836,6 @@ test {
     _ = @import("platform.zig");
     _ = @import("url.zig");
     _ = @import("history.zig");
+    _ = @import("menu.zig");
+    _ = @import("script_dialog.zig");
 }

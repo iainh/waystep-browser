@@ -148,6 +148,13 @@ pub const Platform = struct {
                 send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_MOVE, v, c.WPE_INPUT_SOURCE_MOUSE, now(), p.modifiers(), x, y, 0, 0), v);
             },
             .leave => {
+                // A pop-up took the pointer with buttons held, as the
+                // page's own menus do: their releases go to it, so the
+                // page is told they went up, or a link pressed stays
+                // :active.
+                for (1..6) |n| if (p.held & buttonMask(@intCast(n)) != 0) {
+                    send(c.wpe_event_pointer_button_new(c.WPE_EVENT_POINTER_UP, v, c.WPE_INPUT_SOURCE_MOUSE, now(), p.modifiers(), @intCast(n), -1, -1, 0), v);
+                };
                 p.held = 0;
                 p.leave();
                 return false;
