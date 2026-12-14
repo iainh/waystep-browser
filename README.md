@@ -3,16 +3,35 @@
 `waystep-browser` will be a web browser for WayStep, built on
 [WPE WebKit](https://wpewebkit.org) and drawn with WayStep's toolkit.
 
-For now it shows one web page in a toolkit window, under a toolbar with
-Back, Forward, Reload and an address field. WebKit renders the page into
-a surface below the window, through the browser's own WPEPlatform
-classes (`src/wpe_platform.c` and `src/platform.zig`).
+For now it shows web pages in tabs in a toolkit window, under a toolbar
+with Back, Forward, Reload and an address field. WebKit renders each
+page into a surface below the window, through the browser's own
+WPEPlatform classes (`src/wpe_platform.c` and `src/platform.zig`).
 
 ```sh
-waystep-browser [URL]
+waystep-browser [URL...]
 ```
 
-Ctrl+L goes to the address field. Ctrl+Q or closing the window quits.
+Each address given opens in a tab; with none, a blank tab waits for
+one. The address field takes a URL, a host name such as `example.org`,
+a file path, or words to search for with DuckDuckGo. As you type, it
+lists the pages you visited that match; Down and Up choose one, and
+Return or a click opens it. The pages visited are kept in
+`$XDG_DATA_HOME/waystep-browser/history` (`~/.local/share` when
+`XDG_DATA_HOME` is unset).
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+T | Open a tab |
+| Ctrl+W | Close the tab |
+| Ctrl+Tab, Ctrl+Page Down | Next tab |
+| Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
+| Ctrl+L | Go to the address field |
+| Escape | Close the completions, then put the address back |
+| Ctrl+Q | Quit |
+
+A middle click on a tab closes it, and a link that opens a new window
+opens a tab after its own.
 
 ## Building
 

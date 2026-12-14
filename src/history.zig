@@ -1,0 +1,252 @@
+//! The pages visited, kept in a file in the data directory, and the
+//! address field's completions from them.
+//!
+//! The file has one line a page: visits, last visit (Unix seconds), URI
+//! and title, separated by tabs.
+
+const std = @import("std");
+const c = @import("c");
+const Allocator = std.mem.Allocator;
+
+pub const Entry = struct {
+    uri: []u8,
+    title: []u8,
+    visits: u32,
+    /// The last visit, in Unix seconds.
+    last: i64,
+};
+
+pub const History = struct {
+    gpa: Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+    /// The file it is kept in, or null to keep it in memory only.
+    path: ?[:0]const u8 = null,
+
+    /// The history kept in `path`, empty when it cannot be read.
+    pub fn load(gpa: Allocator, path: ?[:0]const u8) History {
+        var h: History = .{ .gpa = gpa, .path = path };
+        const p = path orelse return h;
+        const data = readFile(gpa, p) orelse return h;
+        defer gpa.free(data);
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            var f = std.mem.splitScalar(u8, line, '\t');
+            const visits = std.fmt.parseInt(u32, f.next() orelse continue, 10) catch continue;
+            const last = std.fmt.parseInt(i64, f.next() orelse continue, 10) catch continue;
+            const uri = f.next() orelse continue;
+            if (uri.len == 0 or h.find(uri) != null) continue;
+            h.add(uri, f.rest(), visits, last) catch break;
+        }
+        return h;
+    }
+
+    pub fn deinit(h: *History) void {
+        for (h.entries.items) |e| {
+            h.gpa.free(e.uri);
+            h.gpa.free(e.title);
+        }
+        h.entries.deinit(h.gpa);
+    }
+
+    fn find(h: *const History, uri: []const u8) ?usize {
+        for (h.entries.items, 0..) |e, i| if (std.mem.eql(u8, e.uri, uri)) return i;
+        return null;
+    }
+
+    fn add(h: *History, uri: []const u8, title: []const u8, visits: u32, last: i64) Allocator.Error!void {
+        const u = try h.gpa.dupe(u8, uri);
+        errdefer h.gpa.free(u);
+        const t = try h.gpa.dupe(u8, title);
+        errdefer h.gpa.free(t);
+        try h.entries.append(h.gpa, .{ .uri = u, .title = t, .visits = visits, .last = last });
+    }
+
+    /// Records a visit to `uri` at `now`. Entries keep their indices.
+    pub fn visit(h: *History, uri: []const u8, now: i64) void {
+        if (h.find(uri)) |i| {
+            h.entries.items[i].visits +|= 1;
+            h.entries.items[i].last = now;
+        } else h.add(uri, "", 1, now) catch return;
+        h.save();
+    }
+
+    /// Names `uri`'s page, if it was visited.
+    pub fn setTitle(h: *History, uri: []const u8, title: []const u8) void {
+        const i = h.find(uri) orelse return;
+        const e = &h.entries.items[i];
+        if (std.mem.eql(u8, e.title, title)) return;
+        const t = h.gpa.dupe(u8, title) catch return;
+        // Tabs and line breaks would break the file's lines.
+        for (t) |*ch| if (ch.* == '\t' or ch.* == '\n' or ch.* == '\r') {
+            ch.* = ' ';
+        };
+        h.gpa.free(e.title);
+        e.title = t;
+        h.save();
+    }
+
+    /// Writes the file whole, through a temporary file, so a crash
+    /// leaves the old one.
+    pub fn save(h: *const History) void {
+        const p = h.path orelse return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(h.gpa);
+        for (h.entries.items) |e| buf.print(h.gpa, "{d}\t{d}\t{s}\t{s}\n", .{ e.visits, e.last, e.uri, e.title }) catch return;
+        const tmp = std.fmt.allocPrintSentinel(h.gpa, "{s}.new", .{p}, 0) catch return;
+        defer h.gpa.free(tmp);
+        const fd = c.open(tmp.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o600));
+        if (fd < 0) return;
+        var rest: []const u8 = buf.items;
+        while (rest.len > 0) {
+            const n = c.write(fd, rest.ptr, rest.len);
+            if (n <= 0) {
+                _ = c.close(fd);
+                _ = c.unlink(tmp.ptr);
+                return;
+            }
+            rest = rest[@intCast(n)..];
+        }
+        _ = c.close(fd);
+        _ = c.rename(tmp.ptr, p.ptr);
+    }
+
+    /// The entries matching what was typed, best first, into `out`. Each
+    /// word must be in an entry's URI or title, ignoring case; a URI
+    /// that starts with the text (past its scheme and "www.") ranks
+    /// first, then the pages visited most often and most lately.
+    pub fn complete(h: *const History, typed: []const u8, now: i64, out: []usize) []usize {
+        const q = std.mem.trim(u8, typed, " \t");
+        if (q.len == 0) return out[0..0];
+        var scores: [64]f64 = undefined;
+        const max = @min(out.len, scores.len);
+        var n: usize = 0;
+        entries: for (h.entries.items, 0..) |e, i| {
+            var words = std.mem.tokenizeAny(u8, q, " \t");
+            while (words.next()) |w| {
+                if (std.ascii.findIgnoreCase(e.uri, w) == null and std.ascii.findIgnoreCase(e.title, w) == null) continue :entries;
+            }
+            const prefix = std.ascii.startsWithIgnoreCase(bare(e.uri), q) or std.ascii.startsWithIgnoreCase(e.uri, q);
+            const score = frecency(e, now) + if (prefix) @as(f64, 1e9) else 0;
+            // Insert in order, dropping the worst when full.
+            var at = n;
+            while (at > 0 and scores[at - 1] < score) at -= 1;
+            if (at >= max) continue;
+            if (n < max) n += 1;
+            var k = n - 1;
+            while (k > at) : (k -= 1) {
+                scores[k] = scores[k - 1];
+                out[k] = out[k - 1];
+            }
+            scores[at] = score;
+            out[at] = i;
+        }
+        return out[0..n];
+    }
+};
+
+/// `uri` past its scheme and "www.", as people type it.
+pub fn bare(uri: []const u8) []const u8 {
+    var s = uri;
+    if (std.mem.indexOf(u8, s, "://")) |i| s = s[i + 3 ..];
+    if (std.ascii.startsWithIgnoreCase(s, "www.")) s = s[4..];
+    return s;
+}
+
+/// Visits, worth less the longer ago the last one was.
+fn frecency(e: Entry, now: i64) f64 {
+    const days = @divTrunc(now - e.last, 86400);
+    const weight: f64 = if (days < 4) 100 else if (days < 14) 70 else if (days < 31) 50 else if (days < 90) 30 else 10;
+    return @as(f64, @floatFromInt(e.visits)) * weight;
+}
+
+fn readFile(gpa: Allocator, path: [:0]const u8) ?[]u8 {
+    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &buf, buf.len);
+        if (n < 0) {
+            out.deinit(gpa);
+            return null;
+        }
+        if (n == 0) break;
+        out.appendSlice(gpa, buf[0..@intCast(n)]) catch {
+            out.deinit(gpa);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(gpa) catch null;
+}
+
+const day = 86400;
+
+fn uris(h: *const History, idx: []const usize, buf: *[8][]const u8) []const []const u8 {
+    for (idx, 0..) |i, k| buf[k] = h.entries.items[i].uri;
+    return buf[0..idx.len];
+}
+
+fn expectCompletions(h: *const History, typed: []const u8, want: []const []const u8) !void {
+    var out: [8]usize = undefined;
+    var buf: [8][]const u8 = undefined;
+    const got = uris(h, h.complete(typed, 100 * day, &out), &buf);
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "completion ranks typed prefixes first, then visits weighed by age" {
+    var h: History = .{ .gpa = std.testing.allocator };
+    defer h.deinit();
+    try h.add("https://example.org/git", "Notes on Git", 50, 100 * day);
+    try h.add("https://www.github.com/", "GitHub", 2, 100 * day);
+    try h.add("http://git.example.net/", "", 1, 100 * day);
+    try h.add("https://old.org/git", "", 40, 0);
+    try h.add("https://unrelated.org/", "Something", 90, 100 * day);
+    // Prefixes past the scheme and "www." first; within each group, the
+    // 50 recent visits beat 40 a hundred days old.
+    try expectCompletions(&h, "Git", &.{ "https://www.github.com/", "http://git.example.net/", "https://example.org/git", "https://old.org/git" });
+    // Every word must match, in the URI or the title.
+    try expectCompletions(&h, "notes example", &.{"https://example.org/git"});
+    try expectCompletions(&h, "notes github", &.{});
+    try expectCompletions(&h, "  ", &.{});
+}
+
+test "completion keeps only the best when there are more than asked for" {
+    var h: History = .{ .gpa = std.testing.allocator };
+    defer h.deinit();
+    try h.add("https://a.org/1", "", 1, 0);
+    try h.add("https://a.org/2", "", 3, 0);
+    try h.add("https://a.org/3", "", 2, 0);
+    var out: [2]usize = undefined;
+    const got = h.complete("a.org", 0, &out);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, got);
+}
+
+test "visits and titles survive a save and a load" {
+    var dir_buf = "/tmp/waystep-browser-test.XXXXXX".*;
+    const dir = c.mkdtemp(&dir_buf) orelse return error.NoTempDir;
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/history", .{std.mem.span(dir)}, 0);
+    defer std.testing.allocator.free(path);
+    defer {
+        _ = c.unlink(path.ptr);
+        _ = c.rmdir(dir);
+    }
+    {
+        var h: History = .{ .gpa = std.testing.allocator, .path = path };
+        defer h.deinit();
+        h.visit("https://a.org/", 10);
+        h.visit("https://b.org/", 20);
+        h.visit("https://a.org/", 30);
+        h.setTitle("https://a.org/", "A\tpage");
+        h.setTitle("https://never.org/", "ignored");
+    }
+    var h = History.load(std.testing.allocator, path);
+    defer h.deinit();
+    try std.testing.expectEqual(@as(usize, 2), h.entries.items.len);
+    const a = h.entries.items[0];
+    try std.testing.expectEqualStrings("https://a.org/", a.uri);
+    try std.testing.expectEqualStrings("A page", a.title);
+    try std.testing.expectEqual(@as(u32, 2), a.visits);
+    try std.testing.expectEqual(@as(i64, 30), a.last);
+}

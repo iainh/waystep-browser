@@ -1,10 +1,13 @@
-//! waystep-browser, phase 2: one web page in a WayStep toolkit window.
-//! A toolbar with Back, Forward, Reload and an address field sits over
-//! the page, which WebKit renders into an embedded surface below the
-//! window (src/platform.zig).
+//! waystep-browser: web pages in tabs in a WayStep toolkit window. A row
+//! of tabs and a toolbar with Back, Forward, Reload and an address field
+//! sit over the page shown, which WebKit renders into a surface below
+//! the window (src/platform.zig). The address field completes from the
+//! pages visited (src/history.zig).
 //!
-//!   waystep-browser [URL]
+//!   waystep-browser [URL...]
 //!
+//! Ctrl+T opens a tab, Ctrl+W closes one, Ctrl+Tab and Ctrl+Page Down go
+//! to the next and Ctrl+Shift+Tab and Ctrl+Page Up to the one before.
 //! Ctrl+L goes to the address field, Ctrl+Q or closing the window quits.
 
 const std = @import("std");
@@ -14,13 +17,63 @@ const ui = toolkit.ui;
 const Id = ui.Id;
 const Rect = ui.Rect;
 const client = toolkit.client;
-const Platform = @import("platform.zig").Platform;
+const platform_mod = @import("platform.zig");
+const Platform = platform_mod.Platform;
+const Page = platform_mod.Page;
 const GLibLoop = @import("glib_loop.zig").GLibLoop;
+const url = @import("url.zig");
+const history_mod = @import("history.zig");
+const History = history_mod.History;
 
 const gpa = std.heap.c_allocator;
 
-const default_uri = "https://wpewebkit.org";
 const address_id = Id.of("address", 0);
+/// The widest a tab grows.
+const tab_max_w = 220;
+const max_completions = 8;
+
+/// One web page in the window.
+const Tab = struct {
+    app: *App,
+    web_view: *c.WebKitWebView,
+    page: *Page,
+
+    /// What its tab and the window are called.
+    fn title(t: *const Tab) []const u8 {
+        const s = c.webkit_web_view_get_title(t.web_view);
+        if (s != null and s[0] != 0) return std.mem.span(s);
+        const u = c.webkit_web_view_get_uri(t.web_view);
+        if (u != null and u[0] != 0 and !std.mem.eql(u8, std.mem.span(u), "about:blank")) return std.mem.span(u);
+        return "New Tab";
+    }
+
+    /// Its address as the field shows it: empty for a blank page.
+    fn uri(t: *const Tab) []const u8 {
+        const u = c.webkit_web_view_get_uri(t.web_view);
+        if (u == null or std.mem.eql(u8, std.mem.span(u), "about:blank")) return "";
+        return std.mem.span(u);
+    }
+};
+
+/// The pages visited that match what is typed, listed under the address
+/// field.
+const Completion = struct {
+    open: bool = false,
+    /// Indices into `History.entries`, best first.
+    items: [max_completions]usize = undefined,
+    n: usize = 0,
+    highlighted: ?usize = null,
+    /// Where the list is, laid out.
+    rect: Rect = .{},
+    row_h: i32 = 0,
+
+    fn rowAt(co: *const Completion, x: i32, y: i32) ?usize {
+        const r = co.rect;
+        if (x < r.x or x >= r.x + r.w or y < r.y + 1 or y >= r.y + r.h - 1) return null;
+        const i: usize = @intCast(@divTrunc(y - r.y - 1, co.row_h));
+        return if (i < co.n) i else null;
+    }
+};
 
 const App = struct {
     disp: *client.Display,
@@ -29,24 +82,163 @@ const App = struct {
     lib: *toolkit.font.Library,
     glib: GLibLoop = undefined,
     platform: Platform = undefined,
-    web_view: *c.WebKitWebView = undefined,
+    tabs: std.ArrayList(*Tab) = .empty,
+    current: usize = 0,
     address: ui.TextField,
+    address_rect: Rect = .{},
+    history: History,
+    completion: Completion = .{},
+    home: ?[]const u8,
 
-    fn toolbarHeight(app: *const App) i32 {
-        return app.ui.theme.metrics.button_height + 8;
+    fn tab(app: *const App) *Tab {
+        return app.tabs.items[app.current];
     }
 
-    /// Lays out and handles the toolbar, and places the page under it.
+    // ---- tabs ----
+
+    /// A new tab loading `uri`, or opened by `related`'s page, after the
+    /// current tab when a page opened it and at the end otherwise.
+    fn newTab(app: *App, uri: ?[:0]const u8, related: ?*c.WebKitWebView) !*Tab {
+        const wv: *c.WebKitWebView = @ptrCast(@alignCast(if (related) |r|
+            // It shares its display with the related view.
+            c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, @as(?*const u8, null))
+        else
+            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, @as(?*const u8, null)) orelse return error.NoWebView));
+        errdefer c.g_object_unref(wv);
+        const t = try gpa.create(Tab);
+        errdefer gpa.destroy(t);
+        t.* = .{ .app = app, .web_view = wv, .page = try Page.create(&app.platform, c.webkit_web_view_get_wpe_view(wv) orelse return error.NoWebView) };
+        errdefer t.page.destroy();
+        const at = if (related != null and app.tabs.items.len > 0) app.current + 1 else app.tabs.items.len;
+        try app.tabs.insert(gpa, at, t);
+        if (at <= app.current and app.tabs.items.len > 1) app.current += 1;
+        connect(wv, "notify::uri", &onUri, t);
+        connect(wv, "notify::title", &onTitle, t);
+        connect(wv, "load-changed", &onLoadChanged, t);
+        connect(wv, "create", &onCreate, t);
+        connect(wv, "ready-to-show", &onReadyToShow, t);
+        connect(wv, "close", &onClose, t);
+        // A blank page still draws, so the tab is not left black. A
+        // page's window loads what its opener asks for.
+        if (related == null) c.webkit_web_view_load_uri(wv, if (uri) |u| u.ptr else "about:blank");
+        app.win.redraw();
+        return t;
+    }
+
+    fn indexOf(app: *const App, t: *const Tab) ?usize {
+        for (app.tabs.items, 0..) |x, i| if (x == t) return i;
+        return null;
+    }
+
+    /// Shows tab `i`.
+    fn select(app: *App, i: usize) void {
+        app.current = i;
+        const t = app.tab();
+        app.platform.show(t.page);
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.address.setText(gpa, t.uri()) catch {};
+        app.closeCompletion();
+        app.updateTitle();
+        app.win.redraw();
+    }
+
+    /// Closes tab `i`, and the window with its last tab.
+    fn closeTab(app: *App, i: usize) void {
+        const t = app.tabs.orderedRemove(i);
+        _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
+        t.page.destroy();
+        c.g_object_unref(t.web_view);
+        gpa.destroy(t);
+        if (app.tabs.items.len == 0) return app.disp.quit();
+        if (i < app.current or app.current >= app.tabs.items.len) app.current -|= 1;
+        app.select(app.current);
+    }
+
+    /// The tab `step` tabs on, round the ends.
+    fn cycle(app: *App, step: isize) void {
+        const n: isize = @intCast(app.tabs.items.len);
+        app.select(@intCast(@mod(@as(isize, @intCast(app.current)) + step, n)));
+    }
+
+    fn updateTitle(app: *App) void {
+        app.win.setTitle(app.tab().title());
+    }
+
+    // ---- the address field ----
+
+    fn load(app: *App, text: []const u8) !void {
+        const uri = try url.fromEntry(gpa, text, app.home) orelse return;
+        defer gpa.free(uri);
+        app.loadUri(uri);
+    }
+
+    fn loadUri(app: *App, uri: [:0]const u8) void {
+        c.webkit_web_view_load_uri(app.tab().web_view, uri.ptr);
+        app.address.setText(gpa, uri) catch {};
+        app.closeCompletion();
+        app.ui.focus = null;
+        app.platform.focus(app.win.focused);
+    }
+
+    /// Lists what the field's text completes to.
+    fn updateCompletion(app: *App) void {
+        const co = &app.completion;
+        co.n = app.history.complete(app.address.text.items, c.time(null), &co.items).len;
+        co.open = co.n > 0;
+        co.highlighted = null;
+        app.win.redraw();
+    }
+
+    fn closeCompletion(app: *App) void {
+        if (!app.completion.open) return;
+        app.completion.open = false;
+        app.win.redraw();
+    }
+
+    /// Loads completion `i`.
+    fn choose(app: *App, i: usize) void {
+        const e = app.history.entries.items[app.completion.items[i]];
+        const z = gpa.dupeSentinel(u8, e.uri, 0) catch return;
+        defer gpa.free(z);
+        app.loadUri(z);
+    }
+
+    /// Keys go to the page unless a toolbar control has the keyboard.
+    fn pageHasKeyboard(app: *const App) bool {
+        return app.ui.focus == null;
+    }
+
+    // ---- laying out ----
+
+    fn tabHeight(app: *const App) i32 {
+        return app.ui.theme.metrics.button_height + 2;
+    }
+
+    /// The tabs and toolbar's height: the page starts below it.
+    fn barHeight(app: *const App) i32 {
+        return 3 + app.tabHeight() + app.ui.theme.metrics.button_height + 8;
+    }
+
+    /// Lays out and handles the tabs and the toolbar, and places the page
+    /// under them.
     fn pass(app: *App) !void {
         const u = &app.ui;
+        const pal = &u.theme.palette;
         const w = app.win.width;
-        const h = app.win.height;
-        const bar = app.toolbarHeight();
-        u.fill(.{ .x = 0, .y = 0, .w = w, .h = bar }, u.theme.palette.gray);
+        const th = app.tabHeight();
+        const strip = 3 + th;
+        u.fill(.{ .x = 0, .y = 0, .w = w, .h = strip }, pal.shade);
+        u.fill(.{ .x = 0, .y = strip, .w = w, .h = app.barHeight() - strip }, pal.gray);
+        u.fill(.{ .x = 0, .y = strip - 1, .w = w, .h = 1 }, pal.outline);
+        try app.tabBar(strip);
+        // Its last tab closed: the window is going.
+        if (app.tabs.items.len == 0) return;
+
+        // The toolbar.
         const bh = u.theme.metrics.button_height;
-        const y = @divTrunc(bar - bh, 2);
+        const y = strip + 4;
         var x: i32 = 4;
-        const wv = app.web_view;
+        const wv = app.tab().web_view;
         inline for (.{ .{ "Back", 0 }, .{ "Forward", 1 }, .{ "Reload", 2 } }) |b| {
             const bw = u.buttonWidth(b[0], 60);
             const enabled = switch (b[1]) {
@@ -62,26 +254,91 @@ const App = struct {
             x += bw + 4;
         }
         const fh = u.theme.metrics.field_height;
-        const field: Rect = .{ .x = x, .y = @divTrunc(bar - fh, 2), .w = w - x - 4, .h = fh };
-        if (try u.textField(address_id, &app.address, field, .{ .placeholder = "Address" }) == .submitted) {
-            try app.load(app.address.text.items);
-            u.focus = null;
+        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = w - x - 4, .h = fh };
+        app.address_rect = field;
+        const had_focus = u.focus == address_id;
+        switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
+            .submitted => {
+                if (app.completion.open) if (app.completion.highlighted) |i| return app.choose(i);
+                try app.load(app.address.text.items);
+            },
+            .edited => app.updateCompletion(),
+            .none => {},
         }
-        app.platform.place(.{ .x = 0, .y = bar, .w = w, .h = h - bar });
+        if (had_focus and u.focus != address_id) app.closeCompletion();
+        const co = &app.completion;
+        co.row_h = u.theme.metrics.row_height;
+        co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
+        app.platform.place(.{ .x = 0, .y = app.barHeight(), .w = w, .h = app.win.height - app.barHeight() });
     }
 
-    fn load(app: *App, text: []const u8) !void {
-        const t = std.mem.trim(u8, text, " \t");
-        if (t.len == 0) return;
-        const has_scheme = std.mem.indexOf(u8, t, "://") != null or std.mem.startsWith(u8, t, "about:") or std.mem.startsWith(u8, t, "data:");
-        const uri = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ if (has_scheme) "" else "https://", t }, 0);
-        defer gpa.free(uri);
-        c.webkit_web_view_load_uri(app.web_view, uri.ptr);
+    /// The row of tabs along the top, `strip` high, and the button that
+    /// opens one.
+    fn tabBar(app: *App, strip: i32) !void {
+        const u = &app.ui;
+        const pal = &u.theme.palette;
+        const f = u.theme.fonts.normal;
+        const th = app.tabHeight();
+        const n: i32 = @intCast(app.tabs.items.len);
+        const plus_w = th + 4;
+        const room = app.win.width - 8 - plus_w;
+        const tw = std.math.clamp(@divTrunc(room, n), 24, tab_max_w);
+        var action: union(enum) { none, select: usize, close: usize, new } = .none;
+        var x: i32 = 4;
+        for (app.tabs.items, 0..) |t, i| {
+            const chosen = i == app.current;
+            const r: Rect = .{ .x = x, .y = if (chosen) 3 else 5, .w = tw, .h = if (chosen) strip - 3 else strip - 6 };
+            const closable = tw >= 60;
+            const close_r: Rect = .{ .x = r.x + r.w - 20, .y = r.y + @divTrunc(r.h - 16, 2), .w = 16, .h = 16 };
+            // A middle click closes a tab, as in other browsers.
+            if (u.event == .press and u.event.press.button == c.BTN_MIDDLE and r.contains(u.pointer)) {
+                u.event = .none;
+                action = .{ .close = i };
+            }
+            if (closable and u.pressIn(Id.of("tab-close", i), close_r) != null) {
+                action = .{ .close = i };
+            } else if (u.pressIn(Id.of("tab", i), r) != null) {
+                if (!chosen) action = .{ .select = i };
+            }
+            _ = u.released(Id.of("tab-close", i));
+            _ = u.released(Id.of("tab", i));
+            if (u.painting()) {
+                const cv = u.canvas();
+                if (chosen) {
+                    // Open to the toolbar below it.
+                    cv.fill(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h + 1 }, pal.gray);
+                    cv.fill(.{ .x = r.x, .y = r.y, .w = r.w, .h = 1 }, pal.outline);
+                    cv.fill(.{ .x = r.x, .y = r.y, .w = 1, .h = r.h }, pal.outline);
+                    cv.fill(.{ .x = r.x + r.w - 1, .y = r.y, .w = 1, .h = r.h }, pal.outline);
+                    cv.fill(.{ .x = r.x + 1, .y = r.y + 1, .w = r.w - 2, .h = 1 }, pal.white);
+                } else ui.look.face(cv, pal, r, .normal, .vertical);
+                var buf: [256]u8 = undefined;
+                const label = ui.fit(f, t.title(), r.w - 12 - if (closable) @as(i32, 20) else 0, &buf);
+                u.text(f, r.x + 6, r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2), pal.black, label);
+                if (closable) {
+                    const cx: f32 = @floatFromInt(close_r.x + 4);
+                    const cy: f32 = @floatFromInt(close_r.y + 4);
+                    const col = if (close_r.contains(u.pointer)) pal.black else pal.dark_gray;
+                    cv.line(cx, cy, cx + 8, cy + 8, 1.5, .round, col);
+                    cv.line(cx + 8, cy, cx, cy + 8, 1.5, .round, col);
+                }
+            }
+            x += tw - 1;
+        }
+        if (u.button(Id.of("new-tab", 0), .{ .x = x + 4, .y = 4, .w = plus_w - 4, .h = th - 2 }, "+", .{})) action = .new;
+        switch (action) {
+            .none => {},
+            .select => |i| app.select(i),
+            .close => |i| app.closeTab(i),
+            .new => app.openBlank(),
+        }
     }
 
-    /// Keys go to the page unless a toolbar control has the keyboard.
-    fn pageHasKeyboard(app: *const App) bool {
-        return app.ui.focus == null;
+    /// A blank tab, shown, with the address field ready to type in.
+    fn openBlank(app: *App) void {
+        const t = app.newTab(null, null) catch return;
+        app.ui.focus = address_id;
+        app.select(app.indexOf(t).?);
     }
 
     // ---- the window's callbacks ----
@@ -95,14 +352,42 @@ const App = struct {
         return null;
     }
 
+    /// The completion list, over the page.
     fn overlay(ctx: *anyopaque, p: *ui.Paint) ?Rect {
         const app: *App = @ptrCast(@alignCast(ctx));
-        return app.ui.overlay(p.surface());
+        const co = &app.completion;
+        if (!co.open) return null;
+        const u = &app.ui;
+        const pal = &u.theme.palette;
+        const f = u.theme.fonts.normal;
+        const cv = p.canvas();
+        u.surface = p.surface();
+        defer u.surface = null;
+        cv.fill(co.rect, pal.menu);
+        cv.outline(co.rect, pal.outline);
+        for (co.items[0..co.n], 0..) |idx, i| {
+            const e = app.history.entries.items[idx];
+            const row: Rect = .{ .x = co.rect.x + 1, .y = co.rect.y + 1 + @as(i32, @intCast(i)) * co.row_h, .w = co.rect.w - 2, .h = co.row_h };
+            if (co.highlighted == i) cv.fill(row, pal.menu_highlight);
+            const ty = row.y + @divTrunc(row.h - @as(i32, @intCast(f.height)), 2);
+            var buf: [256]u8 = undefined;
+            var tx = row.x + 6;
+            const inner = row.w - 12;
+            if (e.title.len > 0) {
+                const s = ui.fit(f, e.title, @divTrunc(inner * 11, 20), &buf);
+                u.text(f, tx, ty, pal.black, s);
+                tx += ui.textWidth(f, s) + 12;
+            }
+            const s = ui.fit(f, e.uri, row.x + 6 + inner - tx, &buf);
+            u.text(f, tx, ty, if (e.title.len > 0) pal.dark_gray else pal.black, s);
+        }
+        return co.rect;
     }
 
     fn input(ctx: *anyopaque, ev: client.Input) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         const u = &app.ui;
+        const co = &app.completion;
         switch (ev) {
             .key => |k| {
                 if (k.mods.ctrl and !k.mods.alt) switch (k.sym) {
@@ -110,34 +395,79 @@ const App = struct {
                     c.XKB_KEY_l => {
                         u.focus = address_id;
                         app.address.select(0, app.address.text.items.len);
+                        app.platform.focus(false);
                         app.win.redraw();
                         return;
                     },
+                    c.XKB_KEY_t => return app.openBlank(),
+                    c.XKB_KEY_w => return app.closeTab(app.current),
+                    c.XKB_KEY_Tab, c.XKB_KEY_Page_Down => return app.cycle(1),
+                    c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return app.cycle(-1),
                     else => {},
                 };
                 if (app.pageHasKeyboard()) {
                     _ = app.platform.input(ev);
                     return;
                 }
+                if (u.focus == address_id) switch (k.sym) {
+                    c.XKB_KEY_Down, c.XKB_KEY_Up => if (co.open) {
+                        const down = k.sym == c.XKB_KEY_Down;
+                        co.highlighted = if (co.highlighted) |h|
+                            (if (down) @min(h + 1, co.n - 1) else if (h == 0) null else h - 1)
+                        else if (down) 0 else null;
+                        app.win.redraw();
+                        return;
+                    },
+                    c.XKB_KEY_Escape => {
+                        // Closes the list, then puts the address back.
+                        if (co.open) return app.closeCompletion();
+                        app.address.setText(gpa, app.tab().uri()) catch {};
+                        u.focus = null;
+                        app.platform.focus(app.win.focused);
+                        app.win.redraw();
+                        return;
+                    },
+                    else => {},
+                };
             },
             .focus => |on| {
                 app.platform.focus(on and app.pageHasKeyboard());
                 return;
             },
-            .press => |p| if (app.platform.owns(p.x, p.y)) {
-                // A click on the page gives it the keyboard.
-                if (u.focus != null) {
-                    u.focus = null;
-                    app.platform.focus(true);
+            .motion => |m| if (co.open and co.rect.contains(.{ .x = m.x, .y = m.y })) {
+                u.pointer = .{ .x = m.x, .y = m.y };
+                const row = co.rowAt(m.x, m.y);
+                if (row != co.highlighted) {
+                    co.highlighted = row;
                     app.win.redraw();
                 }
-                _ = app.platform.input(ev);
+                _ = app.platform.input(.leave);
+                app.win.setCursor(.default);
                 return;
             },
-            else => if (app.platform.input(ev)) {
-                app.win.setCursor(app.platform.cursor);
-                return;
+            .press => |p| {
+                if (co.open and co.rect.contains(.{ .x = p.x, .y = p.y })) {
+                    if (co.rowAt(p.x, p.y)) |i| app.choose(i);
+                    return;
+                }
+                if (app.platform.owns(p.x, p.y)) {
+                    // A click on the page gives it the keyboard.
+                    if (u.focus != null) {
+                        u.focus = null;
+                        app.closeCompletion();
+                        app.platform.focus(true);
+                        app.win.redraw();
+                    }
+                    _ = app.platform.input(ev);
+                    return;
+                }
             },
+            .scroll => |s| if (co.open and co.rect.contains(.{ .x = s.x, .y = s.y })) return,
+            else => {},
+        }
+        if (ev != .key and ev != .press and app.platform.input(ev)) {
+            if (app.platform.cursor()) |cur| app.win.setCursor(cur);
+            return;
         }
         const had_focus = u.focus;
         const e: ui.Event = switch (ev) {
@@ -166,31 +496,60 @@ const App = struct {
     fn precise(ctx: *anyopaque, ev: client.Precise) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         if (ev == .key_release and !app.pageHasKeyboard()) return;
+        if (ev == .axis and app.completion.open and app.completion.rect.contains(.{ .x = ev.axis.x, .y = ev.axis.y })) return;
         app.platform.precise(ev);
     }
 
-    fn onClose(ctx: *anyopaque) void {
+    fn onWindowClose(ctx: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.disp.quit();
     }
 
-    // ---- the web view's signals ----
+    // ---- the web views' signals ----
 
-    fn onUri(wv: *c.WebKitWebView, _: *c.GParamSpec, app: *App) callconv(.c) void {
-        if (app.ui.focus == address_id) return;
-        const uri = c.webkit_web_view_get_uri(wv) orelse return;
-        app.address.setText(gpa, std.mem.span(uri)) catch {};
+    fn onUri(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        const app = t.app;
         app.win.redraw();
+        if (app.tab() != t or app.ui.focus == address_id) return;
+        app.address.setText(gpa, t.uri()) catch {};
     }
 
-    fn onTitle(wv: *c.WebKitWebView, _: *c.GParamSpec, app: *App) callconv(.c) void {
+    fn onTitle(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        const app = t.app;
+        const u = c.webkit_web_view_get_uri(wv);
         const title = c.webkit_web_view_get_title(wv);
-        app.win.setTitle(if (title != null and title[0] != 0) std.mem.span(title) else "Web Browser");
+        if (u != null and title != null) app.history.setTitle(std.mem.span(u), std.mem.span(title));
+        if (app.tab() == t) app.updateTitle();
+        app.win.redraw();
     }
 
-    /// Back and Forward change with the history.
-    fn onLoadChanged(_: *c.WebKitWebView, _: c.WebKitLoadEvent, app: *App) callconv(.c) void {
+    /// A page that arrived is a visit.
+    fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
+        const app = t.app;
         app.win.redraw();
+        if (event != c.WEBKIT_LOAD_COMMITTED) return;
+        const u = std.mem.span(c.webkit_web_view_get_uri(wv) orelse return);
+        for ([_][]const u8{ "http:", "https:", "file:" }) |scheme| {
+            if (std.ascii.startsWithIgnoreCase(u, scheme)) return app.history.visit(u, c.time(null));
+        }
+    }
+
+    /// A page opens a window, as a link to a new one does: it becomes a
+    /// tab after the page's, shown when WebKit says it is ready.
+    fn onCreate(wv: *c.WebKitWebView, _: *c.WebKitNavigationAction, t: *Tab) callconv(.c) ?*c.WebKitWebView {
+        const nt = t.app.newTab(null, wv) catch return null;
+        return nt.web_view;
+    }
+
+    fn onReadyToShow(_: *c.WebKitWebView, t: *Tab) callconv(.c) void {
+        const app = t.app;
+        if (app.indexOf(t)) |i| app.select(i);
+    }
+
+    /// A page closed its window.
+    fn onClose(_: *c.WebKitWebView, t: *Tab) callconv(.c) void {
+        const app = t.app;
+        if (app.indexOf(t)) |i| app.closeTab(i);
     }
 };
 
@@ -198,13 +557,31 @@ fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: ?*an
     _ = c.g_signal_connect_data(instance, signal.ptr, @ptrCast(handler), data, null, 0);
 }
 
+/// The history file, its directory made: in $XDG_DATA_HOME, else
+/// ~/.local/share.
+fn historyPath(env: *const std.process.Environ.Map) ?[:0]u8 {
+    const dir = if (env.get("XDG_DATA_HOME")) |d| (if (d.len > 0 and d[0] == '/') gpa.dupe(u8, d) catch return null else null) else null;
+    const base = dir orelse std.fmt.allocPrint(gpa, "{s}/.local/share", .{env.get("HOME") orelse return null}) catch return null;
+    defer gpa.free(base);
+    const path = std.fmt.allocPrintSentinel(gpa, "{s}/waystep-browser/history", .{base}, 0) catch return null;
+    // Each directory on the way, as mkdir -p.
+    var i: usize = 1;
+    const last = std.mem.lastIndexOfScalar(u8, path, '/').?;
+    while (std.mem.indexOfScalarPos(u8, path, i, '/')) |slash| : (i = slash + 1) {
+        if (slash > last) break;
+        path[slash] = 0;
+        _ = c.mkdir(path.ptr, 0o700);
+        path[slash] = '/';
+    }
+    return path;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const uri: []const u8 = if (args.len > 1) args[1] else default_uri;
 
     const app = try gpa.create(App);
-    const home = init.environ_map.get("HOME") orelse "/";
-    const cfg = toolkit.gtk_settings.fontConfig(gpa, init.io, init.environ_map, home) orelse ui.FontConfig{};
+    const home = init.environ_map.get("HOME");
+    const cfg = toolkit.gtk_settings.fontConfig(gpa, init.io, init.environ_map, home orelse "/") orelse ui.FontConfig{};
     const lib = try gpa.create(toolkit.font.Library);
     lib.* = try toolkit.font.Library.init(gpa, .{});
     const u = try ui.Context.init(gpa, lib, cfg);
@@ -214,6 +591,8 @@ pub fn main(init: std.process.Init) !void {
         .ui = u,
         .lib = lib,
         .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
+        .history = History.load(gpa, historyPath(init.environ_map)),
+        .home = home,
     };
     app.disp = try client.Display.connect();
     app.win = try app.disp.window(.{
@@ -223,21 +602,28 @@ pub fn main(init: std.process.Init) !void {
         .ui = &app.ui,
         .input = App.input,
         .precise = App.precise,
-        .close = App.onClose,
+        .close = App.onWindowClose,
     }, "Web Browser", "waystep-browser", 1024, 768);
     app.win.setMinSize(320, 240);
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
 
-    app.web_view = @ptrCast(@alignCast(c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, @as(?*const u8, null)) orelse return error.NoWebView));
-    app.platform.setView(c.webkit_web_view_get_wpe_view(app.web_view) orelse return error.NoWebView);
-    connect(app.web_view, "notify::uri", &App.onUri, app);
-    connect(app.web_view, "notify::title", &App.onTitle, app);
-    connect(app.web_view, "load-changed", &App.onLoadChanged, app);
-    try app.load(uri);
+    // A tab for each address given, else a blank one to type in.
+    for (args[1..]) |a| {
+        const uri = try url.fromEntry(gpa, a, home) orelse continue;
+        defer gpa.free(uri);
+        _ = try app.newTab(uri, null);
+    }
+    if (app.tabs.items.len == 0) {
+        _ = try app.newTab(null, null);
+        app.ui.focus = address_id;
+    }
+    app.select(0);
     app.disp.run();
 }
 
 test {
     _ = @import("platform.zig");
+    _ = @import("url.zig");
+    _ = @import("history.zig");
 }

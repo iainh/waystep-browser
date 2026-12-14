@@ -1,7 +1,7 @@
 //! WebKit's platform over WayStep's toolkit: the hooks behind
-//! wpe_platform.c's classes. One `Platform` shows one WPEView in an
-//! embedded surface of one toolkit window, and passes the window's input
-//! over the page on to it.
+//! wpe_platform.c's classes. A `Platform` serves one toolkit window, and
+//! each tab's WPEView is a `Page` in an embedded surface of it. Only the
+//! page shown is mapped; the window's input over it is passed on to it.
 
 const std = @import("std");
 const c = @import("c");
@@ -10,12 +10,13 @@ const client = toolkit.client;
 const ui = toolkit.ui;
 
 const gpa = std.heap.c_allocator;
-const log = std.log.scoped(.platform);
+
+/// The key a WPEView's Page is kept under, as its object data.
+const page_key = "waystep-page";
 
 pub const Platform = struct {
     disp: *client.Display,
     win: *client.Surface,
-    page: *client.Embedded,
     hooks: c.WaystepWPEHooks,
     display: *c.WPEDisplay = undefined,
     screen: *c.WPEScreen = undefined,
@@ -24,27 +25,19 @@ pub const Platform = struct {
     /// inside when it takes no dmabufs, so WebKit renders to memory.
     drm: ?*c.WPEDRMDevice = null,
     drm_known: bool = false,
-    toplevel: ?*c.WPEToplevel = null,
-    view: ?*c.WPEView = null,
-    /// The buffer shown, told rendered at the next frame callback.
-    shown: ?*c.WPEBuffer = null,
-    awaiting_frame: bool = false,
-    /// The page's place in the window, laid out, and the scale it renders at.
+    pages: std.ArrayList(*Page) = .empty,
+    /// The page shown.
+    active: ?*Page = null,
+    /// Where pages go in the window, laid out, and the scale they render
+    /// at.
     rect: ui.Rect = .{},
     scale: f64 = 0,
-    /// The pointer's look WebKit asked for, shown while over the page.
-    cursor: ui.Context.Cursor = .default,
-    pointer_in: bool = false,
-    /// Buttons held that were pressed on the page: it gets the pointer
-    /// until they are let go.
-    held: u32 = 0,
 
     /// Ties a new platform to `win`; `self` must stay where it is.
     pub fn init(self: *Platform, disp: *client.Display, win: *client.Surface) !void {
         self.* = .{
             .disp = disp,
             .win = win,
-            .page = try win.embed(),
             .hooks = .{
                 .ctx = self,
                 .toplevel_created = toplevelCreated,
@@ -58,7 +51,6 @@ pub const Platform = struct {
                 .set_cursor = setCursor,
             },
         };
-        self.page.frame = .{ .ctx = self, .f = onFrame };
         self.screen = c.waystep_wpe_screen_new(1) orelse return error.NoScreen;
         self.display = c.waystep_wpe_display_new(&self.hooks) orelse return error.NoDisplay;
         var err: ?*c.GError = null;
@@ -68,101 +60,136 @@ pub const Platform = struct {
         }
     }
 
-    /// Shows `view`, the web view's, sized to the page's place.
-    pub fn setView(self: *Platform, view: *c.WPEView) void {
-        self.view = view;
-        if (self.rect.w > 0 and self.rect.h > 0) c.wpe_view_resized(view, self.rect.w, self.rect.h);
-        if (self.win.focused) c.wpe_view_focus_in(view);
-    }
-
-    /// Puts the page at `r` of the window, laid out, at the window's
-    /// scale, telling WebKit when either changed.
+    /// Puts pages at `r` of the window, laid out, at the window's scale,
+    /// telling WebKit when either changed. Pages not shown are sized
+    /// too, so they are ready when they are.
     pub fn place(self: *Platform, r: ui.Rect) void {
-        self.page.place(r);
+        if (self.active) |p| p.embed.place(r);
         const scale: f64 = self.win.scale();
         if (scale != self.scale) {
             self.scale = scale;
             c.wpe_screen_set_scale(self.screen, scale);
-            if (self.toplevel) |t| c.wpe_toplevel_scale_changed(t, scale);
+            for (self.pages.items) |p| if (p.toplevel) |t| c.wpe_toplevel_scale_changed(t, scale);
         }
         if (std.meta.eql(r, self.rect)) return;
         self.rect = r;
         if (r.w <= 0 or r.h <= 0) return;
-        if (self.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);
-        if (self.view) |v| c.wpe_view_resized(v, r.w, r.h);
+        for (self.pages.items) |p| p.resize();
     }
 
-    /// The window gained or lost the keyboard.
+    /// Shows `page` instead of the page shown; the one hidden is unmapped,
+    /// so WebKit stops drawing it.
+    pub fn show(self: *Platform, page: *Page) void {
+        if (self.active == page) return;
+        if (self.active) |old| {
+            old.leave();
+            old.held = 0;
+            old.embed.place(.{});
+            // No frame callback comes for a hidden surface: WebKit would
+            // wait for one before drawing the page again.
+            Page.onFrame(old, 0);
+            c.wpe_view_focus_out(old.view);
+            c.wpe_view_unmap(old.view);
+            old.keys = .empty;
+        }
+        self.active = page;
+        page.embed.place(self.rect);
+        // Its last frame, until WebKit draws another.
+        if (page.shown) |b| if (c.wpe_buffer_get_user_data(b)) |data| {
+            if (self.rect.w > 0 and self.rect.h > 0) page.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
+        };
+        c.wpe_view_map(page.view);
+    }
+
+    /// The page shown gains or loses the keyboard.
     pub fn focus(self: *Platform, on: bool) void {
-        if (self.toplevel) |t| c.wpe_toplevel_state_changed(t, if (on) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
-        const v = self.view orelse return;
-        if (on) c.wpe_view_focus_in(v) else c.wpe_view_focus_out(v);
+        for (self.pages.items) |p| if (p.toplevel) |t| {
+            c.wpe_toplevel_state_changed(t, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
+        };
+        const p = self.active orelse return;
+        if (on) c.wpe_view_focus_in(p.view) else c.wpe_view_focus_out(p.view);
     }
 
-    /// Whether the pointer at (x, y) of the window belongs to the page.
+    /// Whether the pointer at (x, y) of the window belongs to the page
+    /// shown.
     pub fn owns(self: *const Platform, x: i32, y: i32) bool {
-        if (self.held != 0) return true;
+        const p = self.active orelse return false;
+        if (p.held != 0) return true;
         const r = self.rect;
         return x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h;
     }
 
+    /// The pointer's look the page under the pointer asks for, if it is
+    /// over one.
+    pub fn cursor(self: *const Platform) ?ui.Context.Cursor {
+        const p = self.active orelse return null;
+        return if (p.pointer_in) p.cursor else null;
+    }
+
     // ---- input ----
 
-    /// Passes the window's input on to the page; returns false for input
-    /// that is not the page's.
+    /// Passes the window's input on to the page shown; returns false for
+    /// input that is not the page's.
     pub fn input(self: *Platform, ev: client.Input) bool {
-        const v = self.view orelse return false;
-        const mods = self.modifiers();
+        const p = self.active orelse return false;
+        const v = p.view;
         switch (ev) {
             .motion => |m| {
                 if (!self.owns(m.x, m.y)) {
-                    self.leave();
+                    p.leave();
                     return false;
                 }
                 const x = self.px(m.x, self.rect.x);
                 const y = self.px(m.y, self.rect.y);
-                if (!self.pointer_in) {
-                    self.pointer_in = true;
-                    send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_ENTER, v, c.WPE_INPUT_SOURCE_MOUSE, 0, mods, x, y, 0, 0), v);
+                if (!p.pointer_in) {
+                    p.pointer_in = true;
+                    send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_ENTER, v, c.WPE_INPUT_SOURCE_MOUSE, 0, p.modifiers(), x, y, 0, 0), v);
                 }
-                send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_MOVE, v, c.WPE_INPUT_SOURCE_MOUSE, now(), mods, x, y, 0, 0), v);
+                send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_MOVE, v, c.WPE_INPUT_SOURCE_MOUSE, now(), p.modifiers(), x, y, 0, 0), v);
             },
             .leave => {
-                self.held = 0;
-                self.leave();
+                p.held = 0;
+                p.leave();
                 return false;
             },
-            .press => |p| {
-                if (!self.owns(p.x, p.y)) return false;
-                const b = button(p.button);
-                const x = self.px(p.x, self.rect.x);
-                const y = self.px(p.y, self.rect.y);
+            .press => |b| {
+                if (!self.owns(b.x, b.y)) return false;
+                const n = button(b.button);
+                const x = self.px(b.x, self.rect.x);
+                const y = self.px(b.y, self.rect.y);
                 // Every event is stamped by one clock: releases and
                 // motion carry no compositor time.
                 const t = now();
-                const count = c.wpe_view_compute_press_count(v, x, y, b, t);
-                self.held |= buttonMask(b);
-                send(c.wpe_event_pointer_button_new(c.WPE_EVENT_POINTER_DOWN, v, c.WPE_INPUT_SOURCE_MOUSE, t, self.modifiers(), b, x, y, count), v);
+                const count = c.wpe_view_compute_press_count(v, x, y, n, t);
+                p.held |= buttonMask(n);
+                send(c.wpe_event_pointer_button_new(c.WPE_EVENT_POINTER_DOWN, v, c.WPE_INPUT_SOURCE_MOUSE, t, p.modifiers(), n, x, y, count), v);
             },
             .release => |r| {
                 if (!self.owns(r.x, r.y)) return false;
-                const b = button(r.button);
-                self.held &= ~buttonMask(b);
-                send(c.wpe_event_pointer_button_new(c.WPE_EVENT_POINTER_UP, v, c.WPE_INPUT_SOURCE_MOUSE, now(), self.modifiers(), b, self.px(r.x, self.rect.x), self.px(r.y, self.rect.y), 0), v);
+                const n = button(r.button);
+                p.held &= ~buttonMask(n);
+                send(c.wpe_event_pointer_button_new(c.WPE_EVENT_POINTER_UP, v, c.WPE_INPUT_SOURCE_MOUSE, now(), p.modifiers(), n, self.px(r.x, self.rect.x), self.px(r.y, self.rect.y), 0), v);
             },
             // The page scrolls by `Precise.axis` instead.
             .scroll => |s| return self.owns(s.x, s.y),
-            .key => |k| send(c.wpe_event_keyboard_new(c.WPE_EVENT_KEYBOARD_KEY_DOWN, v, c.WPE_INPUT_SOURCE_KEYBOARD, now(), mods, k.code + 8, k.sym), v),
+            .key => |k| {
+                if (k.code < p.keys.capacity()) p.keys.set(k.code);
+                send(c.wpe_event_keyboard_new(c.WPE_EVENT_KEYBOARD_KEY_DOWN, v, c.WPE_INPUT_SOURCE_KEYBOARD, now(), p.modifiers(), k.code + 8, k.sym), v);
+            },
             .focus => |on| self.focus(on),
         }
         return true;
     }
 
-    /// Key releases and exact scrolling, for the page.
+    /// Key releases and exact scrolling, for the page shown.
     pub fn precise(self: *Platform, ev: client.Precise) void {
-        const v = self.view orelse return;
+        const p = self.active orelse return;
+        const v = p.view;
         switch (ev) {
-            .key_release => |k| send(c.wpe_event_keyboard_new(c.WPE_EVENT_KEYBOARD_KEY_UP, v, c.WPE_INPUT_SOURCE_KEYBOARD, now(), self.modifiers(), k.code + 8, k.sym), v),
+            .key_release => |k| if (k.code < p.keys.capacity() and p.keys.isSet(k.code)) {
+                p.keys.unset(k.code);
+                send(c.wpe_event_keyboard_new(c.WPE_EVENT_KEYBOARD_KEY_UP, v, c.WPE_INPUT_SOURCE_KEYBOARD, now(), p.modifiers(), k.code + 8, k.sym), v);
+            },
             .axis => |a| {
                 if (!self.owns(a.x, a.y)) return;
                 const x = self.px(a.x, self.rect.x);
@@ -176,30 +203,14 @@ pub const Platform = struct {
                 // scrolls up and left, as WPE's own Wayland platform
                 // sends them.
                 const e = if (a.notches_x != 0 or a.notches_y != 0)
-                    c.wpe_event_scroll_new(v, source, now(), self.modifiers(), @floatFromInt(-a.notches_x), @floatFromInt(-a.notches_y), 0, 0, x, y)
+                    c.wpe_event_scroll_new(v, source, now(), p.modifiers(), @floatFromInt(-a.notches_x), @floatFromInt(-a.notches_y), 0, 0, x, y)
                 else if (a.dx != 0 or a.dy != 0 or a.stop_x or a.stop_y)
-                    c.wpe_event_scroll_new(v, source, now(), self.modifiers(), -a.dx, -a.dy, 1, @intFromBool(a.dx == 0 and a.dy == 0), x, y)
+                    c.wpe_event_scroll_new(v, source, now(), p.modifiers(), -a.dx, -a.dy, 1, @intFromBool(a.dx == 0 and a.dy == 0), x, y)
                 else
                     return;
                 send(e, v);
             },
         }
-    }
-
-    fn leave(self: *Platform) void {
-        if (!self.pointer_in) return;
-        self.pointer_in = false;
-        const v = self.view orelse return;
-        send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_LEAVE, v, c.WPE_INPUT_SOURCE_MOUSE, 0, self.modifiers(), -1, -1, 0, 0), v);
-    }
-
-    fn modifiers(self: *const Platform) c.WPEModifiers {
-        const m = self.disp.mods;
-        var r: c.WPEModifiers = 0;
-        if (m.shift) r |= c.WPE_MODIFIER_KEYBOARD_SHIFT;
-        if (m.ctrl) r |= c.WPE_MODIFIER_KEYBOARD_CONTROL;
-        if (m.alt) r |= c.WPE_MODIFIER_KEYBOARD_ALT;
-        return r | self.held;
     }
 
     /// A window coordinate, laid out, on the page.
@@ -213,10 +224,10 @@ pub const Platform = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
+    /// A new view's toplevel starts at the pages' size and scale.
     fn toplevelCreated(ctx: ?*anyopaque, toplevel: ?*c.WPEToplevel) callconv(.c) void {
         const self = of(ctx);
         const t = toplevel orelse return;
-        self.toplevel = t;
         if (self.scale > 0) c.wpe_toplevel_scale_changed(t, self.scale);
         if (self.rect.w > 0 and self.rect.h > 0) c.wpe_toplevel_resized(t, self.rect.w, self.rect.h);
         c.wpe_toplevel_state_changed(t, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
@@ -227,9 +238,8 @@ pub const Platform = struct {
         return 0;
     }
 
-    fn toplevelSetTitle(ctx: ?*anyopaque, _: ?*c.WPEToplevel, title: [*c]const u8) callconv(.c) void {
-        if (title) |t| of(ctx).win.setTitle(std.mem.span(t));
-    }
+    /// The window is named after the tab shown, by the browser.
+    fn toplevelSetTitle(_: ?*anyopaque, _: ?*c.WPEToplevel, _: [*c]const u8) callconv(.c) void {}
 
     fn getScreen(ctx: ?*anyopaque) callconv(.c) ?*c.WPEScreen {
         return of(ctx).screen;
@@ -281,17 +291,42 @@ pub const Platform = struct {
         return k;
     }
 
-    fn setCursor(ctx: ?*anyopaque, _: ?*c.WPEView, name: [*c]const u8) callconv(.c) void {
+    fn setCursor(ctx: ?*anyopaque, view: ?*c.WPEView, name: [*c]const u8) callconv(.c) void {
         const self = of(ctx);
-        self.cursor = cursorNamed(if (name) |n| std.mem.span(n) else "default");
-        if (self.pointer_in) self.win.setCursor(self.cursor);
+        const p = pageOf(view) orelse return;
+        p.cursor = cursorNamed(if (name) |n| std.mem.span(n) else "default");
+        if (self.active == p and p.pointer_in) self.win.setCursor(p.cursor);
+    }
+
+    fn renderBuffer(ctx: ?*anyopaque, view: ?*c.WPEView, buffer: ?*c.WPEBuffer, err: [*c][*c]c.GError) callconv(.c) c.gboolean {
+        const self = of(ctx);
+        const v = view orelse return 0;
+        const b = buffer orelse return 0;
+        const wl = self.wrap(v, b) orelse {
+            c.g_set_error_literal(err, c.wpe_view_error_quark(), c.WPE_VIEW_ERROR_RENDER_FAILED, "Failed to render buffer: can't make a Wayland buffer for it");
+            return 0;
+        };
+        const p = pageOf(v) orelse return 0;
+        if (self.active != p or self.rect.w <= 0 or self.rect.h <= 0) {
+            // Hidden: WebKit may go on.
+            c.wpe_view_buffer_rendered(v, b);
+            c.wpe_view_buffer_released(v, b);
+            return 1;
+        }
+        _ = c.g_object_ref(b);
+        if (p.shown) |old| c.g_object_unref(old);
+        p.shown = b;
+        p.awaiting_frame = true;
+        p.embed.attach(wl);
+        return 1;
     }
 
     // ---- showing frames ----
 
     /// A wl_buffer made for a WPEBuffer, kept on it as its user data.
     const Wrapped = struct {
-        platform: *Platform,
+        /// The view the buffer is for, until it is gone (a weak pointer).
+        view: ?*c.WPEView,
         buffer: *c.WPEBuffer,
         wl: *c.struct_wl_buffer,
         /// A shared-memory copy's pixels, mapped.
@@ -299,6 +334,7 @@ pub const Platform = struct {
 
         fn destroy(data: ?*anyopaque) callconv(.c) void {
             const w: *Wrapped = @ptrCast(@alignCast(data));
+            if (w.view) |v| c.g_object_remove_weak_pointer(@ptrCast(v), @ptrCast(&w.view));
             c.wl_buffer_destroy(w.wl);
             if (w.shm.len > 0) _ = c.munmap(w.shm.ptr, w.shm.len);
             gpa.destroy(w);
@@ -308,35 +344,18 @@ pub const Platform = struct {
 
         fn onRelease(data: ?*anyopaque, _: ?*c.struct_wl_buffer) callconv(.c) void {
             const w: *Wrapped = @ptrCast(@alignCast(data));
-            if (w.platform.view) |v| c.wpe_view_buffer_released(v, w.buffer);
+            const v = w.view orelse return;
+            // A hidden page's last frame stays its own, to show again as
+            // it is: WebKit draws nothing new for a page that did not
+            // change. It is released once a frame replaces it.
+            if (pageOf(v)) |p| if (p.shown == w.buffer and p.platform.active != p) return;
+            c.wpe_view_buffer_released(v, w.buffer);
         }
     };
 
-    fn renderBuffer(ctx: ?*anyopaque, view: ?*c.WPEView, buffer: ?*c.WPEBuffer, err: [*c][*c]c.GError) callconv(.c) c.gboolean {
-        const self = of(ctx);
-        const v = view orelse return 0;
-        const b = buffer orelse return 0;
-        const wl = self.wrap(b) orelse {
-            c.g_set_error_literal(err, c.wpe_view_error_quark(), c.WPE_VIEW_ERROR_RENDER_FAILED, "Failed to render buffer: can't make a Wayland buffer for it");
-            return 0;
-        };
-        if (self.rect.w <= 0 or self.rect.h <= 0) {
-            // Hidden: WebKit may go on.
-            c.wpe_view_buffer_rendered(v, b);
-            c.wpe_view_buffer_released(v, b);
-            return 1;
-        }
-        _ = c.g_object_ref(b);
-        if (self.shown) |old| c.g_object_unref(old);
-        self.shown = b;
-        self.awaiting_frame = true;
-        self.page.attach(wl);
-        return 1;
-    }
-
     /// `b`'s wl_buffer, made the first time it is shown; a shared-memory
     /// buffer's pixels are copied each time.
-    fn wrap(self: *Platform, b: *c.WPEBuffer) ?*c.struct_wl_buffer {
+    fn wrap(self: *Platform, view: *c.WPEView, b: *c.WPEBuffer) ?*c.struct_wl_buffer {
         if (c.wpe_buffer_get_user_data(b)) |data| {
             const w: *Wrapped = @ptrCast(@alignCast(data));
             if (w.shm.len > 0) copyPixels(w.shm, b);
@@ -345,7 +364,7 @@ pub const Platform = struct {
         const width = c.wpe_buffer_get_width(b);
         const height = c.wpe_buffer_get_height(b);
         const w = gpa.create(Wrapped) catch return null;
-        w.* = .{ .platform = self, .buffer = b, .wl = undefined };
+        w.* = .{ .view = view, .buffer = b, .wl = undefined };
         if (isA(b, c.wpe_buffer_dma_buf_get_type())) {
             const d: *c.WPEBufferDMABuf = @ptrCast(b);
             var planes: [4]client.Dmabuf.Plane = undefined;
@@ -377,6 +396,7 @@ pub const Platform = struct {
             gpa.destroy(w);
             return null;
         }
+        c.g_object_add_weak_pointer(@ptrCast(view), @ptrCast(&w.view));
         _ = c.wl_buffer_add_listener(w.wl, &Wrapped.listener, w);
         c.wpe_buffer_set_user_data(b, w, Wrapped.destroy);
         return w.wl;
@@ -410,16 +430,99 @@ pub const Platform = struct {
         const n = @min(len, dst.len);
         @memcpy(dst[0..n], src[0..n]);
     }
+};
+
+/// One tab's WPEView, in an embedded surface of its own, hidden while
+/// another tab is shown.
+pub const Page = struct {
+    platform: *Platform,
+    view: *c.WPEView,
+    toplevel: ?*c.WPEToplevel,
+    embed: *client.Embedded,
+    /// The buffer shown, told rendered at the next frame callback.
+    shown: ?*c.WPEBuffer = null,
+    awaiting_frame: bool = false,
+    /// The pointer's look WebKit asked for, shown while over the page.
+    cursor: ui.Context.Cursor = .default,
+    pointer_in: bool = false,
+    /// Buttons held that were pressed on the page: it gets the pointer
+    /// until they are let go.
+    held: u32 = 0,
+    /// The keys pressed on the page (by evdev code): it is told of their
+    /// release, and of no other key's.
+    keys: std.bit_set.StaticBitSet(768) = .empty,
+
+    /// A page for `view`, hidden until `Platform.show`.
+    pub fn create(platform: *Platform, view: *c.WPEView) !*Page {
+        const embed = try platform.win.embed();
+        errdefer embed.destroy();
+        const p = try gpa.create(Page);
+        errdefer gpa.destroy(p);
+        p.* = .{ .platform = platform, .view = view, .toplevel = c.wpe_view_get_toplevel(view), .embed = embed };
+        try platform.pages.append(gpa, p);
+        embed.frame = .{ .ctx = p, .f = onFrame };
+        c.g_object_set_data(@ptrCast(view), page_key, p);
+        p.resize();
+        // A view is mapped as it joins its toplevel.
+        c.wpe_view_unmap(view);
+        return p;
+    }
+
+    /// Hides the page and forgets it; the web view is the caller's to
+    /// release.
+    pub fn destroy(p: *Page) void {
+        const pl = p.platform;
+        if (pl.active == p) {
+            p.leave();
+            pl.active = null;
+        }
+        for (pl.pages.items, 0..) |x, i| if (x == p) {
+            _ = pl.pages.orderedRemove(i);
+            break;
+        };
+        c.g_object_set_data(@ptrCast(p.view), page_key, null);
+        c.wpe_view_focus_out(p.view);
+        c.wpe_view_unmap(p.view);
+        p.embed.destroy();
+        if (p.shown) |b| c.g_object_unref(b);
+        gpa.destroy(p);
+    }
+
+    fn resize(p: *Page) void {
+        const r = p.platform.rect;
+        if (r.w <= 0 or r.h <= 0) return;
+        if (p.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);
+        c.wpe_view_resized(p.view, r.w, r.h);
+    }
+
+    fn leave(p: *Page) void {
+        if (!p.pointer_in) return;
+        p.pointer_in = false;
+        send(c.wpe_event_pointer_move_new(c.WPE_EVENT_POINTER_LEAVE, p.view, c.WPE_INPUT_SOURCE_MOUSE, 0, p.modifiers(), -1, -1, 0, 0), p.view);
+    }
+
+    fn modifiers(p: *const Page) c.WPEModifiers {
+        const m = p.platform.disp.mods;
+        var r: c.WPEModifiers = 0;
+        if (m.shift) r |= c.WPE_MODIFIER_KEYBOARD_SHIFT;
+        if (m.ctrl) r |= c.WPE_MODIFIER_KEYBOARD_CONTROL;
+        if (m.alt) r |= c.WPE_MODIFIER_KEYBOARD_ALT;
+        return r | p.held;
+    }
 
     /// The compositor is ready for another frame: the one shown was.
     fn onFrame(ctx: *anyopaque, _: u32) void {
-        const self: *Platform = @ptrCast(@alignCast(ctx));
-        if (!self.awaiting_frame) return;
-        self.awaiting_frame = false;
-        const v = self.view orelse return;
-        if (self.shown) |b| c.wpe_view_buffer_rendered(v, b);
+        const p: *Page = @ptrCast(@alignCast(ctx));
+        if (!p.awaiting_frame) return;
+        p.awaiting_frame = false;
+        if (p.shown) |b| c.wpe_view_buffer_rendered(p.view, b);
     }
 };
+
+fn pageOf(view: ?*c.WPEView) ?*Page {
+    const v = view orelse return null;
+    return @ptrCast(@alignCast(c.g_object_get_data(@ptrCast(v), page_key)));
+}
 
 fn send(e: ?*c.WPEEvent, v: *c.WPEView) void {
     const ev = e orelse return;
