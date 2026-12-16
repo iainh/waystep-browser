@@ -40,8 +40,9 @@ const crash_page = @import("crash_page.zig");
 const gpa = std.heap.c_allocator;
 
 const address_id = Id.of("address", 0);
-/// The widest a tab grows.
-const tab_max_w = 220;
+/// The tabs over the page, which holds the toolbar and, in a well under
+/// it, the web view.
+const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true };
 const max_completions = 8;
 const find_id = Id.of("find", 0);
 /// The most matches find in page counts.
@@ -160,6 +161,7 @@ const App = struct {
     platform: Platform = undefined,
     tabs: std.ArrayList(*Tab) = .empty,
     current: usize = 0,
+    tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
     history: History,
@@ -327,34 +329,21 @@ const App = struct {
 
     // ---- laying out ----
 
-    fn tabHeight(app: *const App) i32 {
-        return app.ui.theme.metrics.button_height + 2;
-    }
-
-    /// The tabs and toolbar's height: the page starts below it.
-    fn barHeight(app: *const App) i32 {
-        return 3 + app.tabHeight() + app.ui.theme.metrics.button_height + 8;
-    }
-
     /// Lays out and handles the tabs and the toolbar, and places the page
     /// under them.
     fn pass(app: *App) !void {
         const u = &app.ui;
         const pal = &u.theme.palette;
-        const w = app.win.width;
-        const th = app.tabHeight();
-        const strip = 3 + th;
-        u.fill(.{ .x = 0, .y = 0, .w = w, .h = strip }, pal.shade);
-        u.fill(.{ .x = 0, .y = strip, .w = w, .h = app.barHeight() - strip }, pal.gray);
-        u.fill(.{ .x = 0, .y = strip - 1, .w = w, .h = 1 }, pal.outline);
-        try app.tabBar(strip);
+        // The downloads along the foot, under the tabs' page.
+        const dl_h = app.downloads.height(u);
+        const area = app.tabBar(.{ .w = app.win.width, .h = app.win.height - dl_h });
         // Its last tab closed: the window is going.
         if (app.tabs.items.len == 0) return;
 
-        // The toolbar.
+        // The toolbar, at the top of the page.
         const bh = u.theme.metrics.button_height;
-        const y = strip + 4;
-        var x: i32 = 4;
+        const y = area.y;
+        var x: i32 = area.x;
         const wv = app.tab().web_view;
         inline for (.{ .{ "Back", 0 }, .{ "Forward", 1 }, .{ "Reload", 2 } }) |b| {
             const bw = u.buttonWidth(b[0], 60);
@@ -391,7 +380,7 @@ const App = struct {
             x += bw + 4;
         }
         const fh = u.theme.metrics.field_height;
-        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = w - x - 4, .h = fh };
+        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - x, .h = fh };
         app.address_rect = field;
         const had_focus = u.focus == address_id;
         switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
@@ -406,13 +395,13 @@ const App = struct {
         const co = &app.completion;
         co.row_h = u.theme.metrics.row_height;
         co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
-        // The page, then the find bar and the downloads along the foot.
-        const dl_h = app.downloads.height(u);
+        // The web page in a well, then the find bar on its foot.
         const find_h = if (app.find.open) bh + 8 else 0;
-        const page_h = @max(0, app.win.height - app.barHeight() - find_h - dl_h);
-        app.platform.place(.{ .x = 0, .y = app.barHeight(), .w = w, .h = page_h });
-        if (app.find.open) try app.findBar(.{ .x = 0, .y = app.barHeight() + page_h, .w = w, .h = find_h });
-        if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = w, .h = dl_h });
+        const well: Rect = .{ .x = area.x, .y = y + bh + 4, .w = area.w, .h = @max(2, area.y + area.h - (y + bh + 4) - find_h) };
+        if (u.painting()) u.canvas().outline(well, pal.outline);
+        app.platform.place(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
+        if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
+        if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
         if (app.tab().crashed) |k| {
             // Over the page, which is flushed first as under a dialog.
@@ -577,66 +566,21 @@ const App = struct {
         app.win.redraw();
     }
 
-    /// The row of tabs along the top, `strip` high, and the button that
-    /// opens one.
-    fn tabBar(app: *App, strip: i32) !void {
+    /// The tabs over `r`, the button that opens one, and the page below
+    /// them; returns where the page's contents go.
+    fn tabBar(app: *App, r: Rect) Rect {
         const u = &app.ui;
-        const pal = &u.theme.palette;
-        const f = u.theme.fonts.normal;
-        const th = app.tabHeight();
-        const n: i32 = @intCast(app.tabs.items.len);
-        const plus_w = th + 4;
-        const room = app.win.width - 8 - plus_w;
-        const tw = std.math.clamp(@divTrunc(room, n), 24, tab_max_w);
-        var action: union(enum) { none, select: usize, close: usize, new } = .none;
-        var x: i32 = 4;
-        for (app.tabs.items, 0..) |t, i| {
-            const chosen = i == app.current;
-            const r: Rect = .{ .x = x, .y = if (chosen) 3 else 5, .w = tw, .h = if (chosen) strip - 3 else strip - 6 };
-            const closable = tw >= 60;
-            const close_r: Rect = .{ .x = r.x + r.w - 20, .y = r.y + @divTrunc(r.h - 16, 2), .w = 16, .h = 16 };
-            // A middle click closes a tab, as in other browsers.
-            if (u.event == .press and u.event.press.button == c.BTN_MIDDLE and r.contains(u.pointer)) {
-                u.event = .none;
-                action = .{ .close = i };
-            }
-            if (closable and u.pressIn(Id.of("tab-close", i), close_r) != null) {
-                action = .{ .close = i };
-            } else if (u.pressIn(Id.of("tab", i), r) != null) {
-                if (!chosen) action = .{ .select = i };
-            }
-            _ = u.released(Id.of("tab-close", i));
-            _ = u.released(Id.of("tab", i));
-            if (u.painting()) {
-                const cv = u.canvas();
-                if (chosen) {
-                    // Open to the toolbar below it.
-                    cv.fill(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h + 1 }, pal.gray);
-                    cv.fill(.{ .x = r.x, .y = r.y, .w = r.w, .h = 1 }, pal.outline);
-                    cv.fill(.{ .x = r.x, .y = r.y, .w = 1, .h = r.h }, pal.outline);
-                    cv.fill(.{ .x = r.x + r.w - 1, .y = r.y, .w = 1, .h = r.h }, pal.outline);
-                    cv.fill(.{ .x = r.x + 1, .y = r.y + 1, .w = r.w - 2, .h = 1 }, pal.white);
-                } else ui.look.face(cv, pal, r, .normal, .vertical);
-                var buf: [256]u8 = undefined;
-                const label = ui.fit(f, t.title(), r.w - 12 - if (closable) @as(i32, 20) else 0, &buf);
-                u.text(f, r.x + 6, r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2), pal.black, label);
-                if (closable) {
-                    const cx: f32 = @floatFromInt(close_r.x + 4);
-                    const cy: f32 = @floatFromInt(close_r.y + 4);
-                    const col = if (close_r.contains(u.pointer)) pal.black else pal.dark_gray;
-                    cv.line(cx, cy, cx + 8, cy + 8, 1.5, .round, col);
-                    cv.line(cx + 8, cy, cx, cy + 8, 1.5, .round, col);
-                }
-            }
-            x += tw - 1;
-        }
-        if (u.button(Id.of("new-tab", 0), .{ .x = x + 4, .y = 4, .w = plus_w - 4, .h = th - 2 }, "+", .{})) action = .new;
-        switch (action) {
+        // Out of memory, this pass goes without the tabs and the page's
+        // frame; the next one draws them.
+        const titles = u.arena.allocator().alloc([]const u8, app.tabs.items.len) catch return ui.tabs.content(u, r, page_tabs);
+        for (titles, app.tabs.items) |*s, t| s.* = t.title();
+        switch (ui.tabs.tabs(u, .of("tabs", 0), r, titles, app.current, &app.tab_state, page_tabs)) {
             .none => {},
             .select => |i| app.select(i),
             .close => |i| app.closeTab(i),
             .new => app.openBlank(),
         }
+        return ui.tabs.content(u, r, page_tabs);
     }
 
     /// A blank tab, shown, with the address field ready to type in.
@@ -663,6 +607,11 @@ const App = struct {
     /// The completion list, over the page.
     fn overlay(ctx: *anyopaque, p: *ui.Paint) ?Rect {
         const app: *App = @ptrCast(@alignCast(ctx));
+        // The menu of the tabs, which lies over the toolbar and the page.
+        if (app.ui.menu != null) {
+            defer app.ui.surface = null;
+            return app.ui.overlay(p.surface());
+        }
         const co = &app.completion;
         if (!co.open) return null;
         const u = &app.ui;
@@ -696,7 +645,8 @@ const App = struct {
         const app: *App = @ptrCast(@alignCast(ctx));
         const u = &app.ui;
         const co = &app.completion;
-        switch (ev) {
+        // While the tabs' menu is open it has every event, over the page too.
+        if (u.menu == null or ev == .focus) switch (ev) {
             .key => |k| {
                 if (k.sym == c.XKB_KEY_F3) return app.findStep(k.mods.shift);
                 if (k.mods.ctrl and !k.mods.alt) switch (k.sym) {
@@ -782,11 +732,11 @@ const App = struct {
             },
             .scroll => |s| if (co.open and co.rect.contains(.{ .x = s.x, .y = s.y })) return,
             else => {},
-        }
+        };
         // While its dialog shows, the page sees only the release of a
         // button pressed on it before.
         const page_held = if (app.platform.active) |pg| pg.held != 0 else false;
-        const to_page = !app.tab().blocked() or (ev == .release and page_held);
+        const to_page = u.menu == null and (!app.tab().blocked() or (ev == .release and page_held));
         if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
             return;
