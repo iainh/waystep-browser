@@ -30,7 +30,7 @@ const GLibLoop = @import("glib_loop.zig").GLibLoop;
 const url = @import("url.zig");
 const history_mod = @import("history.zig");
 const History = history_mod.History;
-const menu = @import("menu.zig");
+const menu = toolkit.menu;
 const script_dialog = @import("script_dialog.zig");
 const ScriptDialog = script_dialog.ScriptDialog;
 const Downloads = @import("downloads.zig").Downloads;
@@ -907,7 +907,7 @@ const App = struct {
         return .{ .ctx = app, .choose = onMenuChoose, .dismissed = onMenuDismissed };
     }
 
-    fn onMenuChoose(ctx: *anyopaque, id: usize) void {
+    fn onMenuChoose(ctx: *anyopaque, id: usize, _: ?[]const u8) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.releaseMenu(id);
     }
@@ -1118,7 +1118,6 @@ test {
     _ = @import("platform.zig");
     _ = @import("url.zig");
     _ = @import("history.zig");
-    _ = @import("menu.zig");
     _ = @import("script_dialog.zig");
     _ = @import("downloads.zig");
     _ = @import("bookmarks.zig");
