@@ -73,7 +73,8 @@ otherwise takes it off the bar.
 
 ## Building
 
-It needs Zig 0.17.1, WayStep's source tree beside it (`../waystep`), and
+It needs Zig 0.17.1, [wstk](https://github.com/iainh/wstk), the WayStep Toolkit, checked out beside it
+(`../wstk`), and
 WPE WebKit 2.54 or later built with the WPEPlatform API
 (`wpe-webkit-2.0`, found with pkg-config). On Gentoo, `net-libs/wpewebkit`
 from the extras overlay provides it.
