@@ -11,6 +11,10 @@ const system_libs = [_][]const u8{
     "libpng",
     "libjpeg",
     "libdrm",
+    // WayStep's image decoders (src/render/raster/codec.c).
+    "libtiff-4",
+    "libwebp",
+    "librsvg-2.0",
 };
 
 pub fn build(b: *std.Build) void {
@@ -74,6 +78,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
+    for (system_libs) |lib| toolkit.linkSystemLibrary(lib, .{});
     toolkit.addCSourceFile(.{ .file = waystep.path("src/render/raster/codec.c") });
 
     const mod = b.createModule(.{
