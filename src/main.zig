@@ -742,27 +742,12 @@ const App = struct {
             return;
         }
         const had_focus = u.focus;
-        const e: ui.Event = switch (ev) {
-            .motion => |m| blk: {
-                u.pointer = .{ .x = m.x, .y = m.y };
-                break :blk .motion;
-            },
-            .leave => blk: {
-                u.pointer = .{ .x = -1, .y = -1 };
-                break :blk .motion;
-            },
-            .press => |p| .{ .press = .{ .button = p.button, .time = p.time } },
-            .release => |r| .{ .release = r.button },
-            .scroll => |s| .{ .scroll = s.steps },
-            .key => |k| .{ .key = .{ .key = .fromKeysym(k.sym, k.utf8), .mods = k.mods } },
-            .focus => unreachable,
-        };
+        const e = client.uiEvent(u, ev) orelse unreachable;
         u.begin(e, null);
         app.pass() catch |err| std.log.err("handling input: {t}", .{err});
         u.end();
         if (u.focus != had_focus) app.platform.focus(app.win.focused and app.pageHasKeyboard());
-        if (u.changed or e != .motion) app.win.redraw();
-        u.changed = false;
+        app.win.redrawAfter(u, e);
     }
 
     fn precise(ctx: *anyopaque, ev: client.Precise) void {
