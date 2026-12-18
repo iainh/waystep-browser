@@ -206,6 +206,20 @@ function portGone(id, error) {
 
 // ---- events from the browser ----
 
+// A relative address an add-on page gives, from that page.
+function fromPage(p) {
+    if (typeof p !== "string" || /^[a-z][a-z0-9+.-]*:/i.test(p)) return p;
+    try {
+        return new URL(p, location.href).href;
+    } catch (e) {
+        return p;
+    }
+}
+function withUrl(d) {
+    if (typeof d.url === "string") return Object.assign({}, d, { url: fromPage(d.url) });
+    if (Array.isArray(d.url)) return Object.assign({}, d, { url: d.url.map(fromPage) });
+    return d;
+}
 // Style sheets scripting.insertCSS put in this document, by text.
 const sheets = new Map();
 function dispatch(e) {
@@ -485,8 +499,8 @@ if (isPage) {
         query: fn("tabs.query", (a) => [a[0] || {}]),
         get: fn("tabs.get"),
         getCurrent: fn("tabs.getCurrent"),
-        create: fn("tabs.create", (a) => [a[0] || {}]),
-        update: fn("tabs.update", (a) => (typeof a[0] === "object" && a[0] !== null ? [null, a[0]] : [a[0], a[1] || {}])),
+        create: fn("tabs.create", (a) => [withUrl(a[0] || {})]),
+        update: fn("tabs.update", (a) => (typeof a[0] === "object" && a[0] !== null ? [null, withUrl(a[0])] : [a[0], withUrl(a[1] || {})])),
         remove: fn("tabs.remove"),
         reload: fn("tabs.reload", (a) => (typeof a[0] === "object" && a[0] !== null ? [null, a[0]] : [a[0] === undefined ? null : a[0], a[1] || {}])),
         duplicate: fn("tabs.duplicate"),
@@ -522,7 +536,7 @@ if (isPage) {
         getCurrent: fn("windows.getCurrent"),
         getLastFocused: fn("windows.getLastFocused"),
         getAll: fn("windows.getAll"),
-        create: fn("windows.create", (a) => [a[0] || {}]),
+        create: fn("windows.create", (a) => [withUrl(a[0] || {})]),
         update: fn("windows.update"),
         remove: unsupported("windows.remove"),
         onCreated: ev("windows.onCreated"),
@@ -549,6 +563,14 @@ if (isPage) {
         for (const f of ["setIcon", "setTitle", "getTitle", "setPopup", "getPopup", "setBadgeText", "getBadgeText",
             "setBadgeBackgroundColor", "getBadgeBackgroundColor", "setBadgeTextColor", "getBadgeTextColor",
             "enable", "disable", "isEnabled", "openPopup", "getUserSettings"]) action[f] = fn("browserAction." + f);
+        // Paths are from the calling page, as Firefox takes them.
+        action.setIcon = fn("browserAction.setIcon", (a) => {
+            const d = Object.assign({}, a[0]);
+            if (typeof d.path === "string") d.path = fromPage(d.path);
+            else if (d.path && typeof d.path === "object") d.path = Object.fromEntries(Object.entries(d.path).map(([k, v]) => [k, fromPage(v)]));
+            return [d];
+        });
+        action.setPopup = fn("browserAction.setPopup", (a) => [Object.assign({}, a[0], a[0] && typeof a[0].popup === "string" && a[0].popup ? { popup: fromPage(a[0].popup) } : {})]);
         action.onClicked = ev("browserAction.onClicked");
         if (manifest.browser_action) api.browserAction = action;
         if (manifest.action || cfg.mv3) api.action = action;
