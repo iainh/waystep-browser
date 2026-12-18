@@ -44,6 +44,7 @@ const crash_page = @import("crash_page.zig");
 const icons = @import("icons.zig");
 const bookmark_editor = @import("bookmark_editor.zig");
 const Favicons = @import("favicons.zig").Favicons;
+const session = @import("session.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -1494,12 +1495,35 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(uri);
         _ = try app.newTab(uri, null);
     }
+    // Without addresses, the tabs open when it last quit.
+    const session_path = dataPath(init.environ_map, "session");
+    var shown: usize = 0;
+    if (args.len == 1) if (session_path) |p| if (session.load(gpa, p)) |s| {
+        defer s.deinit(gpa);
+        for (s.uris) |su| _ = try app.newTab(su, null);
+        shown = s.current;
+    };
     if (app.tabs.items.len == 0) {
         _ = try app.newTab(null, null);
         app.ui.focus = address_id;
     }
-    app.select(0);
+    app.select(shown);
     app.disp.run();
+
+    // Its tabs, kept for the next start; none when the last was closed.
+    if (session_path) |p| {
+        const uris = try gpa.alloc([]const u8, app.tabs.items.len);
+        defer gpa.free(uris);
+        var n: usize = 0;
+        var current: usize = 0;
+        for (app.tabs.items, 0..) |t, i| {
+            if (t.uri().len == 0) continue;
+            if (i == app.current) current = n;
+            uris[n] = t.uri();
+            n += 1;
+        }
+        session.save(gpa, p, uris[0..n], current);
+    }
 }
 
 test {
@@ -1512,4 +1536,5 @@ test {
     _ = @import("bookmark_editor.zig");
     _ = @import("crash_page.zig");
     _ = @import("favicons.zig");
+    _ = @import("session.zig");
 }

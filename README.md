@@ -14,9 +14,13 @@ WPEPlatform classes (`src/wpe_platform.c` and `src/platform.zig`).
 waystep-browser [URL...]
 ```
 
-Each address given opens in a tab; with none, a blank tab waits for
-one. The address field takes a URL, a host name such as `example.org`,
-a file path, or words to search for with DuckDuckGo. As you type, it
+Each address given opens in a tab; with none, the tabs open when the
+browser last quit come back, the one shown in front, or a blank tab
+waits for an address. They are kept in
+`$XDG_DATA_HOME/waystep-browser/session`.
+
+The address field takes a URL, a host name such as `example.org`, a
+file path, or words to search for with DuckDuckGo. As you type, it
 lists the pages you visited that match; Down and Up choose one, and
 Return or a click opens it. The pages visited are kept in
 `$XDG_DATA_HOME/waystep-browser/history` (`~/.local/share` when
