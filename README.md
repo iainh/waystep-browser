@@ -5,7 +5,8 @@
 
 For now it shows web pages in tabs in a toolkit window, under a toolbar
 with Back, Forward, Reload (Stop while a page loads) and an address
-field, drawn with icons from your icon theme. WebKit renders each
+field, drawn with icons from your icon theme; a line along the foot
+of the field shows how far the page has loaded. WebKit renders each
 page into a surface below the window, through the browser's own
 WPEPlatform classes (`src/wpe_platform.c` and `src/platform.zig`).
 
@@ -55,7 +56,8 @@ own. They
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A middle click on a tab closes it, and a link that opens a new window
-opens a tab after its own.
+opens a tab after its own. A middle click or Ctrl+click on a link
+opens it in a new tab behind the one shown.
 
 A right click on a page shows WebKit's menu for what is under the
 pointer, such as a link's Open Link in New Window and Copy Link. A

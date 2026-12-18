@@ -236,6 +236,7 @@ const App = struct {
         connect(wv, "notify::uri", &onUri, t);
         connect(wv, "notify::title", &onTitle, t);
         connect(wv, "notify::page-icons", &onPageIcons, t);
+        connect(wv, "notify::estimated-load-progress", &onProgress, t);
         connect(wv, "load-changed", &onLoadChanged, t);
         connect(wv, "create", &onCreate, t);
         connect(wv, "ready-to-show", &onReadyToShow, t);
@@ -443,6 +444,12 @@ const App = struct {
             .none => {},
         }
         if (had_focus and u.focus != address_id) app.closeCompletion();
+        // How far the page has loaded, along the foot of the field.
+        if (loading and u.painting()) {
+            const p = c.webkit_web_view_get_estimated_load_progress(wv);
+            const w: i32 = @intFromFloat(@as(f64, @floatFromInt(field.w - 4)) * std.math.clamp(p, 0.05, 1));
+            u.fill(.{ .x = field.x + 2, .y = field.y + field.h - 4, .w = w, .h = 2 }, pal.focus);
+        }
         const co = &app.completion;
         co.row_h = u.theme.metrics.row_height;
         co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
@@ -1112,6 +1119,10 @@ const App = struct {
     fn onPageIcons(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
         const u = c.webkit_web_view_get_uri(wv) orelse return;
         t.app.favicons.set(std.mem.span(u), c.webkit_web_view_get_page_icons(wv));
+    }
+
+    fn onProgress(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        if (t.app.tab() == t) t.app.win.redraw();
     }
 
     fn onFaviconsChanged(ctx: *anyopaque) void {
