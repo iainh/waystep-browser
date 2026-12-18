@@ -46,7 +46,8 @@ after the address field is lit when the page is bookmarked, and a
 click on it bookmarks the page or removes its bookmark. While there
 are bookmarks, a bar under the toolbar shows a button for each; a
 click opens one, a middle click opens it in a new tab, and » lists
-those that do not fit. A right click on one offers to open it, open
+those that do not fit. Drag one along the bar to move it; a line
+shows where it will go. A right click on one offers to open it, open
 it in a new tab, edit its name and address, move it left or right, or
 delete it; the Bookmarks menu's Edit This Bookmark edits the page's
 own. They

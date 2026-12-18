@@ -184,6 +184,8 @@ const App = struct {
     icons: icons.Icons,
     /// The dialog editing a bookmark, over the page.
     editor: ?bookmark_editor.Editor = null,
+    /// The bookmark being dragged along the bookmarks toolbar.
+    bar_drag: ?usize = null,
     completion: Completion = .{},
     home: ?[]const u8,
     find: Find,
@@ -651,23 +653,59 @@ const App = struct {
         const f = u.theme.fonts.normal;
         const list = app.bookmarks.items.items;
         const more_w = u.buttonWidth("»", r.h);
+        // Lay out the buttons that fit; the rest go in »'s menu.
+        var rects: [128]Rect = undefined;
+        var shown: usize = 0;
         var x = r.x;
         for (list, 0..) |b, i| {
+            if (i == rects.len) break;
             var buf: [256]u8 = undefined;
             const s = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 160, &buf);
             const bw = u.buttonWidth(s, 24);
             // The last needs no room for » after it.
             const room = r.x + r.w - x - (if (i + 1 < list.len) more_w + 4 else 0);
-            if (bw > room) {
-                const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
-                if (u.event == .press and u.event.press.button == c.BTN_LEFT and mr.contains(u.pointer)) {
-                    u.event = .none;
-                    app.openBookmarkList(mr, i);
-                }
-                _ = u.button(Id.of("bookmarks-more", 0), mr, "»", .{});
-                return;
+            if (bw > room) break;
+            rects[i] = .{ .x = x, .y = r.y, .w = bw, .h = r.h };
+            shown += 1;
+            x += bw + 4;
+        }
+        // A bookmark held and moved is dragged; let go, it moves to
+        // where the marker is instead of opening.
+        if (app.bar_drag == null and u.event == .motion) for (0..shown) |i| {
+            if (u.active == Id.of("bookmark", i) and @abs(u.pointer.x - u.press.x) > 4) {
+                app.bar_drag = i;
+                u.changed = true;
             }
-            const br: Rect = .{ .x = x, .y = r.y, .w = bw, .h = r.h };
+        };
+        if (app.bar_drag) |from| {
+            if (u.active != Id.of("bookmark", from)) {
+                app.bar_drag = null;
+            } else {
+                // The slot before the first button whose middle is right
+                // of the pointer.
+                var slot: usize = shown;
+                for (rects[0..shown], 0..) |br, i| if (u.pointer.x < br.x + @divTrunc(br.w, 2)) {
+                    slot = i;
+                    break;
+                };
+                if (u.event == .release) {
+                    u.event = .none;
+                    u.active = null;
+                    u.changed = true;
+                    app.bar_drag = null;
+                    app.moveBookmark(from, if (slot > from) slot - 1 else slot);
+                    return;
+                }
+                if (u.event == .motion) u.changed = true;
+                if (u.painting() and shown > 0) {
+                    const mx = if (slot < shown) rects[slot].x - 3 else rects[shown - 1].x + rects[shown - 1].w + 1;
+                    u.fill(.{ .x = mx, .y = r.y, .w = 2, .h = r.h }, u.theme.palette.focus);
+                }
+            }
+        }
+        for (list[0..shown], rects[0..shown], 0..) |b, br, i| {
+            var buf: [256]u8 = undefined;
+            const s = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 160, &buf);
             if (u.event == .press and u.event.press.button == c.BTN_MIDDLE and br.contains(u.pointer)) {
                 u.event = .none;
                 app.openInTab(b.uri);
@@ -676,8 +714,17 @@ const App = struct {
                 u.event = .none;
                 app.openBookmarkMenu(i, u.pointer);
             }
-            if (u.button(Id.of("bookmark", i), br, s, .{})) app.openBookmark(i);
-            x += bw + 4;
+            // While dragged, the button is not pressed: it is not let go
+            // on itself.
+            if (u.button(Id.of("bookmark", i), br, s, .{}) and app.bar_drag == null) app.openBookmark(i);
+        }
+        if (shown < list.len) {
+            const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
+            if (u.event == .press and u.event.press.button == c.BTN_LEFT and mr.contains(u.pointer)) {
+                u.event = .none;
+                app.openBookmarkList(mr, shown);
+            }
+            _ = u.button(Id.of("bookmarks-more", 0), mr, "»", .{});
         }
     }
 
@@ -1008,7 +1055,9 @@ const App = struct {
         // While its dialog shows, the page sees only the release of a
         // button pressed on it before.
         const page_held = if (app.platform.active) |pg| pg.held != 0 else false;
-        const to_page = u.menu == null and (!app.pageBlocked() or (ev == .release and page_held));
+        // A control the pointer holds, such as a bookmark being dragged,
+        // keeps it over the page until it is let go.
+        const to_page = u.menu == null and u.active == null and (!app.pageBlocked() or (ev == .release and page_held));
         if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
             return;
