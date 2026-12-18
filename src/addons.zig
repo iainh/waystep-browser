@@ -801,7 +801,7 @@ fn backgroundPage(a: *AddOn) ![]u8 {
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n<body>\n");
     for (a.manifest.background_scripts) |s| {
-        try out.appendSlice(gpa, "<script src=\"/");
+        try out.appendSlice(gpa, if (a.manifest.background_module) "<script type=\"module\" src=\"/" else "<script src=\"/");
         for (std.mem.trimStart(u8, s, "/")) |ch| switch (ch) {
             '"' => try out.appendSlice(gpa, "&quot;"),
             '&' => try out.appendSlice(gpa, "&amp;"),
@@ -1305,7 +1305,9 @@ const Pending = struct {
     addon: *AddOn,
     reply: *c.WebKitScriptMessageReply,
     waiting: std.ArrayList(*Frame) = .empty,
-    kind: enum { message, exec, css },
+    /// exec_scripting results are { frameId, result }; css frames
+    /// answer once their style sheet is in or out.
+    kind: enum { message, exec, exec_scripting, css },
     /// Results gathered, as a JSON array's elements.
     results: std.ArrayList(u8) = .empty,
     n_results: usize = 0,
@@ -1803,7 +1805,7 @@ fn settle(e: *Engine, p: *Pending) void {
     };
     switch (p.kind) {
         .message => finish(e, p.reply, null),
-        .exec => {
+        .exec, .exec_scripting => {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
             out.append(gpa, '[') catch {};
@@ -2446,7 +2448,7 @@ fn runScript(cl: *Call, kind: @FieldType(Pending, "kind"), targets: []const *Fra
 fn execResult(cl: *Call) !Answer {
     const e = cl.e;
     const p = findPending(e, try cl.int(0), cl.addon) orelse return .now;
-    if (p.kind != .exec) return .now;
+    if (p.kind == .message) return .now;
     const idx = std.mem.indexOfScalar(*Frame, p.waiting.items, cl.frame) orelse return .now;
     _ = p.waiting.orderedRemove(idx);
     const ok = cl.arg(1) == .bool and cl.arg(1).bool;
@@ -2461,10 +2463,16 @@ fn execResult(cl: *Call) !Answer {
         gpa.destroy(p);
         return .now;
     }
+    if (p.kind == .css) {
+        if (p.waiting.items.len == 0) settle(e, p);
+        return .now;
+    }
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const w = &out.writer;
+    if (p.kind == .exec_scripting) try w.print("{{\"frameId\":{d},\"result\":", .{cl.frame.id});
     try std.json.Stringify.value(cl.arg(2), .{}, w);
+    if (p.kind == .exec_scripting) try w.writeByte('}');
     if (p.n_results > 0) try p.results.append(gpa, ',');
     try p.results.appendSlice(gpa, out.written());
     p.n_results += 1;
@@ -2514,6 +2522,120 @@ fn tabCss(cl: *Call, t: *Tab, css: []const u8, all_frames: bool, user: bool, rem
     };
     try v.sheets.append(gpa, .{ .addon = cl.addon, .css = copy, .sheet = sheet });
     c.webkit_user_content_manager_add_style_sheet(v.ucm, sheet);
+    return .now;
+}
+
+/// The tab and content-script frames `details.target` of a scripting
+/// call names: frameIds, allFrames, or the top frame.
+fn scriptingTargets(cl: *Call, d: std.json.ObjectMap, list: *std.ArrayList(*Frame)) !*Tab {
+    const target = switch (field(d, "target")) {
+        .object => |o| o,
+        else => return cl.fail("target must be given", .{}),
+    };
+    const t = tabById(cl.e, intOf(field(target, "tabId")) orelse -1) orelse return cl.fail("Invalid tab ID", .{});
+    if (!cl.addon.mayAccess(tabUrl(t), t.id)) return cl.fail("Missing host permission for the tab", .{});
+    var ids: ?[]const i64 = null;
+    if (field(target, "frameIds") == .array) {
+        var l: std.ArrayList(i64) = .empty;
+        for (field(target, "frameIds").array.items) |x| try l.append(cl.a, intOf(x) orelse return cl.fail("Invalid frame ID", .{}));
+        ids = l.items;
+    }
+    try scriptFrames(cl, t, fieldBool(target, "allFrames") orelse false, ids, list);
+    if (ids) |want| for (want) |id| {
+        for (list.items) |f| {
+            if (f.id == id) break;
+        } else return cl.fail("No frame with id {d} in tab {d}", .{ id, t.id });
+    };
+    if (list.items.len == 0) return cl.fail("Missing host permission for the tab, or its page has not loaded", .{});
+    return t;
+}
+
+fn scriptingExecuteScript(cl: *Call) !Answer {
+    const d = try cl.obj(0);
+    var code: std.ArrayList(u8) = .empty;
+    if (fieldStr(d, "func")) |func| {
+        // The function's source, called with its arguments as JSON.
+        const args = field(d, "args");
+        const json = if (args == .array) try std.json.Stringify.valueAlloc(cl.a, args, .{}) else "[]";
+        try code.print(cl.a, "({s})(...{s})", .{ func, json });
+    } else if (field(d, "files") == .array) {
+        for (field(d, "files").array.items) |f| {
+            if (f != .string) return cl.fail("files must be strings", .{});
+            try code.appendSlice(cl.a, cl.addon.file(f.string) orelse return cl.fail("Unable to load script: {s}", .{f.string}));
+            try code.appendSlice(cl.a, "\n;");
+        }
+    } else return cl.fail("func or files must be given", .{});
+    var targets: std.ArrayList(*Frame) = .empty;
+    const t = try scriptingTargets(cl, d, &targets);
+    if (fieldStr(d, "world")) |w| if (std.mem.eql(u8, w, "MAIN")) return runMainWorld(cl, t, code.items);
+    return runScript(cl, .exec_scripting, targets.items, code.items);
+}
+
+const MainRun = struct { e: *Engine, reply: *c.WebKitScriptMessageReply };
+
+/// scripting.executeScript in the page's own world: its top frame
+/// only, through WebKit.
+fn runMainWorld(cl: *Call, t: *Tab, code: []const u8) !Answer {
+    const r = try gpa.create(MainRun);
+    r.* = .{ .e = cl.e, .reply = cl.later() };
+    c.webkit_web_view_evaluate_javascript(t.web_view, code.ptr, @intCast(code.len), null, null, null, &onMainRun, r);
+    return .later;
+}
+
+fn onMainRun(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const r: *MainRun = @ptrCast(@alignCast(data));
+    defer gpa.destroy(r);
+    var err: ?*c.GError = null;
+    const v = c.webkit_web_view_evaluate_javascript_finish(@ptrCast(src), res, &err) orelse {
+        const m = if (err) |x| std.mem.span(x.message) else "the script failed";
+        finishError(r.e, r.reply, m);
+        if (err) |x| c.g_error_free(x);
+        return;
+    };
+    defer c.g_object_unref(v);
+    const json = c.jsc_value_to_json(v, 0);
+    defer if (json != null) c.g_free(json);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    out.print(gpa, "[{{\"frameId\":0,\"result\":{s}}}]", .{if (json != null) std.mem.span(json) else "null"}) catch {};
+    finish(r.e, r.reply, out.items);
+}
+
+/// scripting.insertCSS and removeCSS: each frame's content script puts
+/// the style sheet in its document or takes it out, so it reaches the
+/// tab the frame is in, whichever content manager its page runs on.
+fn scriptingCss(cl: *Call, remove: bool) !Answer {
+    const d = try cl.obj(0);
+    var css: std.ArrayList(u8) = .empty;
+    if (fieldStr(d, "css")) |x| try css.appendSlice(cl.a, x);
+    if (field(d, "files") == .array) for (field(d, "files").array.items) |f| {
+        if (f != .string) return cl.fail("files must be strings", .{});
+        try css.appendSlice(cl.a, cl.addon.file(f.string) orelse return cl.fail("Unable to load style sheet: {s}", .{f.string}));
+        try css.append(cl.a, '\n');
+    };
+    if (fieldStr(d, "css") == null and field(d, "files") != .array) return cl.fail("css or files must be given", .{});
+    var targets: std.ArrayList(*Frame) = .empty;
+    _ = try scriptingTargets(cl, d, &targets);
+    const p = try newPending(cl.e, cl, .css, targets.items);
+    var out: std.Io.Writer.Allocating = .init(cl.a);
+    const w = &out.writer;
+    try w.print("{{\"t\":\"css\",\"id\":{d},\"remove\":{},\"css\":", .{ p.id, remove });
+    try jstr(w, css.items);
+    try w.writeByte('}');
+    for (targets.items) |f| push(f, out.written());
+    return .later;
+}
+
+fn scriptingInsertCss(cl: *Call) !Answer {
+    return scriptingCss(cl, false);
+}
+
+fn scriptingRemoveCss(cl: *Call) !Answer {
+    return scriptingCss(cl, true);
+}
+
+fn scriptingRegistered(cl: *Call) !Answer {
+    try cl.out.writeAll("[]");
     return .now;
 }
 
@@ -4125,6 +4247,10 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "tabs.reload", tabsReload },
     .{ "tabs.duplicate", tabsDuplicate },
     .{ "tabs.executeScript", tabsExecuteScript },
+    .{ "scripting.executeScript", scriptingExecuteScript },
+    .{ "scripting.insertCSS", scriptingInsertCss },
+    .{ "scripting.removeCSS", scriptingRemoveCss },
+    .{ "scripting.getRegisteredContentScripts", scriptingRegistered },
     .{ "tabs.insertCSS", tabsInsertCss },
     .{ "tabs.removeCSS", tabsRemoveCss },
     .{ "tabs.sendMessage", tabsSendMessage },

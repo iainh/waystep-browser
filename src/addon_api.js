@@ -197,6 +197,8 @@ function portGone(id, error) {
 
 // ---- events from the browser ----
 
+// Style sheets scripting.insertCSS put in this document, by text.
+const sheets = new Map();
 function dispatch(e) {
     switch (e.t) {
     case "event": {
@@ -252,6 +254,24 @@ function dispatch(e) {
     case "portDisconnect":
         portGone(e.port, e.error);
         break;
+    case "css": {
+        // scripting.insertCSS and removeCSS: a style element each time
+        // it is inserted, the last one inserted going first.
+        const list = sheets.get(e.css) || [];
+        if (e.remove) {
+            const el = list.pop();
+            if (el) el.remove();
+        } else {
+            const el = document.createElement("style");
+            el.textContent = e.css;
+            (document.head || document.documentElement).appendChild(el);
+            list.push(el);
+        }
+        if (list.length) sheets.set(e.css, list);
+        else sheets.delete(e.css);
+        post("exec.result", [e.id, true, null]).catch(() => {});
+        break;
+    }
     case "exec": {
         const answer = (ok, v) => post("exec.result", [e.id, ok, v === undefined ? null : v]).catch(() => {});
         try {
@@ -593,6 +613,23 @@ if (isPage) {
             remove: fn("cookies.remove"),
             getAllCookieStores: fn("cookies.getAllCookieStores"),
             onChanged: ev("cookies.onChanged"),
+        };
+    }
+    if (perms.has("scripting")) {
+        api.scripting = {
+            // A function goes as its source, run with its arguments.
+            executeScript: fn("scripting.executeScript", (a) => {
+                const d = Object.assign({}, a[0]);
+                if (typeof d.func === "function") d.func = d.func.toString();
+                return [d];
+            }),
+            insertCSS: fn("scripting.insertCSS"),
+            removeCSS: fn("scripting.removeCSS"),
+            getRegisteredContentScripts: fn("scripting.getRegisteredContentScripts"),
+            registerContentScripts: unsupported("scripting.registerContentScripts"),
+            unregisterContentScripts: unsupported("scripting.unregisterContentScripts"),
+            updateContentScripts: unsupported("scripting.updateContentScripts"),
+            ExecutionWorld: { ISOLATED: "ISOLATED", MAIN: "MAIN" },
         };
     }
     if (perms.has("downloads")) {

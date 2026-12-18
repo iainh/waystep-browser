@@ -140,7 +140,10 @@ They are kept in `$XDG_DATA_HOME/waystep-browser/settings`.
 ## Add-ons
 
 The browser runs Firefox add-ons (WebExtensions), Manifest V2 and the
-parts of V3 that map onto it. `waystep-browser --install-addon FILE`
+parts of V3 that map onto it: `action`, `host_permissions`, and a
+background `service_worker`, which runs as a background page's only
+script (as an ES module when `background.type` is `module`), so
+worker-only APIs such as `importScripts` are missing. `waystep-browser --install-addon FILE`
 installs one from an `.xpi`, as does the Add-ons page, which
 Ctrl+Shift+A or the settings page's Manage Add-ons opens: it lists
 each add-on with its icon, version and description, and turns it on
@@ -164,7 +167,8 @@ the tabs showing its pages.
 
 They have `runtime` (messages and ports), `extension`, `i18n`,
 `storage` (`local`, `sync` and `session`), `tabs` (including
-`executeScript`, `insertCSS` and `sendMessage`), `windows`, `alarms`,
+`executeScript`, `insertCSS` and `sendMessage`), `scripting`
+(`executeScript`, `insertCSS` and `removeCSS`), `windows`, `alarms`,
 `browserAction`, `commands`, `menus`, `notifications` (through the
 desktop's notification service, or in the window), `cookies`,
 `downloads` and `permissions`. What an add-on calls or looks for that

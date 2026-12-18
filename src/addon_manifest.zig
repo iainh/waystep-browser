@@ -53,6 +53,8 @@ pub const Manifest = struct {
     host_strings: []const []const u8 = &.{},
     background_page: ?[]const u8 = null,
     background_scripts: []const []const u8 = &.{},
+    /// Whether its background scripts are ES modules ("type": "module").
+    background_module: bool = false,
     content_scripts: []const ContentScript = &.{},
     web_accessible: []const []const u8 = &.{},
     browser_action: ?Action = null,
@@ -106,6 +108,7 @@ pub const Manifest = struct {
             if (str(bg, "service_worker")) |sw| if (m.background_scripts.len == 0) {
                 m.background_scripts = try a.dupe([]const u8, &.{sw});
             };
+            if (str(bg, "type")) |ty| m.background_module = std.mem.eql(u8, ty, "module");
         }
         if (o.get("content_scripts")) |cs| if (cs == .array) {
             var list: std.ArrayList(ContentScript) = .empty;
@@ -406,6 +409,7 @@ test "V3 spellings" {
         \\{ "manifest_version": 3, "browser_specific_settings": { "gecko": { "id": "new@example.org" } },
         \\  "permissions": ["scripting"], "host_permissions": ["https://a.org/*"],
         \\  "action": { "default_title": "A" },
+        \\  "background": { "service_worker": "sw.js", "type": "module" },
         \\  "web_accessible_resources": [{ "resources": ["x.html", "y/*"], "matches": ["<all_urls>"] }],
         \\  "content_security_policy": { "extension_pages": "script-src 'self'" } }
     );
@@ -413,6 +417,8 @@ test "V3 spellings" {
     try t.expectEqualStrings("new@example.org", m.gecko_id.?);
     try t.expect(m.hostAllowed("https://a.org/q") and !m.hostAllowed("https://b.org/"));
     try t.expectEqualStrings("A", m.browser_action.?.title);
+    try t.expectEqualStrings("sw.js", m.background_scripts[0]);
+    try t.expect(m.background_module);
     try t.expectEqual(@as(usize, 2), m.web_accessible.len);
     try t.expectEqualStrings("script-src 'self'", m.csp.?);
     try t.expectError(error.BadManifest, Manifest.parse(arena.allocator(), "[1]"));
