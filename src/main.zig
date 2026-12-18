@@ -192,6 +192,8 @@ const App = struct {
     favicons: Favicons = undefined,
     /// The dialog editing a bookmark, over the page.
     editor: ?bookmark_editor.Editor = null,
+    /// The link a page's context menu was opened on, for Bookmark Link.
+    context_link: ?struct { uri: []u8, title: []u8 } = null,
     /// The bookmark being dragged along the bookmarks toolbar.
     bar_drag: ?usize = null,
     completion: Completion = .{},
@@ -1221,10 +1223,11 @@ const App = struct {
 
     /// The page's context menu, at the pointer. Its items are held, as
     /// WebKit empties the menu once the signal is handled.
-    fn onContextMenu(_: *c.WebKitWebView, cm: *c.WebKitContextMenu, _: *c.WebKitHitTestResult, t: *Tab) callconv(.c) c.gboolean {
+    fn onContextMenu(_: *c.WebKitWebView, cm: *c.WebKitContextMenu, hit: *c.WebKitHitTestResult, t: *Tab) callconv(.c) c.gboolean {
         const app = t.app;
         if (app.tab() != t or t.dialog != null) return 1;
         app.menus.close();
+        if (c.webkit_hit_test_result_context_is_link(hit) != 0) app.addBookmarkLink(cm, hit);
         var held: std.ArrayList(*c.WebKitContextMenuItem) = .empty;
         const items = contextItems(app.menus.alloc(), cm, &held) catch {
             for (held.items) |it| c.g_object_unref(it);
@@ -1238,6 +1241,39 @@ const App = struct {
         const r = app.platform.rect;
         app.menus.open(app.win, .{ .anchor = .{ r.x + x, r.y + y, 1, 1 } }, items, 0, null, app.menuTarget());
         return 1;
+    }
+
+    /// Bookmark Link, at the end of a link's menu: bookmarks the link
+    /// under its text, or its title, else its address. It is greyed out
+    /// when the link is bookmarked already.
+    fn addBookmarkLink(app: *App, cm: *c.WebKitContextMenu, hit: *c.WebKitHitTestResult) void {
+        const uri = cText(c.webkit_hit_test_result_get_link_uri(hit));
+        if (uri.len == 0) return;
+        const label = std.mem.trim(u8, cText(c.webkit_hit_test_result_get_link_label(hit)), " \t\r\n");
+        const title = if (label.len > 0) label else cText(c.webkit_hit_test_result_get_link_title(hit));
+        if (app.context_link) |l| {
+            gpa.free(l.uri);
+            gpa.free(l.title);
+        }
+        app.context_link = null;
+        const u = gpa.dupe(u8, uri) catch return;
+        const ti = gpa.dupe(u8, title) catch {
+            gpa.free(u);
+            return;
+        };
+        app.context_link = .{ .uri = u, .title = ti };
+        const action = c.g_simple_action_new("bookmark-link", null);
+        defer c.g_object_unref(action);
+        c.g_simple_action_set_enabled(action, @intFromBool(app.bookmarks.find(uri) == null));
+        connect(action, "activate", &onBookmarkLink, app);
+        c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
+        c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), "Bookmark Link", null));
+    }
+
+    fn onBookmarkLink(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        const l = app.context_link orelse return;
+        if (app.bookmarks.find(l.uri) == null) _ = app.bookmarks.toggle(l.uri, if (l.title.len > 0) l.title else l.uri);
+        app.win.redraw();
     }
 
     /// `cm`'s entries as the menus show them, each item held in `held`,

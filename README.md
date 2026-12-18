@@ -67,7 +67,8 @@ opens a tab after its own. A middle click or Ctrl+click on a link
 opens it in a new tab behind the one shown.
 
 A right click on a page shows WebKit's menu for what is under the
-pointer, such as a link's Open Link in New Window and Copy Link. A
+pointer, such as a link's Open Link in New Window and Copy Link, and
+Bookmark Link, which bookmarks the link under its text. A
 `<select>` lists its options below it, with option groups and the one
 chosen lit. Both are toolkit menus: Up, Down, Home, End and the page
 keys move through them, Return chooses and Escape closes.
