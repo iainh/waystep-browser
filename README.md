@@ -4,7 +4,8 @@
 [WPE WebKit](https://wpewebkit.org) and drawn with WayStep's toolkit.
 
 For now it shows web pages in tabs in a toolkit window, under a toolbar
-with Back, Forward, Reload and an address field. WebKit renders each
+with Back, Forward, Reload (Stop while a page loads) and an address
+field, drawn with icons from your icon theme. WebKit renders each
 page into a surface below the window, through the browser's own
 WPEPlatform classes (`src/wpe_platform.c` and `src/platform.zig`).
 
@@ -36,7 +37,9 @@ Return or a click opens it. The pages visited are kept in
 | Ctrl+Q | Quit |
 
 The Bookmarks menu in the toolbar lists your bookmarks, and its first
-entry bookmarks the page shown, checked when it is bookmarked. They
+entry bookmarks the page shown, checked when it is bookmarked. The star
+after the address field is lit when the page is bookmarked, and a
+click on it bookmarks the page or removes its bookmark. They
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A middle click on a tab closes it, and a link that opens a new window

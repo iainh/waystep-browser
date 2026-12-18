@@ -1,5 +1,7 @@
 //! waystep-browser: web pages in tabs in a WayStep toolkit window. A row
-//! of tabs and a toolbar with Back, Forward, Reload and an address field
+//! of tabs and a toolbar with Back, Forward, Reload (Stop while a page
+//! loads), Bookmarks, an address field and a bookmark star, with icons
+//! from the icon theme (src/icons.zig),
 //! sit over the page shown, which WebKit renders into a surface below
 //! the window (src/platform.zig). The address field completes from the
 //! pages visited (src/history.zig). A page's context menu and <select>
@@ -36,6 +38,7 @@ const ScriptDialog = script_dialog.ScriptDialog;
 const Downloads = @import("downloads.zig").Downloads;
 const Bookmarks = @import("bookmarks.zig").Bookmarks;
 const crash_page = @import("crash_page.zig");
+const icons = @import("icons.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -166,6 +169,7 @@ const App = struct {
     address_rect: Rect = .{},
     history: History,
     bookmarks: Bookmarks,
+    icons: icons.Icons,
     completion: Completion = .{},
     home: ?[]const u8,
     find: Find,
@@ -345,29 +349,25 @@ const App = struct {
         const y = area.y;
         var x: i32 = area.x;
         const wv = app.tab().web_view;
-        inline for (.{ .{ "Back", 0 }, .{ "Forward", 1 }, .{ "Reload", 2 } }) |b| {
-            const bw = u.buttonWidth(b[0], 60);
-            const enabled = switch (b[1]) {
-                0 => c.webkit_web_view_can_go_back(wv) != 0,
-                1 => c.webkit_web_view_can_go_forward(wv) != 0,
-                else => true,
-            };
-            if (u.button(Id.of(b[0], 0), .{ .x = x, .y = y, .w = bw, .h = bh }, b[0], .{ .enabled = enabled })) switch (b[1]) {
-                0 => c.webkit_web_view_go_back(wv),
-                1 => c.webkit_web_view_go_forward(wv),
-                else => c.webkit_web_view_reload(wv),
-            };
-            x += bw + 4;
-        }
+        const loading = c.webkit_web_view_is_loading(wv) != 0 and app.tab().crashed == null;
+        if (app.iconButton(Id.of("Back", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"go-previous", "Back", c.webkit_web_view_can_go_back(wv) != 0)) c.webkit_web_view_go_back(wv);
+        x += bh + 2;
+        if (app.iconButton(Id.of("Forward", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"go-next", "Forward", c.webkit_web_view_can_go_forward(wv) != 0)) c.webkit_web_view_go_forward(wv);
+        x += bh + 2;
+        // Reload, or Stop while the page loads.
+        if (loading) {
+            if (app.iconButton(Id.of("Stop", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"process-stop", "Stop", true)) c.webkit_web_view_stop_loading(wv);
+        } else if (app.iconButton(Id.of("Reload", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"view-refresh", "Reload", true)) c.webkit_web_view_reload(wv);
+        x += bh + 4;
         // Bookmarks, a menu that opens on the press, as menus do.
         {
-            const bw = u.buttonWidth("Bookmarks", 60);
+            const bw = app.labelledWidth("Bookmarks");
             const r: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
             if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
                 u.event = .none;
                 app.openBookmarks(r);
             }
-            _ = u.button(Id.of("bookmarks", 0), r, "Bookmarks", .{});
+            _ = app.iconButton(Id.of("bookmarks", 0), r, .@"user-bookmarks", "Bookmarks", true);
             x += bw + 4;
         }
         // The zoom level, when it is not 100%; a click puts it back.
@@ -379,8 +379,16 @@ const App = struct {
             if (u.button(Id.of("zoom", 0), .{ .x = x, .y = y, .w = bw, .h = bh }, s, .{})) app.zoom(.reset);
             x += bw + 4;
         }
+        // The star after the address field, lit when the page is
+        // bookmarked; a click bookmarks it or removes its bookmark.
+        {
+            const uri = app.tab().uri();
+            const marked = uri.len > 0 and app.bookmarks.find(uri) != null;
+            const r: Rect = .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh };
+            if (app.iconButton(Id.of("star", 0), r, if (marked) .starred else .@"non-starred", if (marked) "★" else "☆", uri.len > 0)) app.toggleBookmark();
+        }
         const fh = u.theme.metrics.field_height;
-        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - x, .h = fh };
+        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - bh - 4 - x, .h = fh };
         app.address_rect = field;
         const had_focus = u.focus == address_id;
         switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
@@ -426,6 +434,39 @@ const App = struct {
                 .cancel => app.answer(false),
             }
         }
+    }
+
+    /// A toolbar button showing theme icon `icon`, or `label` when no
+    /// theme draws it. A button wider than it is high shows `label` after
+    /// the icon (see `labelledWidth`). Returns true when it is clicked.
+    fn iconButton(app: *App, id: Id, r: Rect, icon: icons.Name, label: []const u8, enabled: bool) bool {
+        const u = &app.ui;
+        const img = app.icons.get(icon, enabled) orelse return u.button(id, r, label, .{ .enabled = enabled });
+        const clicked = u.button(id, r, "", .{ .enabled = enabled });
+        const n: i32 = @intCast(app.icons.px);
+        // Pushed in a pixel while pressed, as the face is.
+        const d: i32 = @intFromBool(u.active == id and r.contains(u.pointer));
+        const iy = r.y + @divTrunc(r.h - n, 2) + d;
+        if (r.w <= r.h) {
+            u.image(img, .{ .x = r.x + @divTrunc(r.w - n, 2) + d, .y = iy, .w = n, .h = n });
+            return clicked;
+        }
+        const f = u.theme.fonts.normal;
+        const ix = r.x + @divTrunc(r.h - n, 2) + d;
+        u.image(img, .{ .x = ix, .y = iy, .w = n, .h = n });
+        var buf: [256]u8 = undefined;
+        const tx = ix + n + 5;
+        const s = ui.fit(f, label, r.x + r.w - 6 - tx, &buf);
+        u.text(f, tx, r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2) + d, if (enabled) u.theme.palette.black else u.theme.palette.disabled, s);
+        return clicked;
+    }
+
+    /// The width of an icon button that shows `label` after its icon.
+    fn labelledWidth(app: *const App, label: []const u8) i32 {
+        const u = &app.ui;
+        const n: i32 = @intCast(app.icons.px);
+        // The icon's margin, the icon, the gap, the text and its margin.
+        return @divTrunc(u.theme.metrics.button_height - n, 2) + n + 5 + ui.textWidth(u.theme.fonts.normal, label) + 8;
     }
 
     /// The find bar in `r`: the text to find, Previous and Next, how many
@@ -1079,6 +1120,8 @@ pub fn main(init: std.process.Init) !void {
         .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
         .history = History.load(gpa, dataPath(init.environ_map, "history")),
         .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
+        // 16 pixels at the toolkit's 12-pixel font, larger with it.
+        .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(16, u.theme.metrics.button_height - 8))),
         .home = home,
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
         .menus = undefined,
