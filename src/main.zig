@@ -393,7 +393,12 @@ pub const App = struct {
         c.g_object_unref(t.web_view);
         gpa.destroy(t);
         if (app.tabs.items.len == 0) return app.disp.quit();
-        if (i < app.current or app.current >= app.tabs.items.len) app.current -|= 1;
+        // Another tab than the one shown: the page over it stays.
+        if (i != app.current) {
+            if (i < app.current) app.current -= 1;
+            return app.win.redraw();
+        }
+        if (app.current >= app.tabs.items.len) app.current -|= 1;
         app.select(app.current);
     }
 
@@ -1604,6 +1609,8 @@ pub const App = struct {
         const app = t.app;
         app.win.redraw();
         if (app.addons) |e| addons.tabUpdated(e, t, .{ .url = if (t.uri().len > 0) t.uri() else "about:blank" });
+        // An untitled page is called by its address.
+        if (app.tab() == t) app.updateTitle();
         if (app.tab() != t or app.ui.focus == address_id) return;
         app.address.setText(gpa, t.uri()) catch {};
     }

@@ -18,6 +18,7 @@ const handler = handlers && handlers[cfg.handler];
 if (!handler) return;
 const postMessage = handler.postMessage.bind(handler);
 const JSONparse = JSON.parse, JSONstringify = JSON.stringify;
+const windowOpen = window.open.bind(window);
 const isPage = cfg.kind === "page";
 const perms = new Set(cfg.perms);
 let frame = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join("");
@@ -26,7 +27,32 @@ let portSerial = 0;
 function post(n, a) {
     return postMessage(JSONstringify({ k: cfg.token, f: frame, n: n, a: a || [] }));
 }
-let ready = post("hello", [location.href, window === window.top]);
+// The add-on's pages open now, which the browser keeps up to date.
+let views = [];
+function topName() {
+    try {
+        return window.top.name;
+    } catch (e) {
+        return "";
+    }
+}
+function hello() {
+    return post("hello", [location.href, window === window.top, topName()]).then((raw) => {
+        try {
+            const r = JSONparse(raw);
+            if (Array.isArray(r.r)) views = r.r;
+        } catch (e) { /* none known */ }
+        return raw;
+    });
+}
+// A page the background page opened runs on its scripts: the browser
+// named its window, which says which page it is.
+if (isPage && cfg.background && topName().startsWith("waystep-view-") && topName() !== cfg.bgName) {
+    cfg.background = false;
+    cfg.name = topName();
+}
+if (isPage && window === window.top && cfg.name) window.name = cfg.name;
+let ready = hello();
 
 function call(n, args) {
     return ready.then(() => post(n, args)).then((raw) => {
@@ -195,6 +221,13 @@ function dispatch(e) {
         if (p) p.onMessage._fire([e.m, p]);
         break;
     }
+    case "views":
+        views = e.list;
+        break;
+    case "open":
+        // Only the background page is asked, for the add-on's own pages.
+        if (cfg.background && e.url.startsWith(location.origin + "/")) windowOpen(e.url, e.name);
+        break;
     case "portDisconnect":
         portGone(e.port, e.error);
         break;
@@ -235,7 +268,7 @@ window.addEventListener("pagehide", () => { post("bye", []).catch(() => {}); });
 window.addEventListener("pageshow", (e) => {
     if (!e.persisted) return;
     // Back from the back-forward cache: the browser forgot this frame.
-    ready = post("hello", [location.href, window === window.top]);
+    ready = hello();
     polling++;
     ready.then(() => poll(polling), () => {});
 });
@@ -332,7 +365,6 @@ if (perms.has("storage")) {
 const menuClicks = new Map();
 if (isPage) {
     Object.assign(runtime, {
-        getBackgroundPage: fn("runtime.getBackgroundPage", null),
         getBrowserInfo: fn("runtime.getBrowserInfo"),
         getPlatformInfo: fn("runtime.getPlatformInfo"),
         openOptionsPage: fn("runtime.openOptionsPage"),
@@ -349,18 +381,45 @@ if (isPage) {
         onPerformanceWarning: ev("runtime.onPerformanceWarning"),
         PlatformOs: { MAC: "mac", WIN: "win", ANDROID: "android", CROS: "cros", LINUX: "linux", OPENBSD: "openbsd" },
     });
-    // Only this page's own window is reachable: each of the add-on's
-    // pages is a web view of its own.
+    // The add-on's pages share a web process, and each window is named,
+    // so the others are found by name; only same-origin ones count.
+    const windowNamed = (n) => {
+        if (n === cfg.name) return window;
+        let w = null;
+        try {
+            w = windowOpen("", n);
+            if (!w || w.location.origin !== location.origin) return null;
+        } catch (e) {
+            return null;
+        }
+        return w;
+    };
+    const backgroundPage = () => {
+        if (cfg.background) return window;
+        return cfg.bgName ? windowNamed(cfg.bgName) : null;
+    };
     runtime.getBackgroundPage = function (cb) {
-        const p = call("runtime.isBackground", []).then((me) => (me ? window : null));
-        if (typeof cb === "function") { p.then(cb, () => cb(null)); return; }
+        const w = backgroundPage();
+        const p = w ? Promise.resolve(w) : Promise.reject(new Error("The add-on has no background page"));
+        if (typeof cb === "function") {
+            p.then((x) => cb(x), (e) => { lastError = { message: e.message }; try { cb(null); } finally { lastError = null; } });
+            return;
+        }
         return p;
     };
     Object.assign(extension, {
-        getBackgroundPage: () => (cfg.background ? window : null),
+        getBackgroundPage: backgroundPage,
         getViews: (q) => {
-            if (q && q.type && q.type !== cfg.view) return [];
-            return [window];
+            q = q || {};
+            const list = [];
+            for (const v of views) {
+                if (q.type && q.type !== v.t) continue;
+                if (q.tabId !== undefined && q.tabId !== v.tab) continue;
+                if (q.windowId !== undefined && q.windowId !== -2 && q.windowId !== 1) continue;
+                const w = windowNamed(v.n);
+                if (w && !list.includes(w)) list.push(w);
+            }
+            return list;
         },
         isAllowedIncognitoAccess: fn("extension.isAllowedIncognitoAccess"),
         isAllowedFileSchemeAccess: fn("extension.isAllowedFileSchemeAccess"),

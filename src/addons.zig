@@ -133,6 +133,8 @@ pub const AddOn = struct {
     sync: Area,
     session: Area,
     background: ?*View = null,
+    /// Its pages that its background page was asked to open.
+    opening: std.ArrayList(Opening) = .empty,
     action: BrowserAction = .{},
     menus: std.ArrayList(MenuItem) = .empty,
     alarms: std.ArrayList(*Alarm) = .empty,
@@ -249,6 +251,8 @@ pub const Engine = struct {
     /// The pop-up shown under a toolbar button.
     popup: ?*View = null,
     popup_addon: ?*AddOn = null,
+    /// The add-on whose background page is opening its pop-up.
+    popup_pending: ?*AddOn = null,
     popup_size: [2]i32 = .{ 0, 0 },
     popup_timer: c_uint = 0,
     /// The add-on whose pop-up the last press closed, so its button's
@@ -396,6 +400,8 @@ pub const Engine = struct {
         // may write to the clipboard when it asked to.
         c.webkit_settings_set_enable_javascript(a.settings, 1);
         c.webkit_settings_set_enable_developer_extras(a.settings, 1);
+        // Its background page opens its pop-up and tabs (see `Opening`).
+        c.webkit_settings_set_javascript_can_open_windows_automatically(a.settings, 1);
         return a;
     }
 
@@ -472,7 +478,22 @@ pub const Engine = struct {
     fn disable(e: *Engine, a: *AddOn) void {
         a.enabled = false;
         a.running = false;
-        if (e.popup_addon == a) closePopup(e);
+        if (e.popup_addon == a or e.popup_pending == a) closePopup(e);
+        for (a.opening.items) |o| {
+            if (o.reply) |r| finishError(e, r, "The add-on stopped");
+            gpa.free(o.url);
+        }
+        a.opening.clearAndFree(gpa);
+        // Its pages in tabs close, as they run on its background page's
+        // scripts and handlers.
+        var t: usize = e.app.tabs.items.len;
+        while (t > 0) {
+            t -= 1;
+            if (t >= e.app.tabs.items.len or !std.mem.startsWith(u8, e.app.tabs.items[t].uri(), a.base)) continue;
+            // The last tab closing would quit.
+            if (e.app.tabs.items.len == 1) _ = e.app.newTab(null, null) catch continue;
+            e.app.closeTab(t);
+        }
         if (a.background) |bg| {
             a.background = null;
             bg.destroy();
@@ -755,9 +776,11 @@ fn serve(e: *Engine, req: *c.WebKitURISchemeRequest, u: []const u8) !void {
 fn mayLoad(e: *Engine, a: *AddOn, req: *c.WebKitURISchemeRequest, path: []const u8) bool {
     if (match_pattern.accessible(a.manifest.web_accessible, path)) return true;
     if (c.webkit_uri_scheme_request_get_web_view(req)) |wv| {
-        if (viewOf(e, wv)) |v| if (v.owner() == a) return true;
-        // A tab showing one of its pages, or going to one.
         const vu = c.webkit_web_view_get_uri(wv);
+        // Its own view, or one its background page opened, loading the
+        // page it was opened for.
+        if (viewOf(e, wv)) |v| if (v.owner() == a or (v.opener == a and cText(vu).len == 0)) return true;
+        // A tab showing one of its pages, or going to one.
         if (vu != null and std.mem.startsWith(u8, std.mem.span(vu), a.base)) return true;
     }
     // A frame of its own in a web page, loading what it uses.
@@ -800,6 +823,10 @@ pub const View = struct {
     /// told apart.
     seq: u64 = 0,
     next_frame: i32 = 1,
+    /// The add-on whose background page opened it (see `Opening`).
+    opener: ?*AddOn = null,
+    /// Its number, which names its window for the add-ons' pages.
+    id: u32 = 0,
     /// For an add-on's view, its place in the platform.
     page: ?*Page = null,
     /// Style sheets tabs.insertCSS put in, until the page changes.
@@ -830,7 +857,20 @@ pub const View = struct {
         const app = e.app;
         const ucm = c.webkit_user_content_manager_new() orelse return error.NoContentManager;
         const mode: c_uint = if (a.manifest.manifest_version == 3) c.WEBKIT_WEB_EXTENSION_MODE_MANIFESTV3 else c.WEBKIT_WEB_EXTENSION_MODE_MANIFESTV2;
-        const wv: *c.WebKitWebView = @ptrCast(@alignCast(c.g_object_new(
+        // Its pages share the background page's web process, so they
+        // reach each other's windows (extension.getViews).
+        const wv: *c.WebKitWebView = @ptrCast(@alignCast(if (a.background) |bg| c.g_object_new(
+            c.webkit_web_view_get_type(),
+            "related-view",
+            bg.wv,
+            "settings",
+            a.settings,
+            "user-content-manager",
+            ucm,
+            "web-extension-mode",
+            mode,
+            @as(?*const u8, null),
+        ) else c.g_object_new(
             c.webkit_web_view_get_type(),
             "display",
             app.platform.display,
@@ -846,10 +886,12 @@ pub const View = struct {
         ) orelse return error.NoWebView));
         c.g_object_unref(ucm);
         const v = try gpa.create(View);
+        e.serial +%= 1;
         v.* = .{
             .e = e,
             .wv = wv,
             .ucm = ucm,
+            .id = e.serial,
             .kind = switch (kind) {
                 .background => .{ .background = a },
                 .popup => .{ .popup = a },
@@ -940,7 +982,8 @@ pub fn newContentManager(_: *Engine) ?*c.WebKitUserContentManager {
 pub fn attachTab(e: *Engine, t: *Tab) !void {
     const ucm = c.webkit_web_view_get_user_content_manager(t.web_view) orelse return error.NoContentManager;
     const v = try gpa.create(View);
-    v.* = .{ .e = e, .wv = t.web_view, .ucm = ucm, .kind = .{ .tab = t } };
+    e.serial +%= 1;
+    v.* = .{ .e = e, .wv = t.web_view, .ucm = ucm, .kind = .{ .tab = t }, .id = e.serial };
     try e.views.append(gpa, v);
     t.view = v;
     sync(e, v);
@@ -1087,6 +1130,10 @@ fn shim(e: *Engine, ar: Allocator, a: *AddOn, v: *const View, page: bool) ![:0]c
     try w.writeAll(a.manifest_json);
     try w.writeAll(",\"lang\":");
     try jstr(w, e.lang);
+    var nb: [96]u8 = undefined;
+    try w.writeAll(",\"name\":");
+    try jstr(w, viewName(&nb, a, v));
+    try w.print(",\"bgName\":\"{s}\"", .{if (a.manifest.background_page != null or a.manifest.background_scripts.len > 0) bgName(&nb, a) else ""});
     try w.print(",\"view\":\"{s}\",\"background\":{},\"mv3\":{},\"perms\":[", .{ v.kindName(), v.kind == .background, a.manifest.manifest_version == 3 });
     for (a.manifest.permissions, 0..) |p, i| {
         if (i > 0) try w.writeByte(',');
@@ -1120,6 +1167,52 @@ fn jstr(w: *std.Io.Writer, s: []const u8) !void {
     try std.json.Stringify.encodeJsonString(s, .{}, w);
 }
 
+/// The name of view `v`'s window, when it shows a page of add-on `a`.
+fn viewName(buf: *[96]u8, a: *const AddOn, v: *const View) []const u8 {
+    if (v.kind == .background) return bgName(buf, a);
+    return std.fmt.bufPrint(buf, "waystep-view-{s}-{d}", .{ a.key, v.id }) catch "";
+}
+
+fn bgName(buf: *[96]u8, a: *const AddOn) []const u8 {
+    return std.fmt.bufPrint(buf, "waystep-view-{s}-background", .{a.key}) catch "";
+}
+
+/// The view the background page of add-on `a` opened as window `name`.
+fn openedView(e: *const Engine, a: *const AddOn, name: []const u8) ?*View {
+    for (e.views.items) |v| if (v.opener == a) {
+        var nb: [96]u8 = undefined;
+        if (std.mem.eql(u8, viewName(&nb, a, v), name)) return v;
+    };
+    return null;
+}
+
+/// The add-on's own pages open now, as extension.getViews lists them:
+/// [{n: window name, t: type, tab: tabId}].
+fn writeViews(w: *std.Io.Writer, e: *const Engine, a: *const AddOn) !void {
+    try w.writeByte('[');
+    var first = true;
+    for (e.frames.items) |f| {
+        if (f.addon != a or !f.page or !f.top) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        var nb: [96]u8 = undefined;
+        try w.writeAll("{\"n\":");
+        try jstr(w, viewName(&nb, a, f.view));
+        try w.print(",\"t\":\"{s}\",\"tab\":{d}}}", .{ f.view.kindName(), if (f.tab()) |t| t.id else -1 });
+    }
+    try w.writeByte(']');
+}
+
+/// Tells the add-on's pages which of its pages are open.
+fn tellViews(e: *Engine, a: *const AddOn) void {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    out.writer.writeAll("{\"t\":\"views\",\"list\":") catch return;
+    writeViews(&out.writer, e, a) catch return;
+    out.writer.writeByte('}') catch return;
+    for (e.frames.items) |f| if (f.addon == a and f.page and f.top) push(f, out.written());
+}
+
 // ---- the bridge ----
 
 /// A frame where an add-on's script runs, in one world: its pages' or
@@ -1127,6 +1220,9 @@ fn jstr(w: *std.Io.Writer, s: []const u8) !void {
 /// until its page goes.
 const Frame = struct {
     view: *View,
+    /// The view whose handler its calls come through: a page the
+    /// background page opened has the background's (see `Opening`).
+    via: *View,
     addon: *AddOn,
     page: bool,
     /// The script's name for itself.
@@ -1379,7 +1475,7 @@ fn onScriptMessage(_: *c.WebKitUserContentManager, value: *c.JSCValue, reply: *c
 }
 
 fn findFrame(e: *const Engine, l: *const Link, key: []const u8) ?*Frame {
-    for (e.frames.items) |f| if (f.view == l.view and f.addon == l.addon and f.page == l.page and std.mem.eql(u8, f.key, key)) return f;
+    for (e.frames.items) |f| if (f.via == l.view and f.addon == l.addon and f.page == l.page and std.mem.eql(u8, f.key, key)) return f;
     return null;
 }
 
@@ -1387,7 +1483,11 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value) !*Frame {
     const url = if (args.len > 0 and args[0] == .string) args[0].string else return error.BadArgument;
     const top = args.len > 1 and args[1] == .bool and args[1].bool;
     if (l.page and !std.mem.startsWith(u8, url, l.addon.base)) return error.denied;
-    const v = l.view;
+    // A page the background page opened names its window's view.
+    const v = if (l.page and l.view.kind == .background and args.len > 2 and args[2] == .string)
+        openedView(e, l.addon, args[2].string) orelse l.view
+    else
+        l.view;
     if (findFrame(e, l, key)) |f| {
         const u = try gpa.dupe(u8, url);
         gpa.free(f.url);
@@ -1399,6 +1499,7 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value) !*Frame {
     errdefer gpa.destroy(f);
     f.* = .{
         .view = v,
+        .via = l.view,
         .addon = l.addon,
         .page = l.page,
         .key = try gpa.dupe(u8, key),
@@ -1413,6 +1514,7 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value) !*Frame {
     try e.frames.append(gpa, f);
     // The background page's first events.
     const a = l.addon;
+    if (l.page and top) tellViews(e, a);
     if (l.page and top and v.kind == .background) {
         if (a.install_reason) |reason| {
             var buf: [256]u8 = undefined;
@@ -1516,6 +1618,7 @@ fn removeFrame(e: *Engine, f: *Frame) void {
         }
         portLeave(e, p, f);
     }
+    if (f.page and f.top and f.addon.running) tellViews(e, f.addon);
     f.queue.deinit(gpa);
     gpa.free(f.key);
     gpa.free(f.url);
@@ -1819,6 +1922,12 @@ fn closePort(e: *Engine, p: *Port, from: ?*Frame, err: ?[]const u8) void {
 
 // ---- the calls every script makes ----
 
+/// A frame's first call: a page of the add-on is told its pages.
+fn callHello(cl: *Call) !Answer {
+    if (cl.frame.page) try writeViews(cl.out, cl.e, cl.addon);
+    return .now;
+}
+
 fn callPoll(cl: *Call) !Answer {
     const f = cl.frame;
     if (f.poll) |old| {
@@ -2049,8 +2158,17 @@ fn tabsCreate(cl: *Call) !Answer {
     const e = cl.e;
     const props = try cl.obj(0);
     const u = if (fieldStr(props, "url")) |s| try resolveUrl(cl, s) else null;
+    const active = fieldBool(props, "active") orelse true;
+    if (u) |s| if (std.mem.startsWith(u8, s, cl.addon.base)) if (backgroundFrame(e, cl.addon)) |f| {
+        const r = cl.later();
+        openByBackground(f, s, false, active, r) catch |err| {
+            c.webkit_script_message_reply_unref(r);
+            return err;
+        };
+        return .later;
+    };
     const t = try e.app.newTab(u, null);
-    if (fieldBool(props, "active") orelse true) e.app.select(e.app.indexOf(t).?);
+    if (active) e.app.select(e.app.indexOf(t).?);
     try writeTab(e, cl.out, t, cl.addon);
     return .now;
 }
@@ -2406,9 +2524,54 @@ pub fn openOptions(e: *Engine, a: *AddOn) bool {
         e.app.select(i);
         return true;
     };
+    if (backgroundFrame(e, a)) |f| {
+        openByBackground(f, u, false, true, null) catch return false;
+        return true;
+    }
     const t = e.app.newTab(u, null) catch return false;
     e.app.select(e.app.indexOf(t).?);
     return true;
+}
+
+/// A page of an add-on's that its background page was asked to open
+/// with window.open. The background is then the page's opener, and
+/// WebKit finds windows by name only between pages so related, so
+/// this lets the add-on's pages reach each other (extension.getViews).
+const Opening = struct {
+    url: [:0]u8,
+    /// The id of the view it becomes, which names its window.
+    id: u32,
+    /// In the pop-up, else in a tab.
+    popup: bool = false,
+    active: bool = true,
+    /// The tabs.create call to answer with the tab.
+    reply: ?*c.WebKitScriptMessageReply = null,
+};
+
+/// The top frame of add-on `a`'s background page, when it runs.
+fn backgroundFrame(e: *const Engine, a: *const AddOn) ?*Frame {
+    const bg = a.background orelse return null;
+    for (e.frames.items) |f| if (f.view == bg and f.page and f.top) return f;
+    return null;
+}
+
+/// Asks the background page in frame `f` to open `url`, an add-on
+/// page, as an `Opening` with the rest; `onExtensionCreate` takes the
+/// new view.
+fn openByBackground(f: *Frame, url: []const u8, popup: bool, active: bool, reply: ?*c.WebKitScriptMessageReply) !void {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const e = f.view.e;
+    e.serial +%= 1;
+    try out.writer.writeAll("{\"t\":\"open\",\"url\":");
+    try jstr(&out.writer, url);
+    try out.writer.print(",\"name\":\"waystep-view-{s}-{d}\"}}", .{ f.addon.key, e.serial });
+    const it: Opening = .{ .url = try gpa.dupeSentinel(u8, url, 0), .id = e.serial, .popup = popup, .active = active, .reply = reply };
+    f.addon.opening.append(gpa, it) catch |err| {
+        gpa.free(it.url);
+        return err;
+    };
+    push(f, out.written());
 }
 
 fn rtOpenOptionsPage(cl: *Call) !Answer {
@@ -2437,11 +2600,6 @@ fn rtReload(cl: *Call) !Answer {
 
 fn rtUpdateCheck(cl: *Call) !Answer {
     try cl.out.writeAll("{\"status\":\"no_update\"}");
-    return .now;
-}
-
-fn rtIsBackground(cl: *Call) !Answer {
-    try cl.out.print("{}", .{cl.frame.view.kind == .background});
     return .now;
 }
 
@@ -3758,7 +3916,7 @@ fn permissionsRequest(cl: *Call) !Answer {
 // ---- the table ----
 
 const handlers = std.StaticStringMap(Handler).initComptime(.{
-    .{ "hello", nothing },
+    .{ "hello", callHello },
     .{ "poll", callPoll },
     .{ "bye", callBye },
     .{ "log", callLog },
@@ -3778,7 +3936,6 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "runtime.setUninstallURL", rtSetUninstallUrl },
     .{ "runtime.reload", rtReload },
     .{ "runtime.requestUpdateCheck", rtUpdateCheck },
-    .{ "runtime.isBackground", rtIsBackground },
     .{ "extension.isAllowedIncognitoAccess", no },
     .{ "extension.isAllowedFileSchemeAccess", no },
     .{ "i18n.getAcceptLanguages", acceptLanguages },
@@ -3884,7 +4041,7 @@ fn onExtensionLoad(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, v: *View) cal
     if (event == c.WEBKIT_LOAD_STARTED or event == c.WEBKIT_LOAD_COMMITTED) {
         // An add-on's view stays on its own origin; a web address opens
         // in a tab instead.
-        if (!std.mem.startsWith(u8, u, a.base) and !std.mem.eql(u8, u, "about:blank")) {
+        if (u.len > 0 and !std.mem.startsWith(u8, u, a.base) and !std.mem.eql(u8, u, "about:blank")) {
             c.webkit_web_view_stop_loading(wv);
             log("[{s}] its {s} page may not go to {s}", .{ a.name, v.kindName(), u });
             if (std.mem.startsWith(u8, u, "http://") or std.mem.startsWith(u8, u, "https://")) v.e.app.openInTab(u);
@@ -3911,8 +4068,51 @@ fn onExtensionPolicy(_: *c.WebKitWebView, d: *c.WebKitPolicyDecision, kind: c.We
     return 1;
 }
 
-fn onExtensionCreate(_: *c.WebKitWebView, _: *c.WebKitNavigationAction, _: *View) callconv(.c) ?*c.WebKitWebView {
-    return null;
+/// The background page opened one of the add-on's pages it was asked
+/// to (see `Opening`): the new view is the pop-up or a tab. Pages
+/// cannot open other windows.
+fn onExtensionCreate(_: *c.WebKitWebView, nav: *c.WebKitNavigationAction, v: *View) callconv(.c) ?*c.WebKitWebView {
+    const e = v.e;
+    if (v.kind != .background) return null;
+    const a = v.owner().?;
+    if (a.opening.items.len == 0) return null;
+    const req = c.webkit_navigation_action_get_request(nav);
+    const want: []const u8 = if (req) |r| std.mem.span(c.webkit_uri_request_get_uri(r)) else "";
+    var at: usize = 0;
+    for (a.opening.items, 0..) |o, i| if (std.mem.eql(u8, o.url, want)) {
+        at = i;
+        break;
+    };
+    const o = a.opening.orderedRemove(at);
+    defer gpa.free(o.url);
+    if (o.popup) {
+        if (e.popup_pending != a) return null;
+        e.popup_pending = null;
+        const pv = View.createExtension(e, a, .popup) catch |err| {
+            log("[{s}] its pop-up could not be made: {t}", .{ a.name, err });
+            return null;
+        };
+        pv.id = o.id;
+        pv.opener = a;
+        showPopup(e, a, pv);
+        return pv.wv;
+    }
+    const t = e.app.newTab(null, v.wv) catch |err| {
+        if (o.reply) |r| finishError(e, r, @errorName(err));
+        return null;
+    };
+    if (t.view) |tv| {
+        tv.id = o.id;
+        tv.opener = a;
+    }
+    if (o.active) e.app.select(e.app.indexOf(t).?);
+    if (o.reply) |r| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        writeTab(e, &out.writer, t, a) catch {};
+        finish(e, r, out.written());
+    }
+    return t.web_view;
 }
 
 /// window.close() in the pop-up closes it.
@@ -3938,22 +4138,34 @@ pub const popup_max = [2]i32{ 800, 600 };
 /// Opens add-on `a`'s pop-up under its toolbar button.
 pub fn openPopup(e: *Engine, a: *AddOn) void {
     closePopup(e);
+    const u = std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ a.base, std.mem.trimStart(u8, a.action.popup, "/") }, 0) catch return;
+    defer gpa.free(u);
+    // Opened by the background page, when it runs, so they reach each
+    // other's windows.
+    if (backgroundFrame(e, a)) |f| {
+        openByBackground(f, u, true, true, null) catch return;
+        e.popup_pending = a;
+        return;
+    }
     const v = View.createExtension(e, a, .popup) catch |err| {
         log("[{s}] its pop-up could not be made: {t}", .{ a.name, err });
         return;
     };
+    showPopup(e, a, v);
+    c.webkit_web_view_load_uri(v.wv, u.ptr);
+}
+
+fn showPopup(e: *Engine, a: *AddOn, v: *View) void {
     e.popup = v;
     e.popup_addon = a;
     e.popup_size = .{ 1, 1 };
-    const u = std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ a.base, std.mem.trimStart(u8, a.action.popup, "/") }, 0) catch return;
-    defer gpa.free(u);
-    c.webkit_web_view_load_uri(v.wv, u.ptr);
     // It is sized to its content as that changes.
     e.popup_timer = c.g_timeout_add(400, &onPopupTimer, e);
     e.app.win.redraw();
 }
 
 pub fn closePopup(e: *Engine) void {
+    e.popup_pending = null;
     const v = e.popup orelse return;
     e.popup = null;
     e.popup_addon = null;

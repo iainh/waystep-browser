@@ -157,6 +157,10 @@ a click opens its pop-up under the button (Escape or a click elsewhere
 closes it) or tells the add-on. Its menu items join a page's context
 menu, in a submenu named after it when there are several, and its
 keyboard shortcuts work when the browser does not use the keys itself.
+Its background page opens its pop-up and the tabs of its own pages, so
+they share its web process and reach each other's windows
+(`extension.getViews` and `getBackgroundPage`). Turning it off closes
+the tabs showing its pages.
 
 They have `runtime` (messages and ports), `extension`, `i18n`,
 `storage` (`local`, `sync` and `session`), `tabs` (including
