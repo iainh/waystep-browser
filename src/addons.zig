@@ -256,6 +256,8 @@ pub const Engine = struct {
     popup_pending: ?*AddOn = null,
     /// Content scripts' hellos waiting to learn their tab.
     resolves: std.ArrayList(*Resolve) = .empty,
+    /// Calls waiting for a loading tab's frames.
+    waiting: std.ArrayList(*Waiting) = .empty,
     /// When the user last used the window, for idle.
     last_input: i64 = 0,
     idle_interval: i64 = 60,
@@ -495,6 +497,7 @@ pub const Engine = struct {
         for (e.resolves.items) |r| if (r.addon == a) {
             r.dead = true;
         };
+        dropWaitingOf(e, a);
         for (a.opening.items) |o| {
             if (o.reply) |r| finishError(e, r, "The add-on stopped");
             gpa.free(o.url);
@@ -1002,6 +1005,16 @@ pub const View = struct {
             break;
         };
         v.handOver();
+        // Calls from its pages that still wait have nowhere to go.
+        var i: usize = e.waiting.items.len;
+        while (i > 0) {
+            i -= 1;
+            const w = e.waiting.items[i];
+            if (w.via != v) continue;
+            dropWaiting(w);
+            reject(e, w.reply, "The calling page went away");
+            freeWaiting(w);
+        }
         _ = c.g_signal_handlers_disconnect_matched(v.wv, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, v);
         v.unlink(null);
         for (v.sheets.items) |s| {
@@ -1051,6 +1064,9 @@ pub const View = struct {
         v.links.clearRetainingCapacity();
         for (e.frames.items) |f| if (f.via == v) {
             f.via = h;
+        };
+        for (e.waiting.items) |w| if (w.via == v) {
+            w.via = h;
         };
     }
 
@@ -1401,6 +1417,8 @@ const Call = struct {
     reply: *c.WebKitScriptMessageReply,
     name: []const u8 = "",
     err: []const u8 = "",
+    /// The loading tab a call that failed with NotYet waits for.
+    tab_wait: ?i32 = null,
 
     fn fail(cl: *Call, comptime fmt: []const u8, args: anytype) error{Fail} {
         cl.err = std.fmt.allocPrint(cl.a, fmt, args) catch "failed";
@@ -1431,6 +1449,16 @@ const Call = struct {
     /// Takes the reply, to answer once the result is known.
     fn later(cl: *Call) *c.WebKitScriptMessageReply {
         return c.webkit_script_message_reply_ref(cl.reply).?;
+    }
+
+    /// Tab `t`'s page has no frames the add-on reaches yet: while it
+    /// loads, the call waits for them.
+    fn noFrames(cl: *Call, t: *Tab) error{ Fail, NotYet } {
+        if (c.webkit_web_view_is_loading(t.web_view) != 0 and cl.addon.mayAccess(tabUrl(t), t.id)) {
+            cl.tab_wait = t.id;
+            return error.NotYet;
+        }
+        return cl.fail("Missing host permission for the tab, or its page has not loaded", .{});
     }
 
     fn need(cl: *Call, perm: []const u8) !void {
@@ -1534,16 +1562,123 @@ fn onScriptMessage(_: *c.WebKitUserContentManager, value: *c.JSCValue, reply: *c
         return 1;
     };
     defer c.g_free(raw);
+    handle(e, l, std.mem.span(raw), reply);
+    return 1;
+}
+
+/// A call waiting for a loading tab's frames, run again once the tab's
+/// top frame is known, or failed after a while.
+const Waiting = struct {
+    e: *Engine,
+    addon: *AddOn,
+    /// The calling frame, by its key and the view its calls come through.
+    key: []u8,
+    via: *View,
+    page: bool,
+    tab: i32,
+    raw: []u8,
+    reply: *c.WebKitScriptMessageReply,
+    timer: c_uint = 0,
+};
+
+fn waitForTab(e: *Engine, f: *Frame, tab: i32, raw: []const u8, reply: *c.WebKitScriptMessageReply) void {
+    const w = gpa.create(Waiting) catch return reject(e, reply, "OutOfMemory");
+    w.* = .{ .e = e, .addon = f.addon, .key = gpa.dupe(u8, f.key) catch {
+        gpa.destroy(w);
+        return reject(e, reply, "OutOfMemory");
+    }, .via = f.via, .page = f.page, .tab = tab, .raw = gpa.dupe(u8, raw) catch {
+        gpa.free(w.key);
+        gpa.destroy(w);
+        return reject(e, reply, "OutOfMemory");
+    }, .reply = c.webkit_script_message_reply_ref(reply).? };
+    e.waiting.append(gpa, w) catch {
+        freeWaiting(w);
+        return reject(e, reply, "OutOfMemory");
+    };
+    w.timer = c.g_timeout_add_seconds(10, &onWaitTimeout, w);
+}
+
+fn freeWaiting(w: *Waiting) void {
+    c.webkit_script_message_reply_unref(w.reply);
+    gpa.free(w.key);
+    gpa.free(w.raw);
+    gpa.destroy(w);
+}
+
+fn dropWaiting(w: *Waiting) void {
+    const e = w.e;
+    for (e.waiting.items, 0..) |x, i| if (x == w) {
+        _ = e.waiting.orderedRemove(i);
+        break;
+    };
+    if (w.timer != 0) _ = c.g_source_remove(w.timer);
+    w.timer = 0;
+}
+
+fn onWaitTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
+    const w: *Waiting = @ptrCast(@alignCast(data));
+    w.timer = 0;
+    dropWaiting(w);
+    reject(w.e, w.reply, "Missing host permission for the tab, or its page has not loaded");
+    freeWaiting(w);
+    return 0;
+}
+
+/// Tab `id`'s top frame is known: the calls waiting for it run again,
+/// once the frame's hello is answered.
+fn wakeWaiting(e: *Engine, id: i32) void {
+    for (e.waiting.items) |w| if (w.tab == id) {
+        if (w.timer != 0) _ = c.g_source_remove(w.timer);
+        w.timer = c.g_idle_add(&onWake, w);
+    };
+}
+
+fn onWake(data: ?*anyopaque) callconv(.c) c.gboolean {
+    const w: *Waiting = @ptrCast(@alignCast(data));
+    const e = w.e;
+    w.timer = 0;
+    dropWaiting(w);
+    defer freeWaiting(w);
+    // The calling frame, and the handler it calls through, if still there.
+    for (e.frames.items) |f| if (f.addon == w.addon and f.via == w.via and f.page == w.page and std.mem.eql(u8, f.key, w.key)) {
+        for (w.via.links.items) |l| if (l.addon == w.addon and l.page == w.page) {
+            handle(e, l, w.raw, w.reply);
+            return 0;
+        };
+    };
+    reject(e, w.reply, "The calling page went away");
+    return 0;
+}
+
+/// The engine let `a` go: its waiting calls fail.
+fn dropWaitingOf(e: *Engine, a: *AddOn) void {
+    var i: usize = e.waiting.items.len;
+    while (i > 0) {
+        i -= 1;
+        const w = e.waiting.items[i];
+        if (w.addon != a) continue;
+        dropWaiting(w);
+        reject(e, w.reply, "The add-on stopped");
+        freeWaiting(w);
+    }
+}
+
+/// Runs call `raw` that came through `l`, answering `reply`.
+fn handle(e: *Engine, l: *Link, raw: []const u8, reply: *c.WebKitScriptMessageReply) void {
+    handleCall(e, l, raw, reply) catch {};
+}
+
+fn handleCall(e: *Engine, l: *Link, raw: []const u8, reply: *c.WebKitScriptMessageReply) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const ar = arena.allocator();
-    const msg = std.json.parseFromSliceLeaky(Value, ar, std.mem.span(raw), .{}) catch {
+    const msg = std.json.parseFromSliceLeaky(Value, ar, raw, .{}) catch {
         reject(e, reply, "malformed call");
-        return 1;
+        return;
     };
     if (msg != .object) {
         reject(e, reply, "malformed call");
-        return 1;
+        return;
     }
     const k = fieldStr(msg.object, "k") orelse "";
     const fkey = fieldStr(msg.object, "f") orelse "";
@@ -1555,26 +1690,26 @@ fn onScriptMessage(_: *c.WebKitUserContentManager, value: *c.JSCValue, reply: *c
     // has, so a web page in the same world cannot make one.
     if (l.page and !std.mem.eql(u8, k, &a.token)) {
         reject(e, reply, "denied");
-        return 1;
+        return;
     }
     if (!a.enabled) {
         reject(e, reply, "the add-on is disabled");
-        return 1;
+        return;
     }
     if (!l.page and !contentMay(name)) {
         reject(e, reply, "not available to content scripts");
-        return 1;
+        return;
     }
     if (fkey.len == 0 or fkey.len > 64) {
         reject(e, reply, "malformed call");
-        return 1;
+        return;
     }
     var want: ?*View = null;
     if (std.mem.eql(u8, name, "hello") and !l.page and findFrame(e, l, fkey) == null and hosts(e, l.view)) {
         const top = args.len > 1 and args[1] == .bool and args[1].bool;
         if (top) {
             startResolve(e, l, fkey, args, reply) catch |err| reject(e, reply, @errorName(err));
-            return 1;
+            return;
         }
         // Its top's frame, else the one tab from its top's origin.
         if (args.len > 4 and args[4] == .string and args[4].string.len > 0) {
@@ -1587,26 +1722,28 @@ fn onScriptMessage(_: *c.WebKitUserContentManager, value: *c.JSCValue, reply: *c
     const frame = if (std.mem.eql(u8, name, "hello"))
         hello(e, l, fkey, args, want) catch |err| {
             reject(e, reply, @errorName(err));
-            return 1;
+            return;
         }
     else
         findFrame(e, l, fkey) orelse {
             reject(e, reply, "unknown frame");
-            return 1;
+            return;
         };
     const h = handlers.get(name) orelse {
         a.logOnce("calls browser.{s}, which is not supported", name);
         reject(e, reply, "not supported");
-        return 1;
+        return;
     };
     var out: std.Io.Writer.Allocating = .init(ar);
     var cl: Call = .{ .e = e, .frame = frame, .addon = a, .a = ar, .args = args, .out = &out.writer, .reply = reply, .name = name };
     const ans = h(&cl) catch |err| {
+        // A loading tab's frames are not known yet: the call waits.
+        if (err == error.NotYet) return waitForTab(e, cl.frame, cl.tab_wait.?, raw, reply);
         reject(e, reply, if (err == error.Fail) cl.err else @errorName(err));
-        return 1;
+        return;
     };
     if (ans == .now) answer(e, reply, if (out.written().len > 0) out.written() else null);
-    return 1;
+    return;
 }
 
 /// Whether pages opened from `v`'s run on its content manager.
@@ -1746,6 +1883,7 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
         }
     }
     try e.frames.append(gpa, f);
+    if (!l.page and top) if (f.tab()) |t| wakeWaiting(e, t.id);
     if (!l.page and !top) subframeNav(e, f, &.{ "webNavigation.onBeforeNavigate", "webNavigation.onCommitted" });
     // The background page's first events.
     const a = l.addon;
@@ -2666,7 +2804,7 @@ fn tabsExecuteScript(cl: *Call) !Answer {
     const fid = intOf(field(d, "frameId"));
     const ids: ?[]const i64 = if (fid) |x| try cl.a.dupe(i64, &.{x}) else null;
     try scriptFrames(cl, t, fieldBool(d, "allFrames") orelse false, ids, &targets);
-    if (targets.items.len == 0) return cl.fail("Missing host permission for the tab, or its page has not loaded", .{});
+    if (targets.items.len == 0) return cl.noFrames(t);
     return runScript(cl, .exec, targets.items, code);
 }
 
@@ -2716,7 +2854,7 @@ fn scriptingTargets(cl: *Call, d: std.json.ObjectMap, list: *std.ArrayList(*Fram
             if (f.id == id) break;
         } else return cl.fail("No frame with id {d} in tab {d}", .{ id, t.id });
     };
-    if (list.items.len == 0) return cl.fail("Missing host permission for the tab, or its page has not loaded", .{});
+    if (list.items.len == 0) return cl.noFrames(t);
     return t;
 }
 
