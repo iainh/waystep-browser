@@ -39,7 +39,13 @@ Return or a click opens it. The pages visited are kept in
 The Bookmarks menu in the toolbar lists your bookmarks, and its first
 entry bookmarks the page shown, checked when it is bookmarked. The star
 after the address field is lit when the page is bookmarked, and a
-click on it bookmarks the page or removes its bookmark. They
+click on it bookmarks the page or removes its bookmark. While there
+are bookmarks, a bar under the toolbar shows a button for each; a
+click opens one, a middle click opens it in a new tab, and » lists
+those that do not fit. A right click on one offers to open it, open
+it in a new tab, edit its name and address, move it left or right, or
+delete it; the Bookmarks menu's Edit This Bookmark edits the page's
+own. They
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A middle click on a tab closes it, and a link that opens a new window

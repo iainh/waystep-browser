@@ -6,7 +6,8 @@
 //! the window (src/platform.zig). The address field completes from the
 //! pages visited (src/history.zig). A page's context menu and <select>
 //! options are toolkit menus (src/menu.zig); its alert, confirm and
-//! prompt dialogs are drawn over it (src/script_dialog.zig). Find in
+//! prompt dialogs are drawn over it (src/script_dialog.zig), as is the
+//! dialog that edits a bookmark (src/bookmark_editor.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
 //!
@@ -39,6 +40,7 @@ const Downloads = @import("downloads.zig").Downloads;
 const Bookmarks = @import("bookmarks.zig").Bookmarks;
 const crash_page = @import("crash_page.zig");
 const icons = @import("icons.zig");
+const bookmark_editor = @import("bookmark_editor.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -47,6 +49,10 @@ const address_id = Id.of("address", 0);
 /// it, the web view.
 const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true };
 const max_completions = 8;
+/// The Bookmarks menu's Edit This Bookmark entry.
+const edit_page = std.math.maxInt(usize);
+/// The entries of a bookmark's menu on the bookmarks toolbar.
+const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete };
 const find_id = Id.of("find", 0);
 /// The most matches find in page counts.
 const max_matches = 1000;
@@ -170,6 +176,8 @@ const App = struct {
     history: History,
     bookmarks: Bookmarks,
     icons: icons.Icons,
+    /// The dialog editing a bookmark, over the page.
+    editor: ?bookmark_editor.Editor = null,
     completion: Completion = .{},
     home: ?[]const u8,
     find: Find,
@@ -181,9 +189,11 @@ const App = struct {
         none,
         context: std.ArrayList(*c.WebKitContextMenuItem),
         option: *c.WebKitOptionMenu,
-        /// The Bookmarks menu: entry 0 bookmarks the page, the rest
-        /// are the bookmarks.
+        /// The Bookmarks menu: entry 0 bookmarks the page, `edit_page`
+        /// edits its bookmark, and 1 + i opens bookmark i.
         bookmarks,
+        /// The menu of a bookmark on the bookmarks toolbar.
+        bookmark: usize,
     } = .none,
     /// While a pass paints: its paint, and a script dialog's rectangle
     /// once the window under it is flushed.
@@ -328,7 +338,13 @@ const App = struct {
     /// Keys go to the page unless a toolbar control has the keyboard or
     /// the page waits for its dialog's answer.
     fn pageHasKeyboard(app: *const App) bool {
-        return app.ui.focus == null and (app.tabs.items.len == 0 or !app.tab().blocked());
+        return app.ui.focus == null and (app.tabs.items.len == 0 or !app.pageBlocked());
+    }
+
+    /// Whether the page shown is kept from input: by its own dialog or
+    /// crash, or by the bookmark editor over it.
+    fn pageBlocked(app: *const App) bool {
+        return app.editor != null or app.tab().blocked();
     }
 
     // ---- laying out ----
@@ -439,7 +455,19 @@ const App = struct {
                 .ok => app.answer(true),
                 .cancel => app.answer(false),
             }
-        }
+        } else if (app.tab().crashed == null) if (app.editor) |*ed| {
+            // Over the page, as a page's dialog is.
+            const r = ed.bounds(u, app.platform.rect);
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            switch (try ed.pass(u, r)) {
+                .none => {},
+                .save => app.saveEdit(),
+                .cancel => app.closeEditor(),
+            }
+        };
     }
 
     /// A toolbar button showing theme icon `icon`, or `label` when no
@@ -577,16 +605,18 @@ const App = struct {
         app.menus.close();
         const a = app.menus.alloc();
         const list = app.bookmarks.items.items;
-        const items = a.alloc(menu.Item, 2 + @max(list.len, 1)) catch return;
+        const items = a.alloc(menu.Item, 3 + @max(list.len, 1)) catch return;
         const uri = app.tab().uri();
-        items[0] = .{ .label = "Bookmark This Page", .id = 0, .enabled = uri.len > 0, .check = app.bookmarks.find(uri) != null };
-        items[1] = .{ .separator = true };
-        if (list.len == 0) items[2] = .{ .label = "No bookmarks", .enabled = false };
+        const marked = app.bookmarks.find(uri) != null;
+        items[0] = .{ .label = "Bookmark This Page", .id = 0, .enabled = uri.len > 0, .check = marked };
+        items[1] = .{ .label = "Edit This Bookmark…", .id = edit_page, .enabled = marked };
+        items[2] = .{ .separator = true };
+        if (list.len == 0) items[3] = .{ .label = "No bookmarks", .enabled = false };
         const f = app.ui.theme.fonts.normal;
         for (list, 0..) |b, i| {
             // Long titles fit a menu of a sensible width.
             const buf = a.create([256]u8) catch return;
-            items[2 + i] = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = 1 + i };
+            items[3 + i] = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = 1 + i };
         }
         app.menu_for = .bookmarks;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
@@ -621,6 +651,10 @@ const App = struct {
                 u.event = .none;
                 app.openInTab(b.uri);
             }
+            if (u.event == .press and u.event.press.button == c.BTN_RIGHT and br.contains(u.pointer)) {
+                u.event = .none;
+                app.openBookmarkMenu(i, u.pointer);
+            }
             if (u.button(Id.of("bookmark", i), br, s, .{})) app.openBookmark(i);
             x += bw + 4;
         }
@@ -639,6 +673,73 @@ const App = struct {
         }
         app.menu_for = .bookmarks;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// The menu of bookmark `i` on the bookmarks toolbar, at `at`.
+    fn openBookmarkMenu(app: *App, i: usize, at: ui.Point) void {
+        app.menus.close();
+        const a = app.menus.alloc();
+        const n = app.bookmarks.items.items.len;
+        const items = a.dupe(menu.Item, &.{
+            .{ .label = "Open", .id = @intFromEnum(BookmarkAction.open) },
+            .{ .label = "Open in New Tab", .id = @intFromEnum(BookmarkAction.open_tab) },
+            .{ .separator = true },
+            .{ .label = "Edit…", .id = @intFromEnum(BookmarkAction.edit) },
+            .{ .label = "Move Left", .id = @intFromEnum(BookmarkAction.left), .enabled = i > 0 },
+            .{ .label = "Move Right", .id = @intFromEnum(BookmarkAction.right), .enabled = i + 1 < n },
+            .{ .separator = true },
+            .{ .label = "Delete", .id = @intFromEnum(BookmarkAction.delete) },
+        }) catch return;
+        app.menu_for = .{ .bookmark = i };
+        app.menus.open(app.win, .{ .anchor = .{ at.x, at.y, 1, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// Shows the dialog that edits bookmark `i`, over the page.
+    fn editBookmark(app: *App, i: usize) void {
+        app.closeEditor();
+        const b = app.bookmarks.items.items[i];
+        app.editor = bookmark_editor.Editor.init(gpa, &app.ui, i, b.title, b.uri) catch return;
+        app.menus.close();
+        app.closeCompletion();
+        _ = app.platform.input(.leave);
+        app.ui.focus = bookmark_editor.name_id;
+        app.platform.focus(false);
+        app.win.redraw();
+    }
+
+    /// Saves the editor's name and address to its bookmark, or says why
+    /// it cannot.
+    fn saveEdit(app: *App) void {
+        const ed = &(app.editor orelse return);
+        const uri = url.fromEntry(gpa, std.mem.trim(u8, ed.address.text.items, " "), app.home) catch return orelse {
+            ed.problem = "Enter an address.";
+            return;
+        };
+        defer gpa.free(uri);
+        app.bookmarks.update(ed.index, uri, std.mem.trim(u8, ed.name.text.items, " ")) catch |e| {
+            ed.problem = switch (e) {
+                error.Duplicate => "Another bookmark has that address.",
+                error.Empty => "Enter an address.",
+                error.OutOfMemory => return,
+            };
+            return;
+        };
+        app.closeEditor();
+    }
+
+    fn closeEditor(app: *App) void {
+        var ed = app.editor orelse return;
+        ed.deinit(gpa);
+        app.editor = null;
+        if (app.ui.focus == bookmark_editor.name_id or app.ui.focus == bookmark_editor.address_id) app.ui.focus = null;
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
+    fn moveBookmark(app: *App, from: usize, to: usize) void {
+        app.closeEditor();
+        app.bookmarks.move(from, to);
+        app.win.redraw();
     }
 
     /// Loads bookmark `i` in the tab shown.
@@ -828,7 +929,7 @@ const App = struct {
                     if (co.rowAt(p.x, p.y)) |i| app.choose(i);
                     return;
                 }
-                if (!app.tab().blocked() and app.platform.owns(p.x, p.y)) {
+                if (!app.pageBlocked() and app.platform.owns(p.x, p.y)) {
                     // A click on the page gives it the keyboard.
                     if (u.focus != null) {
                         u.focus = null;
@@ -846,7 +947,7 @@ const App = struct {
         // While its dialog shows, the page sees only the release of a
         // button pressed on it before.
         const page_held = if (app.platform.active) |pg| pg.held != 0 else false;
-        const to_page = u.menu == null and (!app.tab().blocked() or (ev == .release and page_held));
+        const to_page = u.menu == null and (!app.pageBlocked() or (ev == .release and page_held));
         if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
             return;
@@ -863,7 +964,7 @@ const App = struct {
     fn precise(ctx: *anyopaque, ev: client.Precise) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         if (ev == .key_release and !app.pageHasKeyboard()) return;
-        if (ev == .axis and app.tab().blocked()) return;
+        if (ev == .axis and app.pageBlocked()) return;
         // Ctrl and the wheel zoom the page.
         if (ev == .axis and app.disp.mods.ctrl and app.platform.owns(ev.axis.x, ev.axis.y)) {
             if (ev.axis.notches_y != 0) app.zoom(if (ev.axis.notches_y < 0) .in else .out);
@@ -1048,7 +1149,20 @@ const App = struct {
             },
             .bookmarks => if (chosen) |i| {
                 if (i == 0) return app.toggleBookmark();
+                if (i == edit_page) return app.editBookmark(app.bookmarks.find(app.tab().uri()) orelse return);
                 app.openBookmark(i - 1);
+            },
+            .bookmark => |b| if (chosen) |i| switch (@as(BookmarkAction, @enumFromInt(i))) {
+                .open => app.openBookmark(b),
+                .open_tab => app.openInTab(app.bookmarks.items.items[b].uri),
+                .edit => app.editBookmark(b),
+                .left => app.moveBookmark(b, b - 1),
+                .right => app.moveBookmark(b, b + 1),
+                .delete => {
+                    app.closeEditor();
+                    app.bookmarks.remove(b);
+                    app.win.redraw();
+                },
             },
         }
     }
@@ -1231,5 +1345,6 @@ test {
     _ = @import("script_dialog.zig");
     _ = @import("downloads.zig");
     _ = @import("bookmarks.zig");
+    _ = @import("bookmark_editor.zig");
     _ = @import("crash_page.zig");
 }

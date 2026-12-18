@@ -77,6 +77,36 @@ pub const Bookmarks = struct {
         return true;
     }
 
+    /// Removes bookmark `i`.
+    pub fn remove(b: *Bookmarks, i: usize) void {
+        const e = b.items.orderedRemove(i);
+        b.gpa.free(e.uri);
+        b.gpa.free(e.title);
+        b.save();
+    }
+
+    /// Gives bookmark `i` a new address and title. An address another
+    /// bookmark has already is refused.
+    pub fn update(b: *Bookmarks, i: usize, uri: []const u8, title: []const u8) error{ OutOfMemory, Duplicate, Empty }!void {
+        if (uri.len == 0) return error.Empty;
+        if (b.find(uri)) |j| if (j != i) return error.Duplicate;
+        try b.add(uri, title);
+        const e = b.items.pop().?;
+        const old = b.items.items[i];
+        b.items.items[i] = e;
+        b.gpa.free(old.uri);
+        b.gpa.free(old.title);
+        b.save();
+    }
+
+    /// Moves bookmark `from` to `to`, the others keeping their order.
+    pub fn move(b: *Bookmarks, from: usize, to: usize) void {
+        if (from == to or to >= b.items.items.len) return;
+        const e = b.items.orderedRemove(from);
+        b.items.insertAssumeCapacity(to, e);
+        b.save();
+    }
+
     fn save(b: *const Bookmarks) void {
         const p = b.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
@@ -102,4 +132,30 @@ test "bookmarks are read in order, once each, and toggle off and on" {
     try std.testing.expect(b.toggle("https://a.org/", "Two\tparts\n"));
     try std.testing.expectEqual(@as(?usize, 2), b.find("https://a.org/"));
     try std.testing.expectEqualStrings("Two parts ", b.items.items[2].title);
+}
+
+test "bookmarks are edited, moved and removed in place" {
+    const gpa = std.testing.allocator;
+    var b: Bookmarks = .{ .gpa = gpa };
+    defer b.deinit();
+    b.parse("https://a.org/\tA\nhttps://b.org/\tB\nhttps://c.org/\tC\n");
+    // Another bookmark's address is refused; its own is kept.
+    try std.testing.expectError(error.Duplicate, b.update(0, "https://c.org/", "X"));
+    try std.testing.expectError(error.Empty, b.update(0, "", "X"));
+    try b.update(1, "https://b.org/", "Bee\tline");
+    try b.update(0, "https://z.org/", "Zed");
+    try std.testing.expectEqualStrings("https://z.org/", b.items.items[0].uri);
+    try std.testing.expectEqualStrings("Bee line", b.items.items[1].title);
+    // Moved from the front to the back, then one step back.
+    b.move(0, 2);
+    try std.testing.expectEqualStrings("https://b.org/", b.items.items[0].uri);
+    try std.testing.expectEqualStrings("https://z.org/", b.items.items[2].uri);
+    b.move(2, 1);
+    try std.testing.expectEqualStrings("https://z.org/", b.items.items[1].uri);
+    try std.testing.expectEqualStrings("https://c.org/", b.items.items[2].uri);
+    b.move(2, 3);
+    try std.testing.expectEqualStrings("https://c.org/", b.items.items[2].uri);
+    b.remove(0);
+    try std.testing.expectEqual(@as(usize, 2), b.items.items.len);
+    try std.testing.expectEqualStrings("https://z.org/", b.items.items[0].uri);
 }
