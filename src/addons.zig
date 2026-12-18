@@ -779,12 +779,56 @@ fn serve(e: *Engine, req: *c.WebKitURISchemeRequest, u: []const u8) !void {
     // Access is decided above; pages that may load a file may fetch it.
     c.soup_message_headers_append(headers, "Access-Control-Allow-Origin", "*");
     if (std.mem.eql(u8, mime, "text/html") or std.mem.eql(u8, mime, "application/xhtml+xml")) {
-        const csp = gpa.dupeSentinel(u8, a.manifest.csp orelse default_csp, 0) catch return error.OutOfMemory;
+        const csp = ownCsp(gpa, a.manifest.csp orelse default_csp) catch return error.OutOfMemory;
         defer gpa.free(csp);
         c.soup_message_headers_append(headers, "Content-Security-Policy", csp.ptr);
     }
     c.webkit_uri_scheme_response_set_http_headers(resp, headers);
     c.webkit_uri_scheme_request_finish_with_response(req, resp);
+}
+
+/// The add-on's content security policy for its pages, its connect-src
+/// also letting it fetch its own files, as Firefox lets it whatever that
+/// directive says.
+fn ownCsp(a: Allocator, csp: []const u8) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var it = std.mem.splitScalar(u8, csp, ';');
+    var first = true;
+    while (it.next()) |raw| {
+        const d = std.mem.trim(u8, raw, " \t");
+        if (d.len == 0) continue;
+        if (!first) try out.appendSlice(a, "; ");
+        first = false;
+        try out.appendSlice(a, d);
+        var words = std.mem.tokenizeAny(u8, d, " \t");
+        if (!std.ascii.eqlIgnoreCase(words.next() orelse "", "connect-src")) continue;
+        var has_self = false;
+        var none = false;
+        while (words.next()) |w| {
+            has_self = has_self or std.ascii.eqlIgnoreCase(w, "'self'");
+            none = none or std.ascii.eqlIgnoreCase(w, "'none'");
+        }
+        // 'none' stands alone, so it is the add-on's wish too.
+        if (!has_self and !none) try out.appendSlice(a, " 'self'");
+    }
+    return out.toOwnedSliceSentinel(a, 0);
+}
+
+test ownCsp {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "default-src 'none'; connect-src https://a.org wss://b.org; script-src 'self'", "default-src 'none'; connect-src https://a.org wss://b.org 'self'; script-src 'self'" },
+        .{ "connect-src 'self' https://a.org", "connect-src 'self' https://a.org" },
+        .{ "script-src 'self'; object-src 'self';", "script-src 'self'; object-src 'self'" },
+        .{ "CONNECT-SRC https://a.org", "CONNECT-SRC https://a.org 'self'" },
+        .{ "connect-src 'none'", "connect-src 'none'" },
+    };
+    for (cases) |cs| {
+        const got = try ownCsp(ta, cs[0]);
+        defer ta.free(got);
+        try std.testing.expectEqualStrings(cs[1], got);
+    }
 }
 
 /// Whether the request may have `path` of add-on `a`: anyone may load
