@@ -1746,7 +1746,7 @@ pub fn main(init: std.process.Init) !void {
         _ = try app.newTab(uri, null);
     }
     // Without addresses, the tabs open when it last quit, unless the
-    // settings say not to. They are kept either way.
+    // settings say not to.
     const session_path = if (private) null else dataPath(init.environ_map, "session");
     var shown: usize = 0;
     if (addrs.len == 0 and app.settings.restore) if (session_path) |p| if (session.load(gpa, p)) |s| {
@@ -1766,14 +1766,16 @@ pub fn main(init: std.process.Init) !void {
     app.select(shown);
     app.disp.run();
 
-    // Its tabs, kept for the next start; none when the last was closed.
+    // Its tabs, kept for the next start; none when the last was closed,
+    // or when the settings say not to open them, so turning that back on
+    // brings back nothing old.
     if (session_path) |p| {
         const uris = try gpa.alloc([]const u8, app.tabs.items.len);
         defer gpa.free(uris);
         var n: usize = 0;
         var current: usize = 0;
         for (app.tabs.items, 0..) |t, i| {
-            if (t.uri().len == 0) continue;
+            if (t.uri().len == 0 or !app.settings.restore) continue;
             if (i == app.current) current = n;
             uris[n] = t.uri();
             n += 1;

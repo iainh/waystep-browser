@@ -115,7 +115,8 @@ Escape or Close goes back to the page. The list is kept in
 
 Ctrl+, or the button at the end of the toolbar shows the settings page
 over the page. It sets whether a start with no addresses opens the
-tabs from last time (on at first; they are kept either way), the home
+tabs from last time (on at first; while it is off, the tabs are not
+kept at all), the home
 page, which a new window and Ctrl+T open (blank when empty), the
 search engine (DuckDuckGo, Google, Bing, Startpage or Wikipedia), the
 zoom level pages open at, and the download folder, which must be a
