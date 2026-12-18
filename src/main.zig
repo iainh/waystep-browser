@@ -1135,7 +1135,9 @@ const App = struct {
         const app = t.app;
         const u = c.webkit_web_view_get_uri(wv);
         const title = c.webkit_web_view_get_title(wv);
-        if (u != null and title != null) app.history.setTitle(std.mem.span(u), std.mem.span(title));
+        // Leaving a page, WebKit empties its title before the address
+        // changes: the visit keeps the title it had.
+        if (u != null and title != null and title[0] != 0) app.history.setTitle(std.mem.span(u), std.mem.span(title));
         if (app.tab() == t) app.updateTitle();
         app.win.redraw();
     }
