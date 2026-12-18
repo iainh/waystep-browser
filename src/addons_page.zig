@@ -1,0 +1,134 @@
+//! The Add-ons page, drawn over the web page as the settings page is:
+//! each installed add-on with its icon, name, version and description,
+//! a switch that turns it on or off, Options when it has an options
+//! page, and Remove; and a field that installs one from a path.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const toolkit = @import("toolkit");
+const ui = toolkit.ui;
+const Id = ui.Id;
+const Rect = ui.Rect;
+const addons = @import("addons.zig");
+const icons = @import("icons.zig");
+
+pub const path_id = Id.of("addons-path", 0);
+
+pub const Page = struct {
+    path: ui.TextField,
+    /// What the last install or removal came to.
+    note: [512]u8 = undefined,
+    note_len: usize = 0,
+    /// The rows' scroll position.
+    top: usize = 0,
+
+    pub fn init(gpa: Allocator, u: *const ui.Context) !Page {
+        _ = gpa;
+        return .{ .path = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) };
+    }
+
+    pub fn deinit(p: *Page, gpa: Allocator) void {
+        p.path.deinit(gpa);
+    }
+
+    pub fn setNote(p: *Page, s: []const u8) void {
+        const n = @min(s.len, p.note.len);
+        @memcpy(p.note[0..n], s[0..n]);
+        p.note_len = n;
+    }
+
+    pub fn setNoteFmt(p: *Page, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&p.note, fmt, args) catch p.note[0..];
+        p.note_len = s.len;
+    }
+
+    /// An add-on was installed from the field: says so, with what it
+    /// asks for.
+    pub fn installed(p: *Page, a: *const addons.AddOn, e: *const addons.Engine) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        const perms = e.permissionSummary(arena.allocator(), a) catch "";
+        p.setNoteFmt("Installed {s} {s}. It may use: {s}", .{ a.name, a.manifest.version, if (perms.len > 0) perms else "nothing beyond its own pages" });
+        p.path.setText(std.heap.c_allocator, "") catch {};
+    }
+
+    pub const Outcome = union(enum) { none, close, install, toggle: usize, options: usize, remove: usize };
+
+    /// Draws and handles the page in `r`, taking the pass's event.
+    pub fn pass(p: *Page, u: *ui.Context, r: Rect, e: *addons.Engine, _: *icons.Icons) !Outcome {
+        const pal = &u.theme.palette;
+        const f = u.theme.fonts.normal;
+        const m = u.theme.metrics;
+        const bh = m.button_height;
+        u.cursor = .default;
+        u.fill(r, pal.gray);
+        var out: Outcome = .none;
+        u.text(u.theme.fonts.bold, r.x + 12, r.y + 12 + @divTrunc(bh - m.line_height, 2), pal.black, "Add-ons");
+        const close_w = u.buttonWidth("Close", 70);
+        if (u.button(Id.of("addons-close", 0), .{ .x = r.x + r.w - 12 - close_w, .y = r.y + 12, .w = close_w, .h = bh }, "Close", .{})) out = .close;
+        var y = r.y + 12 + bh + 12;
+        u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
+        y += 12;
+        const x = r.x + 24;
+        const inner = @min(r.w - 48, 760);
+        // Install from a path.
+        const ty = @divTrunc(bh - @as(i32, @intCast(f.height)), 2);
+        const lbl = "Install from file";
+        u.text(f, x, y + ty, pal.black, lbl);
+        const lw = ui.textWidth(f, lbl) + 12;
+        const iw = u.buttonWidth("Install", 70);
+        const fw = @max(80, inner - lw - iw - 8);
+        if (try u.textField(path_id, &p.path, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "/path/to/add-on.xpi" }) == .submitted) out = .install;
+        if (u.button(Id.of("addons-install", 0), .{ .x = x + lw + fw + 8, .y = y, .w = iw, .h = bh }, "Install", .{})) out = .install;
+        y += bh + 8;
+        if (p.note_len > 0) {
+            const nh = u.wrapHeight(f, inner, p.note[0..p.note_len]);
+            u.label(.{ .x = x - 4, .y = y, .w = inner, .h = nh }, p.note[0..p.note_len], .{ .wrap = true });
+            y += nh + 4;
+        }
+        y += 8;
+        const list = e.addons.items;
+        if (list.len == 0) u.text(f, x, y, pal.dark_gray, "No add-ons are installed.");
+        // One row each: icon, name and version, description, buttons.
+        const icon_px: i32 = 32;
+        const row_h = 2 * @as(i32, @intCast(f.height)) + bh + 24;
+        const visible: usize = @intCast(@max(1, @divTrunc(r.y + r.h - y, row_h)));
+        if (u.event == .scroll and r.contains(u.pointer)) {
+            const s = u.event.scroll;
+            if (s > 0 and p.top + visible < list.len) p.top += 1;
+            if (s < 0 and p.top > 0) p.top -= 1;
+        }
+        if (p.top >= list.len) p.top = list.len -| 1;
+        for (list[p.top..], p.top..) |a, i| {
+            if (y + row_h > r.y + r.h) break;
+            const row: Rect = .{ .x = x - 8, .y = y, .w = inner + 16, .h = row_h - 8 };
+            u.fill(row, pal.white);
+            u.fill(.{ .x = row.x, .y = row.y + row.h - 1, .w = row.w, .h = 1 }, pal.outline);
+            if (a.icon) |img| u.image(img, .{ .x = x, .y = y + 8, .w = icon_px, .h = icon_px });
+            const tx = x + icon_px + 12;
+            var buf: [256]u8 = undefined;
+            var name_buf: [256]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "{s}  {s}{s}", .{ a.name[0..@min(a.name.len, 180)], a.manifest.version[0..@min(a.manifest.version.len, 40)], if (a.enabled) "" else "  (off)" }) catch a.name;
+            u.text(u.theme.fonts.bold, tx, y + 6, if (a.enabled) pal.black else pal.dark_gray, ui.fit(u.theme.fonts.bold, name, inner - icon_px - 12, &buf));
+            u.text(f, tx, y + 8 + @as(i32, @intCast(f.height)), pal.dark_gray, ui.fit(f, a.description, inner - icon_px - 12, &buf));
+            var bx = tx;
+            const by = y + 12 + 2 * @as(i32, @intCast(f.height));
+            const sw_label = if (a.enabled) "Turn Off" else "Turn On";
+            const sw = u.buttonWidth(sw_label, 80);
+            if (u.button(Id.of("addon-toggle", i), .{ .x = bx, .y = by, .w = sw, .h = bh }, sw_label, .{})) out = .{ .toggle = i };
+            bx += sw + 6;
+            if (a.manifest.options_page != null) {
+                const ow = u.buttonWidth("Options", 70);
+                if (u.button(Id.of("addon-options", i), .{ .x = bx, .y = by, .w = ow, .h = bh }, "Options", .{ .enabled = a.enabled })) out = .{ .options = i };
+                bx += ow + 6;
+            }
+            const rw = u.buttonWidth("Remove", 70);
+            if (u.button(Id.of("addon-remove", i), .{ .x = bx, .y = by, .w = rw, .h = bh }, "Remove", .{})) out = .{ .remove = i };
+            y += row_h;
+        }
+        if (u.event == .key and u.event.key.key == .escape) out = .close;
+        // Nothing under the page sees its input.
+        if (u.event != .motion) u.event = .none;
+        return out;
+    }
+};

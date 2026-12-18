@@ -51,6 +51,7 @@ The pages visited are kept in
 | Ctrl+H | The History menu |
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+, | The settings page |
+| Ctrl+Shift+A | The Add-ons page |
 | Ctrl+U | View the page's source |
 | Ctrl+S | Save the page into the download folder |
 | Ctrl+F | Find in the page |
@@ -135,6 +136,36 @@ history and bookmarks stay. Tab goes between the fields; Return or Save keeps th
 and Escape or Close drops them. While there is a home page, a Home
 button after Reload goes to it. Private windows use the same settings.
 They are kept in `$XDG_DATA_HOME/waystep-browser/settings`.
+
+## Add-ons
+
+The browser runs Firefox add-ons (WebExtensions), Manifest V2 and the
+parts of V3 that map onto it. `waystep-browser --install-addon FILE`
+installs one from an `.xpi`, as does the Add-ons page, which
+Ctrl+Shift+A or the settings page's Manage Add-ons opens: it lists
+each add-on with its icon, version and description, and turns it on
+or off, opens its options page in a tab, or removes it. Installing an
+add-on with the id of one installed replaces it and keeps its
+storage. Add-ons live in `$XDG_DATA_HOME/waystep-browser/extensions`
+and keep their storage in `extension-data`. Private windows run none.
+
+An add-on's background page runs hidden for as long as it is on. Its
+content scripts run on the pages its manifest names, in a world of
+their own, and its pages are served from `waystep-extension://`. One
+with a toolbar button shows it after the address field, with its badge;
+a click opens its pop-up under the button (Escape or a click elsewhere
+closes it) or tells the add-on. Its menu items join a page's context
+menu, in a submenu named after it when there are several, and its
+keyboard shortcuts work when the browser does not use the keys itself.
+
+They have `runtime` (messages and ports), `extension`, `i18n`,
+`storage` (`local`, `sync` and `session`), `tabs` (including
+`executeScript`, `insertCSS` and `sendMessage`), `windows`, `alarms`,
+`browserAction`, `commands`, `menus`, `notifications` (through the
+desktop's notification service, or in the window), `cookies`,
+`downloads` and `permissions`. What an add-on calls or looks for that
+the browser lacks is written to its log, once each, with the add-on's
+name, as are its pages' console messages and errors.
 
 ## Building
 

@@ -184,7 +184,7 @@ pub const Page = struct {
         p.folder.deinit(gpa);
     }
 
-    pub const Outcome = enum { none, save, close, clear_data };
+    pub const Outcome = enum { none, save, close, clear_data, addons };
 
     /// Draws and handles the page in `r`, taking the pass's event.
     /// `default_dir` is shown in the folder field when it is empty.
@@ -213,7 +213,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Content", "Download folder", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Content", "Download folder", "Website data", "Add-ons" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @min(r.w - 48 - lw, 520);
@@ -248,6 +248,11 @@ pub const Page = struct {
         const clear = "Clear Cookies and Website Data Now";
         const clw = u.buttonWidth(clear, 120);
         if (u.button(Id.of("settings-clear-data", 0), .{ .x = x + lw, .y = y, .w = clw, .h = bh }, clear, .{})) out = .clear_data;
+        y += bh + 14;
+        u.text(f, x, y + ty, pal.black, "Add-ons");
+        const manage = "Manage Add-ons…";
+        const mw = u.buttonWidth(manage, 120);
+        if (u.button(Id.of("settings-addons", 0), .{ .x = x + lw, .y = y, .w = mw, .h = bh }, manage, .{})) out = .addons;
         y += bh + 14;
         if (p.note) |msg| u.text(f, x + lw, y, pal.black, msg);
         if (u.event == .key and u.event.key.key == .escape) out = .close;

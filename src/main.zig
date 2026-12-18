@@ -51,6 +51,7 @@ const Favicons = @import("favicons.zig").Favicons;
 const session = @import("session.zig");
 const settings = @import("settings.zig");
 const addons = @import("addons.zig");
+const addons_page = @import("addons_page.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -281,6 +282,8 @@ pub const App = struct {
     next_tab_id: i32 = 1,
     /// The id of the tab shown, for tabs.onActivated.
     shown_tab: i32 = 0,
+    /// The Add-ons page, while it shows over the page.
+    addons_page: ?addons_page.Page = null,
 
     pub fn tab(app: *const App) *Tab {
         return app.tabs.items[app.current];
@@ -345,6 +348,7 @@ pub const App = struct {
     pub fn select(app: *App, i: usize) void {
         app.downloads_page = false;
         app.closeSettings();
+        app.closeAddons();
         app.setHoverLink("");
         app.current = i;
         const t = app.tab();
@@ -478,7 +482,7 @@ pub const App = struct {
     /// Whether the page shown is kept from input: by its own dialog or
     /// crash, or by the bookmark editor over it.
     fn pageBlocked(app: *const App) bool {
-        return app.editor != null or app.downloads_page or app.settings_page != null or app.tab().blocked();
+        return app.editor != null or app.downloads_page or app.settings_page != null or app.addons_page != null or app.tab().blocked();
     }
 
     // ---- laying out ----
@@ -596,6 +600,36 @@ pub const App = struct {
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
+        if (app.addons_page) |*ap| {
+            const r = app.platform.rect;
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            const e = app.addons.?;
+            switch (try ap.pass(u, r, e, &app.icons)) {
+                .none => {},
+                .close => app.closeAddons(),
+                .install => {
+                    const path = std.mem.trim(u8, ap.path.text.items, " \t");
+                    if (path.len == 0) {
+                        ap.setNote("Enter the path of an .xpi file.");
+                    } else if (e.install(path)) |a| {
+                        ap.installed(a, e);
+                    } else |err| ap.setNoteFmt("{s} could not be installed: {t}", .{ path, err });
+                },
+                .toggle => |i| e.setEnabled(e.addons.items[i], !e.addons.items[i].enabled),
+                .options => |i| {
+                    app.closeAddons();
+                    _ = addons.openOptions(e, e.addons.items[i]);
+                },
+                .remove => |i| {
+                    ap.setNoteFmt("{s} was removed.", .{e.addons.items[i].name});
+                    e.uninstall(e.addons.items[i]);
+                },
+            }
+            return;
+        }
         if (app.settings_page) |*sp| {
             // Over the page, as the downloads page is.
             const r = app.platform.rect;
@@ -608,6 +642,7 @@ pub const App = struct {
             switch (try sp.pass(u, r, def orelse "")) {
                 .none => {},
                 .close => app.closeSettings(),
+                .addons => app.openAddons(),
                 .clear_data => {
                     // Cookies, caches and the sites' storage; the history
                     // and the bookmarks' icons stay.
@@ -1148,6 +1183,31 @@ pub const App = struct {
         return w;
     }
 
+    /// Ctrl+Shift+A: the Add-ons page, over the page shown.
+    fn openAddons(app: *App) void {
+        const e = app.addons orelse return;
+        if (app.addons_page != null) return;
+        app.closeSettings();
+        app.downloads_page = false;
+        addons.closePopup(e);
+        app.addons_page = addons_page.Page.init(gpa, &app.ui) catch return;
+        app.menus.close();
+        app.closeCompletion();
+        _ = app.platform.input(.leave);
+        app.ui.focus = null;
+        app.platform.focus(false);
+        app.win.redraw();
+    }
+
+    fn closeAddons(app: *App) void {
+        var ap = app.addons_page orelse return;
+        ap.deinit(gpa);
+        app.addons_page = null;
+        if (app.ui.focus == addons_page.path_id) app.ui.focus = null;
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
     /// Gives the pages what the settings allow them.
     fn applyWebSettings(app: *App) void {
         c.webkit_settings_set_enable_javascript(app.web_settings, @intFromBool(app.settings.javascript));
@@ -1408,6 +1468,7 @@ pub const App = struct {
                     c.XKB_KEY_R => return app.reload(true),
                     c.XKB_KEY_T => return app.reopenTab(),
                     c.XKB_KEY_N => return app.openPrivate(),
+                    c.XKB_KEY_A => return app.openAddons(),
                     c.XKB_KEY_1...c.XKB_KEY_8 => {
                         const i: usize = k.sym - c.XKB_KEY_1;
                         if (i < app.tabs.items.len) app.select(i);
