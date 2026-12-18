@@ -87,6 +87,35 @@ fn zoomStep(level: f64, up: bool) f64 {
     return zoom_steps[0];
 }
 
+/// A page that shows `data`, the source of the page at `uri`, as text.
+fn sourcePage(a: std.mem.Allocator, uri: []const u8, data: []const u8) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "<!doctype html><meta charset=utf-8><title>Source of ");
+    try escapeHtml(a, &out, uri);
+    try out.appendSlice(a, "</title><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere;margin:8px;font:13px monospace\">");
+    try escapeHtml(a, &out, data);
+    try out.appendSlice(a, "</pre>");
+    return out.toOwnedSliceSentinel(a, 0);
+}
+
+fn escapeHtml(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |ch| switch (ch) {
+        '&' => try out.appendSlice(a, "&amp;"),
+        '<' => try out.appendSlice(a, "&lt;"),
+        '>' => try out.appendSlice(a, "&gt;"),
+        0 => {},
+        else => try out.append(a, ch),
+    };
+}
+
+test sourcePage {
+    const s = try sourcePage(std.testing.allocator, "https://a.org/?x=<1>", "<p>a &amp; b</p></pre><script>");
+    defer std.testing.allocator.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, s, "<title>Source of https://a.org/?x=&lt;1&gt;</title>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, s, "&lt;p&gt;a &amp;amp; b&lt;/p&gt;&lt;/pre&gt;&lt;script&gt;</pre>"));
+}
+
 test zoomStep {
     try std.testing.expectEqual(@as(f64, 1.1), zoomStep(1, true));
     try std.testing.expectEqual(@as(f64, 0.9), zoomStep(1, false));
@@ -968,6 +997,39 @@ const App = struct {
     }
 
     /// Opens `uri` in a new tab at the end, behind the one shown.
+    /// Ctrl+U: the source of the page shown, as text in a tab of its own.
+    fn viewSource(app: *App) void {
+        const t = app.tab();
+        if (t.uri().len == 0 or t.crashed != null) return;
+        const res = c.webkit_web_view_get_main_resource(t.web_view) orelse return;
+        const uri = gpa.dupe(u8, t.uri()) catch return;
+        const req = gpa.create(SourceRequest) catch {
+            gpa.free(uri);
+            return;
+        };
+        req.* = .{ .app = app, .uri = uri };
+        c.webkit_web_resource_get_data(res, null, &onSourceData, req);
+    }
+
+    const SourceRequest = struct { app: *App, uri: []u8 };
+
+    fn onSourceData(src: [*c]c.GObject, result: ?*c.GAsyncResult, data: c.gpointer) callconv(.c) void {
+        const req: *SourceRequest = @ptrCast(@alignCast(data));
+        defer {
+            gpa.free(req.uri);
+            gpa.destroy(req);
+        }
+        var len: usize = 0;
+        const bytes = c.webkit_web_resource_get_data_finish(@ptrCast(src), result, &len, null) orelse return;
+        defer c.g_free(bytes);
+        const html = sourcePage(gpa, req.uri, bytes[0..len]) catch return;
+        defer gpa.free(html);
+        const app = req.app;
+        const t = app.newTab(null, null) catch return;
+        c.webkit_web_view_load_html(t.web_view, html.ptr, null);
+        app.select(app.indexOf(t).?);
+    }
+
     fn openInTab(app: *App, uri: []const u8) void {
         const z = gpa.dupeSentinel(u8, uri, 0) catch return;
         defer gpa.free(z);
@@ -1216,6 +1278,7 @@ const App = struct {
                     c.XKB_KEY_d => return app.toggleBookmark(),
                     c.XKB_KEY_h => return app.openHistory(),
                     c.XKB_KEY_comma => return app.openSettings(),
+                    c.XKB_KEY_u => return app.viewSource(),
                     c.XKB_KEY_j, c.XKB_KEY_Y => return app.showDownloads(),
                     c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
@@ -1409,6 +1472,13 @@ const App = struct {
         if (app.tab() != t or t.dialog != null) return 1;
         app.menus.close();
         if (c.webkit_hit_test_result_context_is_link(hit) != 0) app.addBookmarkLink(cm, hit);
+        if (c.webkit_hit_test_result_get_context(hit) == c.WEBKIT_HIT_TEST_RESULT_CONTEXT_DOCUMENT and t.uri().len > 0) {
+            const action = c.g_simple_action_new("view-source", null);
+            defer c.g_object_unref(action);
+            connect(action, "activate", &onViewSource, app);
+            c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
+            c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), "View Page Source", null));
+        }
         var held: std.ArrayList(*c.WebKitContextMenuItem) = .empty;
         const items = contextItems(app.menus.alloc(), cm, &held) catch {
             for (held.items) |it| c.g_object_unref(it);
@@ -1449,6 +1519,10 @@ const App = struct {
         connect(action, "activate", &onBookmarkLink, app);
         c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
         c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), "Bookmark Link", null));
+    }
+
+    fn onViewSource(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        app.viewSource();
     }
 
     fn onBookmarkLink(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {

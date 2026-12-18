@@ -51,6 +51,7 @@ The pages visited are kept in
 | Ctrl+H | The History menu |
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+, | The settings page |
+| Ctrl+U | View the page's source |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
@@ -79,7 +80,9 @@ over a link, a bubble at the foot of the page shows where it goes.
 
 A right click on a page shows WebKit's menu for what is under the
 pointer, such as a link's Open Link in New Window and Copy Link, and
-Bookmark Link, which bookmarks the link under its text. A
+Bookmark Link, which bookmarks the link under its text; on the page
+itself it adds View Page Source, which, like Ctrl+U, shows the page's
+HTML as text in a new tab. A
 `<select>` lists its options below it, with option groups and the one
 chosen lit. Both are toolkit menus: Up, Down, Home, End and the page
 keys move through them, Return chooses and Escape closes.
