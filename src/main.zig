@@ -404,8 +404,14 @@ const App = struct {
         co.row_h = u.theme.metrics.row_height;
         co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
         // The web page in a well, then the find bar on its foot.
+        // The bookmarks toolbar, when there are bookmarks.
+        var top = y + bh + 4;
+        if (app.bookmarks.items.items.len > 0) {
+            app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = bh });
+            top += bh + 4;
+        }
         const find_h = if (app.find.open) bh + 8 else 0;
-        const well: Rect = .{ .x = area.x, .y = y + bh + 4, .w = area.w, .h = @max(2, area.y + area.h - (y + bh + 4) - find_h) };
+        const well: Rect = .{ .x = area.x, .y = top, .w = area.w, .h = @max(2, area.y + area.h - top - find_h) };
         if (u.painting()) u.canvas().outline(well, pal.outline);
         app.platform.place(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
@@ -584,6 +590,69 @@ const App = struct {
         }
         app.menu_for = .bookmarks;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// The bookmarks toolbar in `r`: a button for each bookmark that fits,
+    /// then » for a menu of the rest. A click opens one; a middle click
+    /// opens it in a new tab.
+    fn bookmarksBar(app: *App, r: Rect) void {
+        const u = &app.ui;
+        const f = u.theme.fonts.normal;
+        const list = app.bookmarks.items.items;
+        const more_w = u.buttonWidth("»", r.h);
+        var x = r.x;
+        for (list, 0..) |b, i| {
+            var buf: [256]u8 = undefined;
+            const s = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 160, &buf);
+            const bw = u.buttonWidth(s, 24);
+            // The last needs no room for » after it.
+            const room = r.x + r.w - x - (if (i + 1 < list.len) more_w + 4 else 0);
+            if (bw > room) {
+                const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
+                if (u.event == .press and u.event.press.button == c.BTN_LEFT and mr.contains(u.pointer)) {
+                    u.event = .none;
+                    app.openBookmarkList(mr, i);
+                }
+                _ = u.button(Id.of("bookmarks-more", 0), mr, "»", .{});
+                return;
+            }
+            const br: Rect = .{ .x = x, .y = r.y, .w = bw, .h = r.h };
+            if (u.event == .press and u.event.press.button == c.BTN_MIDDLE and br.contains(u.pointer)) {
+                u.event = .none;
+                app.openInTab(b.uri);
+            }
+            if (u.button(Id.of("bookmark", i), br, s, .{})) app.openBookmark(i);
+            x += bw + 4;
+        }
+    }
+
+    /// A menu, below `under`, of the bookmarks from `from` on.
+    fn openBookmarkList(app: *App, under: Rect, from: usize) void {
+        app.menus.close();
+        const a = app.menus.alloc();
+        const list = app.bookmarks.items.items[from..];
+        const items = a.alloc(menu.Item, list.len) catch return;
+        const f = app.ui.theme.fonts.normal;
+        for (list, items, from..) |b, *m, i| {
+            const buf = a.create([256]u8) catch return;
+            m.* = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = 1 + i };
+        }
+        app.menu_for = .bookmarks;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// Loads bookmark `i` in the tab shown.
+    fn openBookmark(app: *App, i: usize) void {
+        const z = gpa.dupeSentinel(u8, app.bookmarks.items.items[i].uri, 0) catch return;
+        defer gpa.free(z);
+        app.loadUri(z);
+    }
+
+    /// Opens `uri` in a new tab at the end, behind the one shown.
+    fn openInTab(app: *App, uri: []const u8) void {
+        const z = gpa.dupeSentinel(u8, uri, 0) catch return;
+        defer gpa.free(z);
+        _ = app.newTab(z, null) catch {};
     }
 
     /// Ctrl+D: bookmarks the page shown, or removes its bookmark.
@@ -979,9 +1048,7 @@ const App = struct {
             },
             .bookmarks => if (chosen) |i| {
                 if (i == 0) return app.toggleBookmark();
-                const z = gpa.dupeSentinel(u8, app.bookmarks.items.items[i - 1].uri, 0) catch return;
-                defer gpa.free(z);
-                app.loadUri(z);
+                app.openBookmark(i - 1);
             },
         }
     }
