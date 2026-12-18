@@ -15,8 +15,8 @@ waystep-browser [URL...]
 ```
 
 Each address given opens in a tab; with none, the tabs open when the
-browser last quit come back, the one shown in front, or a blank tab
-waits for an address. They are kept in
+browser last quit come back, the one shown in front, or else the home
+page opens, or a blank tab waits for an address. They are kept in
 `$XDG_DATA_HOME/waystep-browser/session`.
 
 `waystep-browser --private`, or Ctrl+Shift+N, opens a private window:
@@ -25,7 +25,8 @@ only, and which adds nothing to the history, the session or the
 downloads list. Its title says Private. Bookmarks made in it are kept.
 
 The address field takes a URL, a host name such as `example.org`, a
-file path, or words to search for with DuckDuckGo. As you type, it
+file path, or words to search for with the search engine the settings
+choose, DuckDuckGo at first. As you type, it
 lists the pages you visited that match; Down and Up choose one, and
 Return or a click opens it. The History menu in the toolbar lists the
 pages visited last, latest first, and Clear History forgets them all.
@@ -35,7 +36,7 @@ The pages visited are kept in
 
 | Keys | Action |
 | --- | --- |
-| Ctrl+T | Open a tab |
+| Ctrl+T | Open a tab, at the home page when there is one |
 | Ctrl+W | Close the tab |
 | Ctrl+Shift+T | Open the tab closed last again |
 | Ctrl+Shift+N | Open a private window |
@@ -43,11 +44,13 @@ The pages visited are kept in
 | Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
 | Ctrl+1 to Ctrl+8 | That tab; Ctrl+9 the last |
 | Alt+Left, Alt+Right | Back, forward (also the Back and Forward keys) |
+| Alt+Home | Go to the home page |
 | Ctrl+R, F5 | Reload; with Shift, or Ctrl+F5, from the network |
 | Ctrl+L, Ctrl+K, Ctrl+E, Alt+D, F6 | Go to the address field |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+H | The History menu |
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
+| Ctrl+, | The settings page |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
@@ -97,7 +100,8 @@ so in place of the page, keeping the page's title and address, and the
 other tabs carry on. Reload, or Return, starts the page again.
 
 A file the page cannot show, or a link that says to download, goes to
-your download directory (`XDG_DOWNLOAD_DIR`, else `~/Downloads`), under
+the folder the settings choose, else your download directory
+(`XDG_DOWNLOAD_DIR`, else `~/Downloads`), under
 the name the server suggests, numbered when a file of that name exists.
 A bar along the foot lists downloads with their progress. Click one
 that finished to open it; its close box cancels one still going, and
@@ -108,6 +112,15 @@ downloads page over the page: every download, newest first, with Open,
 Show in Folder and Remove (Cancel while it runs), and Clear List.
 Escape or Close goes back to the page. The list is kept in
 `$XDG_DATA_HOME/waystep-browser/downloads`.
+
+Ctrl+, or the button at the end of the toolbar shows the settings page
+over the page. It sets the home page, which a new window and Ctrl+T
+open (blank when empty), the search engine (DuckDuckGo, Google, Bing,
+Startpage or Wikipedia), and the download folder, which must be a full
+path. Tab goes between the fields; Return or Save keeps the changes,
+and Escape or Close drops them. While there is a home page, a Home
+button after Reload goes to it. Private windows use the same settings.
+They are kept in `$XDG_DATA_HOME/waystep-browser/settings`.
 
 ## Building
 

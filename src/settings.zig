@@ -1,0 +1,199 @@
+//! The browser's settings: the home page, the search engine and the
+//! download folder, kept in the data directory as "key=value" lines, and
+//! the page that edits them, drawn over the web page as the downloads
+//! page is.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const toolkit = @import("toolkit");
+const ui = toolkit.ui;
+const Id = ui.Id;
+const Rect = ui.Rect;
+const history = @import("history.zig");
+const url = @import("url.zig");
+
+pub const Engine = struct { name: []const u8, prefix: []const u8 };
+
+/// The search engines offered, DuckDuckGo first as before.
+pub const engines = [_]Engine{
+    .{ .name = "DuckDuckGo", .prefix = url.search_prefix },
+    .{ .name = "Google", .prefix = "https://www.google.com/search?q=" },
+    .{ .name = "Bing", .prefix = "https://www.bing.com/search?q=" },
+    .{ .name = "Startpage", .prefix = "https://www.startpage.com/do/search?q=" },
+    .{ .name = "Wikipedia", .prefix = "https://en.wikipedia.org/w/index.php?search=" },
+};
+
+const engine_names = blk: {
+    var n: [engines.len][]const u8 = undefined;
+    for (engines, &n) |e, *s| s.* = e.name;
+    break :blk n;
+};
+
+pub const home_id = Id.of("settings-home", 0);
+pub const folder_id = Id.of("settings-folder", 0);
+
+pub const Settings = struct {
+    gpa: Allocator,
+    /// What a new window and Alt+Home open, as typed; empty for a blank
+    /// page.
+    home_page: []u8 = &.{},
+    engine: usize = 0,
+    /// Where downloads go; empty for the XDG download directory.
+    download_dir: []u8 = &.{},
+    path: ?[:0]const u8 = null,
+
+    pub fn load(gpa: Allocator, path: ?[:0]const u8) Settings {
+        var s: Settings = .{ .gpa = gpa, .path = path };
+        const p = path orelse return s;
+        const data = history.readFile(gpa, p) orelse return s;
+        defer gpa.free(data);
+        s.parse(data);
+        return s;
+    }
+
+    fn parse(s: *Settings, data: []const u8) void {
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const k = line[0..eq];
+            const v = line[eq + 1 ..];
+            if (std.mem.eql(u8, k, "home")) {
+                s.setText(&s.home_page, v);
+            } else if (std.mem.eql(u8, k, "download-dir")) {
+                s.setText(&s.download_dir, v);
+            } else if (std.mem.eql(u8, k, "search")) {
+                for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
+                    s.engine = i;
+                };
+            }
+        }
+    }
+
+    pub fn deinit(s: *Settings) void {
+        s.gpa.free(s.home_page);
+        s.gpa.free(s.download_dir);
+    }
+
+    fn setText(s: *Settings, field: *[]u8, v: []const u8) void {
+        const t = std.mem.trim(u8, v, " \t\r\n");
+        const copy = s.gpa.dupe(u8, t) catch return;
+        s.gpa.free(field.*);
+        field.* = copy;
+    }
+
+    pub fn searchPrefix(s: *const Settings) []const u8 {
+        return engines[s.engine].prefix;
+    }
+
+    fn save(s: *const Settings) void {
+        const p = s.path orelse return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(s.gpa);
+        buf.print(s.gpa, "home={s}\nsearch={s}\ndownload-dir={s}\n", .{ s.home_page, engines[s.engine].name, s.download_dir }) catch return;
+        history.writeFile(s.gpa, p, buf.items);
+    }
+};
+
+/// The settings page while it shows: its fields hold what is typed until
+/// Save.
+pub const Page = struct {
+    home: ui.TextField,
+    folder: ui.TextField,
+    engine: usize,
+    problem: ?[]const u8 = null,
+
+    pub fn init(gpa: Allocator, u: *const ui.Context, s: *const Settings) !Page {
+        const fh = u.theme.metrics.field_height;
+        var p: Page = .{
+            .home = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
+            .folder = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
+            .engine = s.engine,
+        };
+        errdefer p.deinit(gpa);
+        try p.home.setText(gpa, s.home_page);
+        try p.folder.setText(gpa, s.download_dir);
+        return p;
+    }
+
+    pub fn deinit(p: *Page, gpa: Allocator) void {
+        p.home.deinit(gpa);
+        p.folder.deinit(gpa);
+    }
+
+    pub const Outcome = enum { none, save, close };
+
+    /// Draws and handles the page in `r`, taking the pass's event.
+    /// `default_dir` is shown in the folder field when it is empty.
+    pub fn pass(p: *Page, u: *ui.Context, r: Rect, default_dir: []const u8) !Outcome {
+        const pal = &u.theme.palette;
+        const f = u.theme.fonts.normal;
+        const m = u.theme.metrics;
+        const bh = m.button_height;
+        u.cursor = .default;
+        u.fill(r, pal.gray);
+        // Tab goes between the fields, before they see it.
+        if (u.event == .key and u.event.key.key == .tab) {
+            u.focus = if (u.focus == home_id) folder_id else home_id;
+            u.event = .none;
+            u.changed = true;
+        }
+        var out: Outcome = .none;
+        u.text(u.theme.fonts.bold, r.x + 12, r.y + 12 + @divTrunc(bh - m.line_height, 2), pal.black, "Settings");
+        var right = r.x + r.w - 12;
+        const close_w = u.buttonWidth("Close", 70);
+        if (u.button(Id.of("settings-close", 0), .{ .x = right - close_w, .y = r.y + 12, .w = close_w, .h = bh }, "Close", .{})) out = .close;
+        right -= close_w + 8;
+        const save_w = u.buttonWidth("Save", 70);
+        if (u.button(Id.of("settings-save", 0), .{ .x = right - save_w, .y = r.y + 12, .w = save_w, .h = bh }, "Save", .{})) out = .save;
+        var y = r.y + 12 + bh + 12;
+        u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
+        y += 16;
+        const lw = @max(ui.textWidth(f, "Home page"), @max(ui.textWidth(f, "Search engine"), ui.textWidth(f, "Download folder"))) + 16;
+        const x = r.x + 24;
+        const fw = @min(r.w - 48 - lw, 520);
+        const row = m.field_height + 14;
+        const ty = @divTrunc(bh - @as(i32, @intCast(f.height)), 2);
+        u.text(f, x, y + ty, pal.black, "Home page");
+        if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Blank page" }) == .submitted) out = .save;
+        y += @max(row, bh + 8);
+        u.text(f, x, y + ty, pal.black, "Search engine");
+        const pw = u.popUpWidth(&engine_names, 120);
+        _ = try u.popUp(Id.of("settings-engine", 0), .{ .x = x + lw, .y = y, .w = pw, .h = bh }, &p.engine, .{ .items = &engine_names });
+        y += bh + 14;
+        u.text(f, x, y + ty, pal.black, "Download folder");
+        if (try u.textField(folder_id, &p.folder, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = default_dir }) == .submitted) out = .save;
+        y += bh + 14;
+        if (p.problem) |msg| u.text(f, x + lw, y, pal.black, msg);
+        if (u.event == .key and u.event.key.key == .escape) out = .close;
+        // Return saves from anywhere, as it does in the fields.
+        if (u.event == .key and u.event.key.key == .enter and u.focus == null) out = .save;
+        // Nothing under the page sees its input.
+        if (u.event != .motion) u.event = .none;
+        return out;
+    }
+
+    /// Writes what the page holds to `s`, or says why it cannot: a
+    /// folder must be an absolute path, made if missing.
+    pub fn apply(p: *Page, s: *Settings) bool {
+        const dir = std.mem.trim(u8, p.folder.text.items, " \t");
+        if (dir.len > 0 and dir[0] != '/') {
+            p.problem = "The download folder must be a full path, such as /home/me/Downloads.";
+            return false;
+        }
+        s.setText(&s.home_page, p.home.text.items);
+        s.setText(&s.download_dir, dir);
+        s.engine = p.engine;
+        s.save();
+        p.problem = null;
+        return true;
+    }
+};
+
+test "settings are read back, unknown keys and engines ignored" {
+    var s: Settings = .{ .gpa = std.testing.allocator };
+    defer s.deinit();
+    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\n");
+    try std.testing.expectEqualStrings("https://a.org/", s.home_page);
+    try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
+    try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
+}

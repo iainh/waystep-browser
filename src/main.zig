@@ -10,6 +10,8 @@
 //! dialog that edits a bookmark (src/bookmark_editor.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
+//! The settings page (src/settings.zig) sets the home page, the search
+//! engine and the download folder.
 //!
 //!   waystep-browser [URL...]
 //!
@@ -19,7 +21,8 @@
 //! place. Alt+Left and Alt+Right go back and forward, Ctrl+R and F5
 //! reload. Ctrl+L goes to the address field, Ctrl+D bookmarks the page (the
 //! Bookmarks menu lists them, src/bookmarks.zig), Ctrl+F finds in it, Ctrl+=,
-//! Ctrl+- and Ctrl+0 zoom, and Ctrl+Q or closing the window quits.
+//! Ctrl+- and Ctrl+0 zoom, Ctrl+, shows the settings, and Ctrl+Q or
+//! closing the window quits.
 
 const std = @import("std");
 const c = @import("c");
@@ -45,6 +48,7 @@ const icons = @import("icons.zig");
 const bookmark_editor = @import("bookmark_editor.zig");
 const Favicons = @import("favicons.zig").Favicons;
 const session = @import("session.zig");
+const settings = @import("settings.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -203,6 +207,9 @@ const App = struct {
     net: *c.WebKitNetworkSession = undefined,
     /// The downloads page shows over the page.
     downloads_page: bool = false,
+    settings: settings.Settings,
+    /// The settings page, while it shows over the page.
+    settings_page: ?settings.Page = null,
     /// The bookmark being dragged along the bookmarks toolbar.
     bar_drag: ?usize = null,
     completion: Completion = .{},
@@ -283,6 +290,7 @@ const App = struct {
     /// Shows tab `i`.
     fn select(app: *App, i: usize) void {
         app.downloads_page = false;
+        app.closeSettings();
         app.current = i;
         const t = app.tab();
         app.menus.close();
@@ -363,7 +371,7 @@ const App = struct {
     // ---- the address field ----
 
     fn load(app: *App, text: []const u8) !void {
-        const uri = try url.fromEntry(gpa, text, app.home) orelse return;
+        const uri = try url.fromEntry(gpa, text, app.home, app.settings.searchPrefix()) orelse return;
         defer gpa.free(uri);
         app.loadUri(uri);
     }
@@ -409,7 +417,7 @@ const App = struct {
     /// Whether the page shown is kept from input: by its own dialog or
     /// crash, or by the bookmark editor over it.
     fn pageBlocked(app: *const App) bool {
-        return app.editor != null or app.downloads_page or app.tab().blocked();
+        return app.editor != null or app.downloads_page or app.settings_page != null or app.tab().blocked();
     }
 
     // ---- laying out ----
@@ -439,7 +447,13 @@ const App = struct {
         if (loading) {
             if (app.iconButton(Id.of("Stop", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"process-stop", "Stop", true)) c.webkit_web_view_stop_loading(wv);
         } else if (app.iconButton(Id.of("Reload", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"view-refresh", "Reload", true)) c.webkit_web_view_reload(wv);
-        x += bh + 4;
+        x += bh + 2;
+        // Home, when the settings name a home page.
+        if (app.settings.home_page.len > 0) {
+            if (app.iconButton(Id.of("Home", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"go-home", "Home", true)) app.goHome();
+            x += bh + 2;
+        }
+        x += 2;
         // Bookmarks, a menu that opens on the press, as menus do.
         {
             const bw = app.labelledWidth("Bookmarks");
@@ -477,11 +491,13 @@ const App = struct {
         {
             const uri = app.tab().uri();
             const marked = uri.len > 0 and app.bookmarks.find(uri) != null;
-            const r: Rect = .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh };
+            const r: Rect = .{ .x = area.x + area.w - 2 * bh - 2, .y = y, .w = bh, .h = bh };
             if (app.iconButton(Id.of("star", 0), r, if (marked) .starred else .@"non-starred", if (marked) "★" else "☆", uri.len > 0)) app.toggleBookmark();
         }
+        // Settings, at the end.
+        if (app.iconButton(Id.of("settings", 0), .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh }, .@"preferences-system", "Settings", true)) app.openSettings();
         const fh = u.theme.metrics.field_height;
-        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - bh - 4 - x, .h = fh };
+        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - 2 * bh - 6 - x, .h = fh };
         app.address_rect = field;
         const had_focus = u.focus == address_id;
         switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
@@ -516,6 +532,25 @@ const App = struct {
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
+        if (app.settings_page) |*sp| {
+            // Over the page, as the downloads page is.
+            const r = app.platform.rect;
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            const def = @import("downloads.zig").defaultDir();
+            defer if (def) |d| gpa.free(d);
+            switch (try sp.pass(u, r, def orelse "")) {
+                .none => {},
+                .close => app.closeSettings(),
+                .save => if (sp.apply(&app.settings)) {
+                    app.downloads.folder = app.settings.download_dir;
+                    app.closeSettings();
+                },
+            }
+            return;
+        }
         if (app.downloads_page) {
             // Over the page, as the crash page is, and over its dialogs.
             const r = app.platform.rect;
@@ -880,7 +915,7 @@ const App = struct {
     /// it cannot.
     fn saveEdit(app: *App) void {
         const ed = &(app.editor orelse return);
-        const uri = url.fromEntry(gpa, std.mem.trim(u8, ed.address.text.items, " "), app.home) catch return orelse {
+        const uri = url.fromEntry(gpa, std.mem.trim(u8, ed.address.text.items, " "), app.home, app.settings.searchPrefix()) catch return orelse {
             ed.problem = "Enter an address.";
             return;
         };
@@ -934,8 +969,37 @@ const App = struct {
         app.win.redraw();
     }
 
+    /// Ctrl+,: the settings page, over the page shown.
+    fn openSettings(app: *App) void {
+        if (app.settings_page != null) return;
+        app.downloads_page = false;
+        app.settings_page = settings.Page.init(gpa, &app.ui, &app.settings) catch return;
+        app.menus.close();
+        app.closeCompletion();
+        _ = app.platform.input(.leave);
+        app.ui.focus = settings.home_id;
+        app.platform.focus(false);
+        app.win.redraw();
+    }
+
+    fn closeSettings(app: *App) void {
+        var sp = app.settings_page orelse return;
+        sp.deinit(gpa);
+        app.settings_page = null;
+        if (app.ui.focus == settings.home_id or app.ui.focus == settings.folder_id) app.ui.focus = null;
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
+    /// Alt+Home and the Home button: the home page the settings name.
+    fn goHome(app: *App) void {
+        if (app.settings.home_page.len == 0) return;
+        app.load(app.settings.home_page) catch {};
+    }
+
     /// Ctrl+Shift+Y: the downloads page, over the page shown.
     fn showDownloads(app: *App) void {
+        app.closeSettings();
         app.downloads_page = true;
         app.menus.close();
         app.closeCompletion();
@@ -1006,7 +1070,11 @@ const App = struct {
 
     /// A blank tab, shown, with the address field ready to type in.
     fn openBlank(app: *App) void {
-        const t = app.newTab(null, null) catch return;
+        // The home page when the settings name one, with the address
+        // field ready to type in either way.
+        const h = url.fromEntry(gpa, app.settings.home_page, app.home, app.settings.searchPrefix()) catch null;
+        defer if (h) |s| gpa.free(s);
+        const t = app.newTab(h, null) catch return;
         app.ui.focus = address_id;
         app.select(app.indexOf(t).?);
     }
@@ -1082,6 +1150,7 @@ const App = struct {
                     c.XKB_KEY_Left, c.XKB_KEY_KP_Left => return app.goBack(),
                     c.XKB_KEY_Right, c.XKB_KEY_KP_Right => return app.goForward(),
                     c.XKB_KEY_d => return app.focusAddress(),
+                    c.XKB_KEY_Home => return app.goHome(),
                     else => {},
                 };
                 if (k.mods.ctrl and !k.mods.alt) switch (k.sym) {
@@ -1101,6 +1170,7 @@ const App = struct {
                     c.XKB_KEY_f => return app.openFind(),
                     c.XKB_KEY_d => return app.toggleBookmark(),
                     c.XKB_KEY_h => return app.openHistory(),
+                    c.XKB_KEY_comma => return app.openSettings(),
                     c.XKB_KEY_j, c.XKB_KEY_Y => return app.showDownloads(),
                     c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
@@ -1621,6 +1691,7 @@ pub fn main(init: std.process.Init) !void {
         // 16 pixels at the toolkit's 12-pixel font, larger with it.
         .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(16, u.theme.metrics.button_height - 8))),
         .home = home,
+        .settings = settings.Settings.load(gpa, dataPath(init.environ_map, "settings")),
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
         .menus = undefined,
     };
@@ -1642,6 +1713,7 @@ pub fn main(init: std.process.Init) !void {
     // but its downloads page lists only this window's.
     app.downloads = .{ .win = app.win, .path = if (private) null else dataPath(init.environ_map, "downloads") };
     app.downloads.load();
+    app.downloads.folder = app.settings.download_dir;
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them; in
@@ -1659,7 +1731,7 @@ pub fn main(init: std.process.Init) !void {
 
     // A tab for each address given, else a blank one to type in.
     for (addrs) |a| {
-        const uri = try url.fromEntry(gpa, a, home) orelse continue;
+        const uri = try url.fromEntry(gpa, a, home, app.settings.searchPrefix()) orelse continue;
         defer gpa.free(uri);
         _ = try app.newTab(uri, null);
     }
@@ -1670,6 +1742,11 @@ pub fn main(init: std.process.Init) !void {
         defer s.deinit(gpa);
         for (s.uris) |su| _ = try app.newTab(su, null);
         shown = s.current;
+    };
+    // Else the home page, or a blank tab to type in.
+    if (app.tabs.items.len == 0) if (try url.fromEntry(gpa, app.settings.home_page, home, app.settings.searchPrefix())) |h| {
+        defer gpa.free(h);
+        _ = try app.newTab(h, null);
     };
     if (app.tabs.items.len == 0) {
         _ = try app.newTab(null, null);
@@ -1705,4 +1782,5 @@ test {
     _ = @import("crash_page.zig");
     _ = @import("favicons.zig");
     _ = @import("session.zig");
+    _ = @import("settings.zig");
 }

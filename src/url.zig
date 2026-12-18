@@ -4,18 +4,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Words typed in the address field are searched for here.
+/// Words typed in the address field are searched for here unless the
+/// settings choose another engine.
 pub const search_prefix = "https://duckduckgo.com/?q=";
 
 /// The URI to load for `text`, or null for blank text. `home` expands a
-/// leading "~/".
+/// leading "~/"; words are searched for at `search`, the query appended.
 ///
 ///   "https://a.org/x", "about:blank"  as typed
 ///   "a.org/x"                          https://a.org/x
 ///   "localhost:8080", "10.0.0.1"       http://localhost:8080, http://10.0.0.1
 ///   "/tmp/a b.html", "~/x.html"        file:///tmp/a%20b.html, file://HOME/x.html
 ///   "zig docs", "zig"                  a search for the words
-pub fn fromEntry(gpa: Allocator, text: []const u8, home: ?[]const u8) Allocator.Error!?[:0]u8 {
+pub fn fromEntry(gpa: Allocator, text: []const u8, home: ?[]const u8, search: []const u8) Allocator.Error!?[:0]u8 {
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len == 0) return null;
     if (hasScheme(t)) return try gpa.dupeSentinel(u8, t, 0);
@@ -32,7 +33,7 @@ pub fn fromEntry(gpa: Allocator, text: []const u8, home: ?[]const u8) Allocator.
         try out.appendSlice(gpa, if (isLocal(hostOf(t))) "http://" else "https://");
         try out.appendSlice(gpa, t);
     } else {
-        try out.appendSlice(gpa, search_prefix);
+        try out.appendSlice(gpa, search);
         try percentEncode(gpa, &out, t, "");
     }
     return try out.toOwnedSliceSentinel(gpa, 0);
@@ -94,7 +95,7 @@ fn percentEncode(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8, keep: [
 }
 
 fn expectEntry(want: ?[]const u8, text: []const u8) !void {
-    const got = try fromEntry(std.testing.allocator, text, "/home/me");
+    const got = try fromEntry(std.testing.allocator, text, "/home/me", search_prefix);
     defer if (got) |g| std.testing.allocator.free(g);
     if (want) |w| {
         try std.testing.expect(got != null);

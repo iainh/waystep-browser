@@ -87,6 +87,9 @@ pub const Downloads = struct {
     path: ?[:0]const u8 = null,
     /// The page's scroll position, in rows.
     top: usize = 0,
+    /// The folder the settings choose, empty for the XDG one; owned by
+    /// the settings.
+    folder: []const u8 = "",
 
     /// Reads the records kept in `list.path`: one a line, its start time,
     /// state, size, source and file separated by tabs. One that was
@@ -342,7 +345,7 @@ pub const Downloads = struct {
     /// Names the file: the suggested name in the download directory,
     /// numbered past files that exist and those on the bar.
     fn onDecideDestination(dl: *c.WebKitDownload, suggested: [*:0]const u8, d: *Download) callconv(.c) c.gboolean {
-        const dir = downloadDir() orelse return 0;
+        const dir = downloadDir(d.list.folder) orelse return 0;
         defer gpa.free(dir);
         const base = safeName(gpa, std.mem.span(suggested)) catch return 0;
         defer gpa.free(base);
@@ -447,14 +450,17 @@ fn size(n: u64, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ v, units[i] }) catch "";
 }
 
-/// The XDG download directory, made if missing: GLib's reading of
-/// user-dirs.dirs, else ~/Downloads.
-fn downloadDir() ?[]u8 {
+/// The XDG download directory: GLib's reading of user-dirs.dirs, else
+/// ~/Downloads.
+pub fn defaultDir() ?[]u8 {
     const xdg = c.g_get_user_special_dir(c.G_USER_DIRECTORY_DOWNLOAD);
-    const dir = if (xdg != null)
-        gpa.dupe(u8, std.mem.span(xdg)) catch return null
-    else
-        std.fmt.allocPrint(gpa, "{s}/Downloads", .{std.mem.span(c.g_get_home_dir())}) catch return null;
+    if (xdg != null) return gpa.dupe(u8, std.mem.span(xdg)) catch null;
+    return std.fmt.allocPrint(gpa, "{s}/Downloads", .{std.mem.span(c.g_get_home_dir())}) catch null;
+}
+
+/// `folder`, else the XDG download directory, made if missing.
+fn downloadDir(folder: []const u8) ?[]u8 {
+    const dir = if (folder.len > 0) gpa.dupe(u8, folder) catch return null else defaultDir() orelse return null;
     const z = gpa.dupeSentinel(u8, dir, 0) catch return dir;
     defer gpa.free(z);
     _ = c.g_mkdir_with_parents(z.ptr, 0o755);
