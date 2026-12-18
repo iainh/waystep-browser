@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <pthread.h>
 #include <xf86drm.h>
 #include "linux-dmabuf-v1-client-protocol.h"

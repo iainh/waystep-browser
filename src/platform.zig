@@ -28,6 +28,9 @@ pub const Platform = struct {
     pages: std.ArrayList(*Page) = .empty,
     /// The page shown.
     active: ?*Page = null,
+    /// A page shown over it, such as an add-on's pop-up, and where.
+    popup: ?*Page = null,
+    popup_rect: ui.Rect = .{},
     /// Where pages go in the window, laid out, and the scale they render
     /// at.
     rect: ui.Rect = .{},
@@ -75,6 +78,75 @@ pub const Platform = struct {
         self.rect = r;
         if (r.w <= 0 or r.h <= 0) return;
         for (self.pages.items) |p| p.resize();
+    }
+
+    /// Shows `page` over the page shown at `r`, laid out, as a pop-up
+    /// is: it renders at that size, and the input over it is its own.
+    pub fn showPopup(self: *Platform, page: *Page, r: ui.Rect) void {
+        const first = self.popup != page;
+        if (!first and std.meta.eql(r, self.popup_rect)) return;
+        self.popup = page;
+        self.popup_rect = r;
+        page.embed.place(r);
+        if (page.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);
+        c.wpe_view_resized(page.view, r.w, r.h);
+        if (first) {
+            if (page.shown) |b| if (c.wpe_buffer_get_user_data(b)) |data| page.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
+            c.wpe_view_map(page.view);
+            if (self.active) |a| c.wpe_view_focus_out(a.view);
+            c.wpe_view_focus_in(page.view);
+        }
+    }
+
+    /// Hides the pop-up; its page is the caller's to destroy.
+    pub fn hidePopup(self: *Platform) void {
+        const p = self.popup orelse return;
+        p.leave();
+        p.embed.place(.{});
+        self.popup = null;
+        self.popup_rect = .{};
+    }
+
+    /// Runs `f` as if the pop-up were the page shown, where it is.
+    fn asPopup(self: *Platform, comptime R: type, f: anytype, args: anytype) ?R {
+        const p = self.popup orelse return null;
+        const a = self.active;
+        const r = self.rect;
+        self.active = p;
+        self.rect = self.popup_rect;
+        defer {
+            self.active = a;
+            self.rect = r;
+        }
+        return @call(.auto, f, .{self} ++ args);
+    }
+
+    /// The window's input, for the pop-up: false when it is not over
+    /// it, or there is none.
+    pub fn popupInput(self: *Platform, ev: client.Input) bool {
+        return self.asPopup(bool, input, .{ev}) orelse false;
+    }
+
+    pub fn popupPrecise(self: *Platform, ev: client.Precise) void {
+        _ = self.asPopup(void, precise, .{ev});
+    }
+
+    pub fn popupCursor(self: *Platform) ?ui.Context.Cursor {
+        return self.asPopup(?ui.Context.Cursor, cursor, .{}) orelse null;
+    }
+
+    /// Whether (x, y) of the window is over the pop-up.
+    pub fn overPopup(self: *const Platform, x: i32, y: i32) bool {
+        const p = self.popup orelse return false;
+        if (p.held != 0) return true;
+        const r = self.popup_rect;
+        return x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h;
+    }
+
+    /// A page that renders while never shown, such as an add-on's
+    /// background page: mapped, so it runs as a visible page does.
+    pub fn runHidden(_: *Platform, page: *Page) void {
+        c.wpe_view_map(page.view);
     }
 
     /// Shows `page` instead of the page shown; the one hidden is unmapped,
@@ -314,7 +386,8 @@ pub const Platform = struct {
             return 0;
         };
         const p = pageOf(v) orelse return 0;
-        if (self.active != p or self.rect.w <= 0 or self.rect.h <= 0) {
+        const is_popup = self.popup == p and self.popup_rect.w > 0;
+        if (!is_popup and (self.active != p or self.rect.w <= 0 or self.rect.h <= 0)) {
             // Hidden: WebKit may go on.
             c.wpe_view_buffer_rendered(v, b);
             c.wpe_view_buffer_released(v, b);
@@ -355,7 +428,7 @@ pub const Platform = struct {
             // A hidden page's last frame stays its own, to show again as
             // it is: WebKit draws nothing new for a page that did not
             // change. It is released once a frame replaces it.
-            if (pageOf(v)) |p| if (p.shown == w.buffer and p.platform.active != p) return;
+            if (pageOf(v)) |p| if (p.shown == w.buffer and p.platform.active != p and p.platform.popup != p) return;
             c.wpe_view_buffer_released(v, w.buffer);
         }
     };
@@ -479,6 +552,7 @@ pub const Page = struct {
     /// release.
     pub fn destroy(p: *Page) void {
         const pl = p.platform;
+        if (pl.popup == p) pl.hidePopup();
         if (pl.active == p) {
             p.leave();
             pl.active = null;
@@ -496,6 +570,7 @@ pub const Page = struct {
     }
 
     fn resize(p: *Page) void {
+        if (p.platform.popup == p) return;
         const r = p.platform.rect;
         if (r.w <= 0 or r.h <= 0) return;
         if (p.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);

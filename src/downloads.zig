@@ -35,6 +35,8 @@ pub const Record = struct {
     time: i64,
     /// While it is on the bar.
     download: ?*Download = null,
+    /// Its id for add-ons, for this run.
+    id: u32 = 0,
 
     fn destroy(r: *Record) void {
         if (r.download) |d| d.record = null;
@@ -52,6 +54,8 @@ pub const Download = struct {
     state: State = .running,
     /// Its entry on the downloads page, once it has a file.
     record: ?*Record = null,
+    /// Its id for add-ons, which its record takes.
+    id: u32 = 0,
 
     /// The file's name, as the bar shows it.
     fn name(d: *const Download) []const u8 {
@@ -66,6 +70,7 @@ pub const Download = struct {
             r.size = c.webkit_download_get_received_data_length(d.dl);
             d.list.save();
         }
+        d.list.tell(d, false);
         d.list.win.redraw();
     }
 
@@ -90,6 +95,13 @@ pub const Downloads = struct {
     /// The folder the settings choose, empty for the XDG one; owned by
     /// the settings.
     folder: []const u8 = "",
+    next_id: u32 = 1,
+    /// Told when a download gets its file (`created`) and when it ends.
+    hook: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, d: *Download, created: bool) void } = null,
+
+    fn tell(list: *const Downloads, d: *Download, created: bool) void {
+        if (list.hook) |h| h.f(h.ctx, d, created);
+    }
 
     /// Reads the records kept in `list.path`: one a line, its start time,
     /// state, size, source and file separated by tabs. One that was
@@ -129,7 +141,8 @@ pub const Downloads = struct {
         for (s) |*ch| if (ch.* == '\t' or ch.* == '\n') {
             ch.* = ' ';
         };
-        r.* = .{ .path = p, .source = s, .state = .running, .time = time };
+        r.* = .{ .path = p, .source = s, .state = .running, .time = time, .id = list.next_id };
+        list.next_id += 1;
         try list.records.append(gpa, r);
         return r;
     }
@@ -152,8 +165,12 @@ pub const Downloads = struct {
 
     /// Starts listing `dl`, which WebKit began.
     pub fn add(list: *Downloads, dl: *c.WebKitDownload) void {
+        // An add-on's download is listed when it starts, before WebKit
+        // tells the session.
+        for (list.items.items) |x| if (x.dl == dl) return;
         const d = gpa.create(Download) catch return;
-        d.* = .{ .list = list, .dl = @ptrCast(@alignCast(c.g_object_ref(dl))) };
+        d.* = .{ .list = list, .dl = @ptrCast(@alignCast(c.g_object_ref(dl))), .id = list.next_id };
+        list.next_id += 1;
         list.items.insert(gpa, 0, d) catch {
             d.deinit();
             return;
@@ -327,7 +344,7 @@ pub const Downloads = struct {
     }
 
     /// Takes `rec` off the page, and its download off the bar.
-    fn forget(list: *Downloads, rec: *Record) void {
+    pub fn forget(list: *Downloads, rec: *Record) void {
         if (rec.download) |d| {
             for (list.items.items, 0..) |e, k| if (e == d) {
                 _ = list.items.orderedRemove(k);
@@ -364,9 +381,11 @@ pub const Downloads = struct {
             const src = if (req != null) std.mem.span(c.webkit_uri_request_get_uri(req)) else "";
             if (d.list.newRecord(path, src, c.time(null))) |r| {
                 r.download = d;
+                r.id = d.id;
                 d.record = r;
                 d.list.save();
             } else |_| {}
+            d.list.tell(d, true);
             d.list.win.redraw();
             return 1;
         }

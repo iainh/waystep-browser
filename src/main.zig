@@ -50,6 +50,7 @@ const bookmark_editor = @import("bookmark_editor.zig");
 const Favicons = @import("favicons.zig").Favicons;
 const session = @import("session.zig");
 const settings = @import("settings.zig");
+const addons = @import("addons.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -137,10 +138,14 @@ const Find = struct {
 const Step = enum { fresh, next, previous };
 
 /// One web page in the window.
-const Tab = struct {
+pub const Tab = struct {
     app: *App,
     web_view: *c.WebKitWebView,
     page: *Page,
+    /// Its id for add-ons, the same for its life.
+    id: i32 = 0,
+    /// The add-ons' hold on it.
+    view: ?*addons.View = null,
     /// The page's alert, confirm or prompt waiting for an answer.
     dialog: ?*ScriptDialog = null,
     /// Why the page's web process ended, until the page loads again,
@@ -166,7 +171,7 @@ const Tab = struct {
     }
 
     /// What its tab and the window are called.
-    fn title(t: *const Tab) []const u8 {
+    pub fn title(t: *const Tab) []const u8 {
         if (t.crashed) |k| return k.title;
         const s = c.webkit_web_view_get_title(t.web_view);
         if (s != null and s[0] != 0) return std.mem.span(s);
@@ -176,7 +181,7 @@ const Tab = struct {
     }
 
     /// Its address as the field shows it: empty for a blank page.
-    fn uri(t: *const Tab) []const u8 {
+    pub fn uri(t: *const Tab) []const u8 {
         if (t.crashed) |k| return k.uri;
         const u = c.webkit_web_view_get_uri(t.web_view);
         if (u == null or std.mem.eql(u8, std.mem.span(u), "about:blank")) return "";
@@ -204,7 +209,7 @@ const Completion = struct {
     }
 };
 
-const App = struct {
+pub const App = struct {
     disp: *client.Display,
     win: *client.Surface,
     ui: ui.Context,
@@ -271,8 +276,13 @@ const App = struct {
     /// once the window under it is flushed.
     paint_to: ?*ui.Paint = null,
     dialog_rect: ?Rect = null,
+    /// The add-ons, but in a private window.
+    addons: ?*addons.Engine = null,
+    next_tab_id: i32 = 1,
+    /// The id of the tab shown, for tabs.onActivated.
+    shown_tab: i32 = 0,
 
-    fn tab(app: *const App) *Tab {
+    pub fn tab(app: *const App) *Tab {
         return app.tabs.items[app.current];
     }
 
@@ -280,12 +290,16 @@ const App = struct {
 
     /// A new tab loading `uri`, or opened by `related`'s page, after the
     /// current tab when a page opened it and at the end otherwise.
-    fn newTab(app: *App, uri: ?[:0]const u8, related: ?*c.WebKitWebView) !*Tab {
+    pub fn newTab(app: *App, uri: ?[:0]const u8, related: ?*c.WebKitWebView) !*Tab {
+        // Each tab has its own content manager, which carries the
+        // add-ons' scripts.
+        const ucm = c.webkit_user_content_manager_new();
+        defer c.g_object_unref(ucm);
         const wv: *c.WebKitWebView = @ptrCast(@alignCast(if (related) |r|
             // It shares its display with the related view.
-            c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, "settings", app.web_settings, @as(?*const u8, null))
+            c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, "settings", app.web_settings, "user-content-manager", ucm, @as(?*const u8, null))
         else
-            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, "network-session", app.net, "settings", app.web_settings, @as(?*const u8, null)) orelse return error.NoWebView));
+            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, "network-session", app.net, "settings", app.web_settings, "user-content-manager", ucm, @as(?*const u8, null)) orelse return error.NoWebView));
         errdefer c.g_object_unref(wv);
         const t = try gpa.create(Tab);
         errdefer gpa.destroy(t);
@@ -308,6 +322,9 @@ const App = struct {
         connect(wv, "script-dialog", &onScriptDialog, t);
         connect(wv, "decide-policy", &onDecidePolicy, t);
         connect(wv, "web-process-terminated", &onWebProcessTerminated, t);
+        t.id = app.next_tab_id;
+        app.next_tab_id += 1;
+        if (app.addons) |e| addons.attachTab(e, t) catch |err| std.log.warn("add-ons cannot reach a tab: {t}", .{err});
         const fc = c.webkit_web_view_get_find_controller(wv);
         connect(fc, "counted-matches", &onCountedMatches, t);
         connect(fc, "failed-to-find-text", &onFailedToFind, t);
@@ -319,13 +336,13 @@ const App = struct {
         return t;
     }
 
-    fn indexOf(app: *const App, t: *const Tab) ?usize {
+    pub fn indexOf(app: *const App, t: *const Tab) ?usize {
         for (app.tabs.items, 0..) |x, i| if (x == t) return i;
         return null;
     }
 
     /// Shows tab `i`.
-    fn select(app: *App, i: usize) void {
+    pub fn select(app: *App, i: usize) void {
         app.downloads_page = false;
         app.closeSettings();
         app.setHoverLink("");
@@ -347,10 +364,15 @@ const App = struct {
         app.closeCompletion();
         app.updateTitle();
         app.win.redraw();
+        if (t.id != app.shown_tab) {
+            const prev = app.shown_tab;
+            app.shown_tab = t.id;
+            if (app.addons) |e| addons.tabActivated(e, t, if (prev != 0 and addons.tabById(e, prev) != null) prev else null);
+        }
     }
 
     /// Closes tab `i`, and the window with its last tab.
-    fn closeTab(app: *App, i: usize) void {
+    pub fn closeTab(app: *App, i: usize) void {
         app.menus.close();
         const t = app.tabs.orderedRemove(i);
         // Kept for Ctrl+Shift+T, the oldest forgotten past the last few.
@@ -361,6 +383,7 @@ const App = struct {
         _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         _ = c.g_signal_handlers_disconnect_matched(c.webkit_web_view_get_find_controller(t.web_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         if (t.dialog) |d| d.finish(false);
+        if (app.addons) |e| addons.detachTab(e, t);
         t.recovered();
         t.page.destroy();
         c.g_object_unref(t.web_view);
@@ -414,7 +437,7 @@ const App = struct {
         app.loadUri(uri);
     }
 
-    fn loadUri(app: *App, uri: [:0]const u8) void {
+    pub fn loadUri(app: *App, uri: [:0]const u8) void {
         app.closeDownloads();
         c.webkit_web_view_load_uri(app.tab().web_view, uri.ptr);
         app.address.setText(gpa, uri) catch {};
@@ -448,7 +471,7 @@ const App = struct {
 
     /// Keys go to the page unless a toolbar control has the keyboard or
     /// the page waits for its dialog's answer.
-    fn pageHasKeyboard(app: *const App) bool {
+    pub fn pageHasKeyboard(app: *const App) bool {
         return app.ui.focus == null and (app.tabs.items.len == 0 or !app.pageBlocked());
     }
 
@@ -525,6 +548,8 @@ const App = struct {
             if (u.button(Id.of("zoom", 0), .{ .x = x, .y = y, .w = bw, .h = bh }, s, .{})) app.zoom(.reset);
             x += bw + 4;
         }
+        // The add-ons' buttons, between the address field and the star.
+        const actions_w = app.actionButtons(area.x + area.w - 2 * bh - 4, y);
         // The star after the address field, lit when the page is
         // bookmarked; a click bookmarks it or removes its bookmark.
         {
@@ -536,7 +561,7 @@ const App = struct {
         // Settings, at the end.
         if (app.iconButton(Id.of("settings", 0), .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh }, .@"preferences-system", "Settings", true)) app.openSettings();
         const fh = u.theme.metrics.field_height;
-        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - 2 * bh - 6 - x, .h = fh };
+        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = fh };
         app.address_rect = field;
         const had_focus = u.focus == address_id;
         switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
@@ -1052,7 +1077,7 @@ const App = struct {
         app.select(app.indexOf(t).?);
     }
 
-    fn openInTab(app: *App, uri: []const u8) void {
+    pub fn openInTab(app: *App, uri: []const u8) void {
         const z = gpa.dupeSentinel(u8, uri, 0) catch return;
         defer gpa.free(z);
         _ = app.newTab(z, null) catch {};
@@ -1078,6 +1103,49 @@ const App = struct {
         app.ui.focus = settings.home_id;
         app.platform.focus(false);
         app.win.redraw();
+    }
+
+    /// The add-ons' toolbar buttons, ending at `right`; returns the
+    /// width they take. A click opens the add-on's pop-up under its
+    /// button, or tells it it was clicked.
+    fn actionButtons(app: *App, right: i32, y: i32) i32 {
+        const e = app.addons orelse return 0;
+        const u = &app.ui;
+        const bh = u.theme.metrics.button_height;
+        var n: i32 = 0;
+        for (e.addons.items) |a| {
+            if (a.running and a.manifest.browser_action != null) n += 1;
+        }
+        if (n == 0) return 0;
+        var x = right - n * (bh + 2);
+        const w = n * (bh + 2);
+        for (e.addons.items, 0..) |a, i| {
+            if (!a.running or a.manifest.browser_action == null) continue;
+            const r: Rect = .{ .x = x, .y = y, .w = bh, .h = bh };
+            x += bh + 2;
+            const label = if (a.action.title.len > 0) a.action.title else a.name;
+            // Its initial, when it has no icon.
+            const short = label[0..if (label.len > 0) std.unicode.utf8ByteSequenceLength(label[0]) catch 1 else 0];
+            if (u.event == .press and r.contains(u.pointer) and e.dismissed == a) {
+                // The press that closed its pop-up does not open it again.
+                u.event = .none;
+                continue;
+            }
+            if (app.imageButton(Id.of("addon-action", i), r, a.action.icon, short, a.action.enabled)) addons.actionClicked(e, a);
+            if (a.action.badge.len > 0 and u.painting()) {
+                const f = u.theme.fonts.normal;
+                var buf: [256]u8 = undefined;
+                const txt = ui.fit(f, a.action.badge, bh, &buf);
+                const tw = ui.textWidth(f, txt) + 4;
+                const th: i32 = @intCast(f.height);
+                const br: Rect = .{ .x = r.x + r.w - tw, .y = r.y + r.h - th, .w = tw, .h = th };
+                const col = a.action.badge_color;
+                u.fill(br, .{ .r = col[0], .g = col[1], .b = col[2] });
+                u.text(f, br.x + 2, br.y, .{ .r = 255, .g = 255, .b = 255 }, txt);
+            }
+            if (e.popup_addon == a) addons.placePopup(e, r);
+        }
+        return w;
     }
 
     /// Gives the pages what the settings allow them.
@@ -1238,6 +1306,25 @@ const App = struct {
     /// The address of the link under the pointer, in a bubble at the foot
     /// of the page, as other browsers tell it.
     fn linkBubble(app: *App, p: *ui.Paint) ?Rect {
+        if (app.addons) |e| if (e.toast) |msg| if (app.tabs.items.len > 0) {
+            // A notification, when no notification service shows it.
+            const u = &app.ui;
+            const pal = &u.theme.palette;
+            const f = u.theme.fonts.normal;
+            const pr = app.platform.rect;
+            var buf: [256]u8 = undefined;
+            const s = ui.fit(f, msg, @max(40, pr.w - 40), &buf);
+            const h: i32 = @as(i32, @intCast(f.height)) + 12;
+            const w = ui.textWidth(f, s) + 20;
+            const r: Rect = .{ .x = pr.x + pr.w - w - 8, .y = pr.y + 8, .w = w, .h = h };
+            u.surface = p.surface();
+            defer u.surface = null;
+            const cv = p.canvas();
+            cv.fill(r, pal.menu);
+            cv.outline(r, pal.outline);
+            u.text(f, r.x + 10, r.y + 6, pal.black, s);
+            return r;
+        };
         const link = app.hover_link orelse return null;
         if (app.tabs.items.len == 0 or app.pageBlocked()) return null;
         const u = &app.ui;
@@ -1269,6 +1356,32 @@ const App = struct {
         const app: *App = @ptrCast(@alignCast(ctx));
         const u = &app.ui;
         const co = &app.completion;
+        if (app.addons) |e| {
+            if (ev == .press) e.dismissed = null;
+            // The pop-up has the keyboard and the pointer over it; a
+            // press elsewhere or Escape closes it.
+            if (e.popup != null and u.menu == null) switch (ev) {
+                .key => |k| {
+                    if (k.sym == c.XKB_KEY_Escape) return addons.closePopup(e);
+                    _ = app.platform.popupInput(ev);
+                    return;
+                },
+                .press => |pr| {
+                    if (app.platform.overPopup(pr.x, pr.y)) {
+                        _ = app.platform.popupInput(ev);
+                        return;
+                    }
+                    e.dismissed = e.popup_addon;
+                    addons.closePopup(e);
+                },
+                .motion, .release, .scroll => if (app.platform.popupInput(ev)) {
+                    if (app.platform.popupCursor()) |cur| app.win.setCursor(cur);
+                    return;
+                },
+                .leave => _ = app.platform.popupInput(ev),
+                else => {},
+            };
+        }
         // While the tabs' menu is open it has every event, over the page too.
         if (u.menu == null or ev == .focus) switch (ev) {
             .key => |k| {
@@ -1318,6 +1431,9 @@ const App = struct {
                     c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return app.cycle(-1),
                     else => {},
                 };
+                // A shortcut of an add-on's, which the browser does not
+                // use.
+                if (app.addons) |e| if (u.focus == null and (k.mods.ctrl or k.mods.alt) and addons.command(e, k.sym, .{ .ctrl = k.mods.ctrl, .alt = k.mods.alt, .shift = k.mods.shift })) return;
                 // The menus over the window have no keyboard of their own.
                 if (app.menus.key(k.sym)) return;
                 if (u.focus == find_id and k.sym == c.XKB_KEY_Escape) return app.closeFind();
@@ -1402,6 +1518,9 @@ const App = struct {
 
     fn precise(ctx: *anyopaque, ev: client.Precise) void {
         const app: *App = @ptrCast(@alignCast(ctx));
+        if (app.addons) |e| if (e.popup != null) {
+            if (ev == .key_release or (ev == .axis and app.platform.overPopup(ev.axis.x, ev.axis.y))) return app.platform.popupPrecise(ev);
+        };
         if (ev == .key_release and !app.pageHasKeyboard()) return;
         if (ev == .axis and app.pageBlocked()) return;
         // Ctrl and the wheel zoom the page.
@@ -1423,6 +1542,7 @@ const App = struct {
     fn onUri(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
         const app = t.app;
         app.win.redraw();
+        if (app.addons) |e| addons.tabUpdated(e, t, .{ .url = if (t.uri().len > 0) t.uri() else "about:blank" });
         if (app.tab() != t or app.ui.focus == address_id) return;
         app.address.setText(gpa, t.uri()) catch {};
     }
@@ -1458,12 +1578,18 @@ const App = struct {
         if (u != null and title != null and title[0] != 0) app.history.setTitle(std.mem.span(u), std.mem.span(title));
         if (app.tab() == t) app.updateTitle();
         app.win.redraw();
+        if (app.addons) |e| if (title != null) addons.tabUpdated(e, t, .{ .title = std.mem.span(title) });
     }
 
     /// A page that arrived is a visit.
     fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
         const app = t.app;
         app.win.redraw();
+        if (app.addons) |e| switch (event) {
+            c.WEBKIT_LOAD_STARTED => addons.tabUpdated(e, t, .{ .status = "loading" }),
+            c.WEBKIT_LOAD_FINISHED => addons.tabUpdated(e, t, .{ .status = "complete" }),
+            else => {},
+        };
         // A new process took up the page.
         if (event == c.WEBKIT_LOAD_STARTED and t.crashed != null) {
             t.recovered();
@@ -1508,6 +1634,7 @@ const App = struct {
             c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
             c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), "View Page Source", null));
         }
+        if (app.addons) |e| addons.contextMenu(e, cm, hit, t);
         var held: std.ArrayList(*c.WebKitContextMenuItem) = .empty;
         const items = contextItems(app.menus.alloc(), cm, &held) catch {
             for (held.items) |it| c.g_object_unref(it);
@@ -1754,6 +1881,7 @@ const App = struct {
     fn onWebProcessTerminated(_: *c.WebKitWebView, reason: c.WebKitWebProcessTerminationReason, t: *Tab) callconv(.c) void {
         const app = t.app;
         std.log.warn("the web process for {s} ended ({s})", .{ t.uri(), if (reason == c.WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) "out of memory" else "crashed" });
+        if (app.addons) |e| addons.tabCrashed(e, t);
         if (t.crashed == null) {
             const u = gpa.dupe(u8, t.uri()) catch return;
             const ti = gpa.dupe(u8, t.title()) catch {
@@ -1795,13 +1923,13 @@ fn cText(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
 }
 
-fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: ?*anyopaque) void {
+pub fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: ?*anyopaque) void {
     _ = c.g_signal_connect_data(instance, signal.ptr, @ptrCast(handler), data, null, 0);
 }
 
 /// The browser's file `name`, its directory made: in $XDG_DATA_HOME,
 /// else ~/.local/share.
-fn dataPath(env: *const std.process.Environ.Map, name: []const u8) ?[:0]u8 {
+pub fn dataPath(env: *const std.process.Environ.Map, name: []const u8) ?[:0]u8 {
     const dir = if (env.get("XDG_DATA_HOME")) |d| (if (d.len > 0 and d[0] == '/') gpa.dupe(u8, d) catch return null else null) else null;
     const base = dir orelse std.fmt.allocPrint(gpa, "{s}/.local/share", .{env.get("HOME") orelse return null}) catch return null;
     defer gpa.free(base);
@@ -1823,8 +1951,19 @@ pub fn main(init: std.process.Init) !void {
     // --private, anywhere, makes a private window; the rest are addresses.
     var private = false;
     var addr_buf: std.ArrayList([:0]const u8) = .empty;
-    for (all_args[1..]) |a| {
-        if (std.mem.eql(u8, a, "--private")) private = true else try addr_buf.append(init.arena.allocator(), a);
+    // --install-addon FILE installs an add-on (an .xpi) first.
+    var install_buf: std.ArrayList([]const u8) = .empty;
+    var i_arg: usize = 1;
+    while (i_arg < all_args.len) : (i_arg += 1) {
+        const a = all_args[i_arg];
+        if (std.mem.eql(u8, a, "--private")) {
+            private = true;
+        } else if (std.mem.eql(u8, a, "--install-addon") and i_arg + 1 < all_args.len) {
+            i_arg += 1;
+            try install_buf.append(init.arena.allocator(), all_args[i_arg]);
+        } else if (std.mem.startsWith(u8, a, "--install-addon=")) {
+            try install_buf.append(init.arena.allocator(), a["--install-addon=".len..]);
+        } else try addr_buf.append(init.arena.allocator(), a);
     }
     const addrs = addr_buf.items;
 
@@ -1885,6 +2024,21 @@ pub fn main(init: std.process.Init) !void {
     };
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
+    // Private windows run no add-ons.
+    if (!private) {
+        app.addons = addons.Engine.create(app, init.io, init.environ_map) catch |err| blk: {
+            std.log.err("add-ons are off: {t}", .{err});
+            break :blk null;
+        };
+        if (app.addons) |e| {
+            app.downloads.hook = .{ .ctx = e, .f = addons.onDownload };
+            for (install_buf.items) |path| {
+                if (e.install(path)) |a| {
+                    std.log.info("installed {s}", .{a.name});
+                } else |err| std.log.err("{s} could not be installed: {t}", .{ path, err });
+            }
+        }
+    } else if (install_buf.items.len > 0) std.log.err("a private window installs no add-ons", .{});
 
     // A tab for each address given, else a blank one to type in.
     for (addrs) |a| {
@@ -1911,6 +2065,7 @@ pub fn main(init: std.process.Init) !void {
         app.ui.focus = address_id;
     }
     app.select(shown);
+    if (app.addons) |e| e.start();
     app.disp.run();
 
     // Its tabs, kept for the next start; none when the last was closed,
@@ -1946,4 +2101,5 @@ test {
     _ = @import("match_pattern.zig");
     _ = @import("addon_manifest.zig");
     _ = @import("addon_storage.zig");
+    _ = @import("addons.zig");
 }
