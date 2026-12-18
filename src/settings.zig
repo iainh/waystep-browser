@@ -1,5 +1,6 @@
-//! The browser's settings: the home page, the search engine and the
-//! download folder, kept in the data directory as "key=value" lines, and
+//! The browser's settings: the home page, the search engine, the zoom
+//! level pages open at, whether the tabs from last time come back, and
+//! the download folder, kept in the data directory as "key=value" lines, and
 //! the page that edits them, drawn over the web page as the downloads
 //! page is.
 
@@ -29,6 +30,20 @@ const engine_names = blk: {
     break :blk n;
 };
 
+/// The zoom levels Ctrl+= and Ctrl+- step through, as other browsers
+/// do, and that pages may open at.
+pub const zoom_steps = [_]f64{ 0.3, 0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.2, 1.33, 1.5, 1.7, 2, 2.4, 3 };
+
+/// Each step as a percentage, as the page lists them.
+const zoom_names = blk: {
+    var n: [zoom_steps.len][]const u8 = undefined;
+    for (zoom_steps, &n) |z, *s| s.* = std.fmt.comptimePrint("{d}%", .{@as(u32, @intFromFloat(@round(z * 100)))});
+    break :blk n;
+};
+
+/// 100%.
+const actual_size = std.mem.indexOfScalar(f64, &zoom_steps, 1).?;
+
 pub const home_id = Id.of("settings-home", 0);
 pub const folder_id = Id.of("settings-folder", 0);
 
@@ -38,6 +53,10 @@ pub const Settings = struct {
     /// page.
     home_page: []u8 = &.{},
     engine: usize = 0,
+    /// The zoom level pages open at, an index into `zoom_steps`.
+    zoom: usize = actual_size,
+    /// Whether a start with no addresses opens the tabs from last time.
+    restore: bool = true,
     /// Where downloads go; empty for the XDG download directory.
     download_dir: []u8 = &.{},
     path: ?[:0]const u8 = null,
@@ -61,6 +80,13 @@ pub const Settings = struct {
                 s.setText(&s.home_page, v);
             } else if (std.mem.eql(u8, k, "download-dir")) {
                 s.setText(&s.download_dir, v);
+            } else if (std.mem.eql(u8, k, "zoom")) {
+                for (zoom_names, 0..) |z, i| if (std.mem.eql(u8, z, v)) {
+                    s.zoom = i;
+                };
+            } else if (std.mem.eql(u8, k, "restore-session")) {
+                if (std.mem.eql(u8, v, "yes")) s.restore = true;
+                if (std.mem.eql(u8, v, "no")) s.restore = false;
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
                     s.engine = i;
@@ -85,11 +111,21 @@ pub const Settings = struct {
         return engines[s.engine].prefix;
     }
 
+    pub fn zoomLevel(s: *const Settings) f64 {
+        return zoom_steps[s.zoom];
+    }
+
     fn save(s: *const Settings) void {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\ndownload-dir={s}\n", .{ s.home_page, engines[s.engine].name, s.download_dir }) catch return;
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nrestore-session={s}\ndownload-dir={s}\n", .{
+            s.home_page,
+            engines[s.engine].name,
+            zoom_names[s.zoom],
+            if (s.restore) "yes" else "no",
+            s.download_dir,
+        }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
 };
@@ -100,6 +136,8 @@ pub const Page = struct {
     home: ui.TextField,
     folder: ui.TextField,
     engine: usize,
+    zoom: usize,
+    restore: bool,
     problem: ?[]const u8 = null,
 
     pub fn init(gpa: Allocator, u: *const ui.Context, s: *const Settings) !Page {
@@ -108,6 +146,8 @@ pub const Page = struct {
             .home = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
             .folder = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
             .engine = s.engine,
+            .zoom = s.zoom,
+            .restore = s.restore,
         };
         errdefer p.deinit(gpa);
         try p.home.setText(gpa, s.home_page);
@@ -148,17 +188,27 @@ pub const Page = struct {
         var y = r.y + 12 + bh + 12;
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
-        const lw = @max(ui.textWidth(f, "Home page"), @max(ui.textWidth(f, "Search engine"), ui.textWidth(f, "Download folder"))) + 16;
+        var lw: i32 = 0;
+        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Download folder" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        lw += 16;
         const x = r.x + 24;
         const fw = @min(r.w - 48 - lw, 520);
         const row = m.field_height + 14;
         const ty = @divTrunc(bh - @as(i32, @intCast(f.height)), 2);
+        u.text(f, x, y + ty, pal.black, "At start-up");
+        const cw = u.checkWidth("Open the tabs from last time");
+        _ = u.checkBox(Id.of("settings-restore", 0), .{ .x = x + lw, .y = y, .w = cw, .h = bh }, "Open the tabs from last time", &p.restore);
+        y += bh + 14;
         u.text(f, x, y + ty, pal.black, "Home page");
         if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Blank page" }) == .submitted) out = .save;
         y += @max(row, bh + 8);
         u.text(f, x, y + ty, pal.black, "Search engine");
         const pw = u.popUpWidth(&engine_names, 120);
         _ = try u.popUp(Id.of("settings-engine", 0), .{ .x = x + lw, .y = y, .w = pw, .h = bh }, &p.engine, .{ .items = &engine_names });
+        y += bh + 14;
+        u.text(f, x, y + ty, pal.black, "Page zoom");
+        const zw = u.popUpWidth(&zoom_names, 80);
+        _ = try u.popUp(Id.of("settings-zoom", 0), .{ .x = x + lw, .y = y, .w = zw, .h = bh }, &p.zoom, .{ .items = &zoom_names });
         y += bh + 14;
         u.text(f, x, y + ty, pal.black, "Download folder");
         if (try u.textField(folder_id, &p.folder, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = default_dir }) == .submitted) out = .save;
@@ -183,6 +233,8 @@ pub const Page = struct {
         s.setText(&s.home_page, p.home.text.items);
         s.setText(&s.download_dir, dir);
         s.engine = p.engine;
+        s.zoom = p.zoom;
+        s.restore = p.restore;
         s.save();
         p.problem = null;
         return true;
@@ -192,8 +244,12 @@ pub const Page = struct {
 test "settings are read back, unknown keys and engines ignored" {
     var s: Settings = .{ .gpa = std.testing.allocator };
     defer s.deinit();
-    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\n");
+    try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
+    try std.testing.expect(s.restore);
+    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\n");
     try std.testing.expectEqualStrings("https://a.org/", s.home_page);
+    try std.testing.expectEqual(@as(f64, 1.33), s.zoomLevel());
+    try std.testing.expect(!s.restore);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
     try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
 }

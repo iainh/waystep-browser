@@ -15,8 +15,8 @@ waystep-browser [URL...]
 ```
 
 Each address given opens in a tab; with none, the tabs open when the
-browser last quit come back, the one shown in front, or else the home
-page opens, or a blank tab waits for an address. They are kept in
+browser last quit come back, the one shown in front (unless the
+settings say not to), or else the home page opens, or a blank tab waits for an address. They are kept in
 `$XDG_DATA_HOME/waystep-browser/session`.
 
 `waystep-browser --private`, or Ctrl+Shift+N, opens a private window:
@@ -54,7 +54,7 @@ The pages visited are kept in
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
-| Ctrl+0 | Zoom back to 100% |
+| Ctrl+0 | Zoom back to the level pages open at, 100% at first |
 | Escape | Close the completions, then put the address back |
 | Ctrl+Q | Quit |
 
@@ -93,7 +93,7 @@ The find bar along the foot of the window searches the page, ignoring
 case and going round the end, and counts the matches. Return goes to
 the next match, Shift+Return to the one before, and Escape closes the
 bar. Each tab keeps its own zoom level; the toolbar shows it when it
-is not 100%, and a click on it puts it back.
+is not the level pages open at, and a click on it puts it back.
 
 When a page's web process crashes or runs out of memory, its tab says
 so in place of the page, keeping the page's title and address, and the
@@ -114,10 +114,13 @@ Escape or Close goes back to the page. The list is kept in
 `$XDG_DATA_HOME/waystep-browser/downloads`.
 
 Ctrl+, or the button at the end of the toolbar shows the settings page
-over the page. It sets the home page, which a new window and Ctrl+T
-open (blank when empty), the search engine (DuckDuckGo, Google, Bing,
-Startpage or Wikipedia), and the download folder, which must be a full
-path. Tab goes between the fields; Return or Save keeps the changes,
+over the page. It sets whether a start with no addresses opens the
+tabs from last time (on at first; they are kept either way), the home
+page, which a new window and Ctrl+T open (blank when empty), the
+search engine (DuckDuckGo, Google, Bing, Startpage or Wikipedia), the
+zoom level pages open at, and the download folder, which must be a
+full path. A new zoom level also applies to the open tabs, except
+those zoomed by hand. Tab goes between the fields; Return or Save keeps the changes,
 and Escape or Close drops them. While there is a home page, a Home
 button after Reload goes to it. Private windows use the same settings.
 They are kept in `$XDG_DATA_HOME/waystep-browser/settings`.

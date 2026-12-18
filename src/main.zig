@@ -10,8 +10,9 @@
 //! dialog that edits a bookmark (src/bookmark_editor.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
-//! The settings page (src/settings.zig) sets the home page, the search
-//! engine and the download folder.
+//! The settings page (src/settings.zig) sets session restore, the home
+//! page, the search engine, the zoom level pages open at and the
+//! download folder.
 //!
 //!   waystep-browser [URL...]
 //!
@@ -70,8 +71,7 @@ const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete }
 const find_id = Id.of("find", 0);
 /// The most matches find in page counts.
 const max_matches = 1000;
-/// The zoom levels Ctrl+= and Ctrl+- step through, as other browsers do.
-const zoom_steps = [_]f64{ 0.3, 0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.2, 1.33, 1.5, 1.7, 2, 2.4, 3 };
+const zoom_steps = settings.zoom_steps;
 
 /// The zoom level after `level`, one step up or down, held at the ends.
 fn zoomStep(level: f64, up: bool) f64 {
@@ -277,6 +277,7 @@ const App = struct {
         connect(fc, "failed-to-find-text", &onFailedToFind, t);
         // A blank page still draws, so the tab is not left black. A
         // page's window loads what its opener asks for.
+        c.webkit_web_view_set_zoom_level(wv, app.settings.zoomLevel());
         if (related == null) c.webkit_web_view_load_uri(wv, if (uri) |u| u.ptr else "about:blank");
         app.win.redraw();
         return t;
@@ -477,9 +478,10 @@ const App = struct {
             _ = app.iconButton(Id.of("history", 0), r, .@"document-open-recent", "History", true);
             x += bw + 4;
         }
-        // The zoom level, when it is not 100%; a click puts it back.
+        // The zoom level, when it is not the one pages open at; a click
+        // puts it back.
         const level = c.webkit_web_view_get_zoom_level(wv);
-        if (@abs(level - 1) > 0.001) {
+        if (@abs(level - app.settings.zoomLevel()) > 0.001) {
             var zb: [16]u8 = undefined;
             const s = std.fmt.bufPrint(&zb, "{d}%", .{@as(i64, @intFromFloat(@round(level * 100)))}) catch "";
             const bw = u.buttonWidth(s, 50);
@@ -544,9 +546,16 @@ const App = struct {
             switch (try sp.pass(u, r, def orelse "")) {
                 .none => {},
                 .close => app.closeSettings(),
-                .save => if (sp.apply(&app.settings)) {
-                    app.downloads.folder = app.settings.download_dir;
-                    app.closeSettings();
+                .save => {
+                    const old_zoom = app.settings.zoomLevel();
+                    if (sp.apply(&app.settings)) {
+                        app.downloads.folder = app.settings.download_dir;
+                        // Tabs at the old level go to the new one; those
+                        // zoomed by hand stay.
+                        for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old_zoom) < 0.001)
+                            c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
+                        app.closeSettings();
+                    }
                 },
             }
             return;
@@ -1039,14 +1048,15 @@ const App = struct {
         if (fresh) c.webkit_web_view_reload_bypass_cache(wv) else c.webkit_web_view_reload(wv);
     }
 
-    /// Zooms the page shown a step in or out, or back to 100%.
+    /// Zooms the page shown a step in or out, or back to the level pages
+    /// open at.
     fn zoom(app: *App, how: enum { in, out, reset }) void {
         const wv = app.tab().web_view;
         const level = c.webkit_web_view_get_zoom_level(wv);
         c.webkit_web_view_set_zoom_level(wv, switch (how) {
             .in => zoomStep(level, true),
             .out => zoomStep(level, false),
-            .reset => 1,
+            .reset => app.settings.zoomLevel(),
         });
         app.win.redraw();
     }
@@ -1735,10 +1745,11 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(uri);
         _ = try app.newTab(uri, null);
     }
-    // Without addresses, the tabs open when it last quit.
+    // Without addresses, the tabs open when it last quit, unless the
+    // settings say not to. They are kept either way.
     const session_path = if (private) null else dataPath(init.environ_map, "session");
     var shown: usize = 0;
-    if (addrs.len == 0) if (session_path) |p| if (session.load(gpa, p)) |s| {
+    if (addrs.len == 0 and app.settings.restore) if (session_path) |p| if (session.load(gpa, p)) |s| {
         defer s.deinit(gpa);
         for (s.uris) |su| _ = try app.newTab(su, null);
         shown = s.current;
