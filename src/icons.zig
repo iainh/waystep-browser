@@ -20,6 +20,7 @@ pub const Name = enum {
     @"user-bookmarks",
     starred,
     @"non-starred",
+    @"document-open-recent",
 };
 
 pub const Icons = struct {

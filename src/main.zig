@@ -55,6 +55,8 @@ const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true };
 const max_completions = 8;
 /// How many closed tabs Ctrl+Shift+T can open again.
 const max_closed = 20;
+/// How many pages the History menu lists.
+const max_history_menu = 15;
 /// The Bookmarks menu's Edit This Bookmark entry.
 const edit_page = std.math.maxInt(usize);
 /// The entries of a bookmark's menu on the bookmarks toolbar.
@@ -181,6 +183,8 @@ const App = struct {
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
+    /// Where the History button is, for Ctrl+H's menu.
+    history_rect: Rect = .{},
     history: History,
     bookmarks: Bookmarks,
     icons: icons.Icons,
@@ -206,6 +210,9 @@ const App = struct {
         bookmarks,
         /// The menu of a bookmark on the bookmarks toolbar.
         bookmark: usize,
+        /// The History menu: entry 0 clears it, and 1 + i opens history
+        /// entry i.
+        history,
     } = .none,
     /// While a pass paints: its paint, and a script dialog's rectangle
     /// once the window under it is flushed.
@@ -413,6 +420,18 @@ const App = struct {
                 app.openBookmarks(r);
             }
             _ = app.iconButton(Id.of("bookmarks", 0), r, .@"user-bookmarks", "Bookmarks", true);
+            x += bw + 4;
+        }
+        // History, a menu of the pages visited last.
+        {
+            const bw = app.labelledWidth("History");
+            const r: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
+            app.history_rect = r;
+            if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
+                u.event = .none;
+                app.openHistory();
+            }
+            _ = app.iconButton(Id.of("history", 0), r, .@"document-open-recent", "History", true);
             x += bw + 4;
         }
         // The zoom level, when it is not 100%; a click puts it back.
@@ -638,6 +657,29 @@ const App = struct {
             .next => c.webkit_find_controller_search_next(fc),
             .previous => c.webkit_find_controller_search_previous(fc),
         }
+    }
+
+    /// The History menu, below its button: the pages visited last, then
+    /// Clear History.
+    fn openHistory(app: *App) void {
+        app.menus.close();
+        app.closeCompletion();
+        const under = app.history_rect;
+        const a = app.menus.alloc();
+        var idx: [max_history_menu]usize = undefined;
+        const list = app.history.recent(&idx);
+        const items = a.alloc(menu.Item, @max(list.len, 1) + 2) catch return;
+        if (list.len == 0) items[0] = .{ .label = "No pages visited", .enabled = false };
+        const f = app.ui.theme.fonts.normal;
+        for (list, 0..) |i, k| {
+            const e = app.history.entries.items[i];
+            const buf = a.create([256]u8) catch return;
+            items[k] = .{ .label = ui.fit(f, if (e.title.len > 0) e.title else e.uri, 360, buf), .id = 1 + i };
+        }
+        items[items.len - 2] = .{ .separator = true };
+        items[items.len - 1] = .{ .label = "Clear History", .id = 0, .enabled = list.len > 0 };
+        app.menu_for = .history;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
     }
 
     /// The Bookmarks menu, below `under`: an entry that bookmarks the page
@@ -998,6 +1040,7 @@ const App = struct {
                     c.XKB_KEY_t => return app.openBlank(),
                     c.XKB_KEY_f => return app.openFind(),
                     c.XKB_KEY_d => return app.toggleBookmark(),
+                    c.XKB_KEY_h => return app.openHistory(),
                     c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
                     c.XKB_KEY_minus, c.XKB_KEY_KP_Subtract => return app.zoom(.out),
@@ -1296,6 +1339,18 @@ const App = struct {
                 if (i == 0) return app.toggleBookmark();
                 if (i == edit_page) return app.editBookmark(app.bookmarks.find(app.tab().uri()) orelse return);
                 app.openBookmark(i - 1);
+            },
+            .history => if (chosen) |i| {
+                if (i == 0) {
+                    // The completions point into the history.
+                    app.completion.open = false;
+                    app.completion.n = 0;
+                    app.history.clear();
+                    return;
+                }
+                const z = gpa.dupeSentinel(u8, app.history.entries.items[i - 1].uri, 0) catch return;
+                defer gpa.free(z);
+                app.loadUri(z);
             },
             .bookmark => |b| if (chosen) |i| switch (@as(BookmarkAction, @enumFromInt(i))) {
                 .open => app.openBookmark(b),

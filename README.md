@@ -22,7 +22,9 @@ waits for an address. They are kept in
 The address field takes a URL, a host name such as `example.org`, a
 file path, or words to search for with DuckDuckGo. As you type, it
 lists the pages you visited that match; Down and Up choose one, and
-Return or a click opens it. The pages visited are kept in
+Return or a click opens it. The History menu in the toolbar lists the
+pages visited last, latest first, and Clear History forgets them all.
+The pages visited are kept in
 `$XDG_DATA_HOME/waystep-browser/history` (`~/.local/share` when
 `XDG_DATA_HOME` is unset).
 
@@ -38,6 +40,7 @@ Return or a click opens it. The pages visited are kept in
 | Ctrl+R, F5 | Reload; with Shift, or Ctrl+F5, from the network |
 | Ctrl+L, Ctrl+K, Ctrl+E, Alt+D, F6 | Go to the address field |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
+| Ctrl+H | The History menu |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |

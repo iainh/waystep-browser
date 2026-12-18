@@ -85,6 +85,31 @@ pub const History = struct {
         h.save();
     }
 
+    /// The indices of the pages visited last, latest first, into `out`.
+    pub fn recent(h: *const History, out: []usize) []usize {
+        var n: usize = 0;
+        for (h.entries.items, 0..) |e, i| {
+            // Insert in order, dropping the oldest once `out` is full.
+            var at = n;
+            while (at > 0 and h.entries.items[out[at - 1]].last < e.last) at -= 1;
+            if (at == out.len) continue;
+            if (n < out.len) n += 1;
+            std.mem.copyBackwards(usize, out[at + 1 .. n], out[at .. n - 1]);
+            out[at] = i;
+        }
+        return out[0..n];
+    }
+
+    /// Forgets every page visited.
+    pub fn clear(h: *History) void {
+        for (h.entries.items) |e| {
+            h.gpa.free(e.uri);
+            h.gpa.free(e.title);
+        }
+        h.entries.clearRetainingCapacity();
+        h.save();
+    }
+
     /// Writes the file whole (see `writeFile`).
     pub fn save(h: *const History) void {
         const p = h.path orelse return;
@@ -216,6 +241,26 @@ test "completion ranks typed prefixes first, then visits weighed by age" {
     try expectCompletions(&h, "notes example", &.{"https://example.org/git"});
     try expectCompletions(&h, "notes github", &.{});
     try expectCompletions(&h, "  ", &.{});
+}
+
+test "recent lists the latest visits first, as many as fit" {
+    const gpa = std.testing.allocator;
+    var h: History = .{ .gpa = gpa };
+    defer h.deinit();
+    // Visited out of order: c, a, d, b from latest to oldest.
+    h.visit("https://a.org/", 30);
+    h.visit("https://b.org/", 10);
+    h.visit("https://c.org/", 40);
+    h.visit("https://d.org/", 20);
+    var out: [3]usize = undefined;
+    var buf: [8][]const u8 = undefined;
+    const got = uris(&h, h.recent(&out), &buf);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("https://c.org/", got[0]);
+    try std.testing.expectEqualStrings("https://a.org/", got[1]);
+    try std.testing.expectEqualStrings("https://d.org/", got[2]);
+    h.clear();
+    try std.testing.expectEqual(@as(usize, 0), h.recent(&out).len);
 }
 
 test "completion keeps only the best when there are more than asked for" {
