@@ -1317,7 +1317,20 @@ const App = struct {
 
     /// What the page cannot show, such as an archive, is downloaded
     /// rather than dropped; WebKit already downloads attachments.
-    fn onDecidePolicy(_: *c.WebKitWebView, d: *c.WebKitPolicyDecision, kind: c.WebKitPolicyDecisionType, _: *Tab) callconv(.c) c.gboolean {
+    fn onDecidePolicy(_: *c.WebKitWebView, d: *c.WebKitPolicyDecision, kind: c.WebKitPolicyDecisionType, t: *Tab) callconv(.c) c.gboolean {
+        // A link clicked with Ctrl or the middle button, even one for a
+        // new window, opens in a new tab behind the one shown.
+        if (kind == c.WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION or kind == c.WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+            const na = c.webkit_navigation_policy_decision_get_navigation_action(@ptrCast(d)) orelse return 0;
+            if (c.webkit_navigation_action_get_navigation_type(na) != c.WEBKIT_NAVIGATION_TYPE_LINK_CLICKED) return 0;
+            const ctrl = c.webkit_navigation_action_get_modifiers(na) & c.WPE_MODIFIER_KEYBOARD_CONTROL != 0;
+            if (!ctrl and c.webkit_navigation_action_get_mouse_button(na) != c.WPE_BUTTON_MIDDLE) return 0;
+            const req = c.webkit_navigation_action_get_request(na) orelse return 0;
+            const u = c.webkit_uri_request_get_uri(req) orelse return 0;
+            c.webkit_policy_decision_ignore(d);
+            t.app.openInTab(std.mem.span(u));
+            return 1;
+        }
         if (kind != c.WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return 0;
         const rd: *c.WebKitResponsePolicyDecision = @ptrCast(d);
         if (c.webkit_response_policy_decision_is_main_frame_main_resource(rd) == 0) return 0;
