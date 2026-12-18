@@ -1943,4 +1943,7 @@ test {
     _ = @import("favicons.zig");
     _ = @import("session.zig");
     _ = @import("settings.zig");
+    _ = @import("match_pattern.zig");
+    _ = @import("addon_manifest.zig");
+    _ = @import("addon_storage.zig");
 }
