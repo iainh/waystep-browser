@@ -2005,6 +2005,14 @@ pub const App = struct {
 };
 
 /// A C string WebKit gave, empty when null.
+/// Whether GStreamer has the audio sink WebKit plays media through.
+fn hasAudioSink() bool {
+    if (c.gst_init_check(null, null, null) == 0) return false;
+    const f = c.gst_element_factory_find("autoaudiosink") orelse return false;
+    c.gst_object_unref(f);
+    return true;
+}
+
 fn cText(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
 }
@@ -2096,6 +2104,14 @@ pub fn main(init: std.process.Init) !void {
     app.downloads.folder = app.settings.download_dir;
     app.web_settings = c.webkit_settings_new() orelse return error.NoSettings;
     app.applyWebSettings();
+    // WebKit's web process aborts when a page plays audio and GStreamer
+    // has no autoaudiosink (gst-plugins-good), taking the page with it:
+    // without one, pages go without media rather than crash.
+    if (!hasAudioSink()) {
+        std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
+        c.webkit_settings_set_enable_media(app.web_settings, 0);
+        c.webkit_settings_set_enable_webaudio(app.web_settings, 0);
+    }
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them; in

@@ -101,6 +101,11 @@ the next match, Shift+Return to the one before, and Escape closes the
 bar. Each tab keeps its own zoom level; the toolbar shows it when it
 is not the level pages open at, and a click on it puts it back.
 
+Audio and video play through GStreamer, which needs `autoaudiosink`
+from gst-plugins-good. WebKit's web process aborts when a page plays
+media without it, so when it is missing the browser turns audio and
+video off and logs a warning, and pages load silently.
+
 When a page's web process crashes or runs out of memory, its tab says
 so in place of the page, keeping the page's title and address, and the
 other tabs carry on. Reload, or Return, starts the page again.

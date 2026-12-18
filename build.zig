@@ -6,6 +6,8 @@ const system_libs = [_][]const u8{
     // WPE WebKit's 2.0 API; pulls in wpe-platform-2.0, GLib and libsoup.
     "wpe-webkit-2.0",
     "libdrm",
+    // To check for the audio sink WebKit's media needs.
+    "gstreamer-1.0",
 };
 
 pub fn build(b: *std.Build) void {
