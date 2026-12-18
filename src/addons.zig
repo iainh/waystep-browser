@@ -253,6 +253,8 @@ pub const Engine = struct {
     popup_addon: ?*AddOn = null,
     /// The add-on whose background page is opening its pop-up.
     popup_pending: ?*AddOn = null,
+    /// Content scripts' hellos waiting to learn their tab.
+    resolves: std.ArrayList(*Resolve) = .empty,
     popup_size: [2]i32 = .{ 0, 0 },
     popup_timer: c_uint = 0,
     /// The add-on whose pop-up the last press closed, so its button's
@@ -479,6 +481,9 @@ pub const Engine = struct {
         a.enabled = false;
         a.running = false;
         if (e.popup_addon == a or e.popup_pending == a) closePopup(e);
+        for (e.resolves.items) |r| if (r.addon == a) {
+            r.dead = true;
+        };
         for (a.opening.items) |o| {
             if (o.reply) |r| finishError(e, r, "The add-on stopped");
             gpa.free(o.url);
@@ -825,6 +830,12 @@ pub const View = struct {
     next_frame: i32 = 1,
     /// The add-on whose background page opened it (see `Opening`).
     opener: ?*AddOn = null,
+    /// The view whose content manager its page runs on, when a page
+    /// there opened it: WebKit gives an opened page its opener's. Its
+    /// scripts' calls come through that view's handlers.
+    host: ?*View = null,
+    /// Whether it holds a reference on `ucm`, taken over from its host.
+    ucm_held: bool = false,
     /// Its number, which names its window for the add-ons' pages.
     id: u32 = 0,
     /// For an add-on's view, its place in the platform.
@@ -929,6 +940,7 @@ pub const View = struct {
             _ = e.views.orderedRemove(i);
             break;
         };
+        v.handOver();
         _ = c.g_signal_handlers_disconnect_matched(v.wv, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, v);
         v.unlink(null);
         for (v.sheets.items) |s| {
@@ -937,11 +949,47 @@ pub const View = struct {
         }
         v.sheets.deinit(gpa);
         if (v.page) |p| p.destroy();
+        if (v.ucm_held) c.g_object_unref(v.ucm);
         if (v.kind != .tab) {
             c.webkit_web_view_try_close(v.wv);
             c.g_object_unref(v.wv);
         }
         gpa.destroy(v);
+    }
+
+    /// Views whose pages run on `v`'s content manager go on using it:
+    /// the first of them takes over its handlers.
+    fn handOver(v: *View) void {
+        const e = v.e;
+        var heir: ?*View = null;
+        for (e.views.items) |x| if (x.host == v) {
+            if (heir) |h| x.host = h else {
+                heir = x;
+                x.host = null;
+            }
+        };
+        for (e.resolves.items) |r| {
+            if (r.via == v) {
+                if (heir) |h| r.via = h else r.dead = true;
+            }
+            if (r.found == v) r.found = null;
+        }
+        const h = heir orelse return;
+        h.unlink(null);
+        if (h.ucm_held) c.g_object_unref(h.ucm);
+        h.ucm = v.ucm;
+        _ = c.g_object_ref(v.ucm);
+        h.ucm_held = true;
+        h.links.appendSlice(gpa, v.links.items) catch {
+            // Without room for them its pages lose the add-ons.
+            v.unlink(null);
+            return;
+        };
+        for (v.links.items) |l| l.view = h;
+        v.links.clearRetainingCapacity();
+        for (e.frames.items) |f| if (f.via == v) {
+            f.via = h;
+        };
     }
 
     /// Drops the script message handlers of `only`, or of every add-on.
@@ -978,12 +1026,16 @@ pub fn newContentManager(_: *Engine) ?*c.WebKitUserContentManager {
     return c.webkit_user_content_manager_new();
 }
 
-/// Ties tab `t`, whose web view has `ucm`, to the add-ons.
-pub fn attachTab(e: *Engine, t: *Tab) !void {
+/// Ties tab `t`, whose web view has `ucm`, to the add-ons; `related`
+/// is the view whose page opened it, if one did.
+pub fn attachTab(e: *Engine, t: *Tab, related: ?*c.WebKitWebView) !void {
     const ucm = c.webkit_web_view_get_user_content_manager(t.web_view) orelse return error.NoContentManager;
     const v = try gpa.create(View);
     e.serial +%= 1;
     v.* = .{ .e = e, .wv = t.web_view, .ucm = ucm, .kind = .{ .tab = t }, .id = e.serial };
+    if (related) |r| if (viewOf(e, r)) |rv| {
+        v.host = rv.host orelse rv;
+    };
     try e.views.append(gpa, v);
     t.view = v;
     sync(e, v);
@@ -1449,8 +1501,23 @@ fn onScriptMessage(_: *c.WebKitUserContentManager, value: *c.JSCValue, reply: *c
         reject(e, reply, "malformed call");
         return 1;
     }
+    var want: ?*View = null;
+    if (std.mem.eql(u8, name, "hello") and !l.page and findFrame(e, l, fkey) == null and hosts(e, l.view)) {
+        const top = args.len > 1 and args[1] == .bool and args[1].bool;
+        if (top) {
+            startResolve(e, l, fkey, args, reply) catch |err| reject(e, reply, @errorName(err));
+            return 1;
+        }
+        // Its top's frame, else the one tab from its top's origin.
+        if (args.len > 4 and args[4] == .string and args[4].string.len > 0) {
+            for (e.frames.items) |f| if (f.via == l.view and f.addon == l.addon and !f.page and f.top and std.mem.eql(u8, f.key, args[4].string)) {
+                want = f.view;
+            };
+        }
+        if (want == null and args.len > 3 and args[3] == .string) want = byOrigin(e, l.view, args[3].string);
+    }
     const frame = if (std.mem.eql(u8, name, "hello"))
-        hello(e, l, fkey, args) catch |err| {
+        hello(e, l, fkey, args, want) catch |err| {
             reject(e, reply, @errorName(err));
             return 1;
         }
@@ -1474,17 +1541,107 @@ fn onScriptMessage(_: *c.WebKitUserContentManager, value: *c.JSCValue, reply: *c
     return 1;
 }
 
+/// Whether pages opened from `v`'s run on its content manager.
+fn hosts(e: *const Engine, v: *const View) bool {
+    for (e.views.items) |x| if (x.host == v) return true;
+    return false;
+}
+
+/// Of `host` and the tabs on its content manager, the one whose page
+/// is from `origin`, when only one is.
+fn byOrigin(e: *const Engine, host: *View, origin: []const u8) ?*View {
+    var found: ?*View = null;
+    for (e.views.items) |x| {
+        if (x != host and x.host != host) continue;
+        const u = cText(c.webkit_web_view_get_uri(x.wv));
+        if (!std.mem.startsWith(u8, u, origin) or (u.len > origin.len and u[origin.len] != '/')) continue;
+        if (found != null) return null;
+        found = x;
+    }
+    return found;
+}
+
+/// A content script's top frame said hello through a content manager
+/// several tabs run on: each tab's top frame is asked, in the add-on's
+/// world, for the frame's key, and the one that has it is the frame's.
+/// Its calls wait for the answer to hello.
+const Resolve = struct {
+    e: *Engine,
+    via: *View,
+    addon: *AddOn,
+    key: []u8,
+    url: []u8,
+    reply: *c.WebKitScriptMessageReply,
+    waiting: usize = 0,
+    found: ?*View = null,
+    /// Its view or add-on went.
+    dead: bool = false,
+};
+
+fn startResolve(e: *Engine, l: *Link, key: []const u8, args: []const Value, reply: *c.WebKitScriptMessageReply) !void {
+    const url = if (args.len > 0 and args[0] == .string) args[0].string else return error.BadArgument;
+    const r = try gpa.create(Resolve);
+    errdefer gpa.destroy(r);
+    r.* = .{ .e = e, .via = l.view, .addon = l.addon, .key = try gpa.dupe(u8, key), .url = undefined, .reply = undefined };
+    errdefer gpa.free(r.key);
+    r.url = try gpa.dupe(u8, url);
+    errdefer gpa.free(r.url);
+    try e.resolves.append(gpa, r);
+    r.reply = c.webkit_script_message_reply_ref(reply).?;
+    const js = "window.__waystepFrame";
+    for (e.views.items) |x| {
+        if (x != l.view and x.host != l.view) continue;
+        r.waiting += 1;
+        c.webkit_web_view_evaluate_javascript(x.wv, js, js.len, l.addon.world.ptr, null, null, &onResolveAnswer, r);
+    }
+}
+
+fn onResolveAnswer(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const r: *Resolve = @ptrCast(@alignCast(data));
+    const wv: *c.WebKitWebView = @ptrCast(src);
+    if (c.webkit_web_view_evaluate_javascript_finish(wv, res, null)) |val| {
+        defer c.g_object_unref(val);
+        if (c.jsc_value_is_string(val) != 0) {
+            const s = c.jsc_value_to_string(val);
+            defer c.g_free(s);
+            if (std.mem.eql(u8, std.mem.span(s), r.key)) r.found = viewOf(r.e, wv);
+        }
+    }
+    r.waiting -= 1;
+    if (r.waiting == 0) finishResolve(r);
+}
+
+fn finishResolve(r: *Resolve) void {
+    const e = r.e;
+    defer {
+        gpa.free(r.key);
+        gpa.free(r.url);
+        gpa.destroy(r);
+    }
+    for (e.resolves.items, 0..) |x, i| if (x == r) {
+        _ = e.resolves.orderedRemove(i);
+        break;
+    };
+    const l = if (r.dead) null else for (r.via.links.items) |x| {
+        if (x.addon == r.addon and !x.page) break x;
+    } else null;
+    const ln = l orelse return finishError(e, r.reply, "the page went");
+    const args = [_]Value{ .{ .string = r.url }, .{ .bool = true } };
+    _ = hello(e, ln, r.key, &args, r.found orelse r.via) catch |err| return finishError(e, r.reply, @errorName(err));
+    finish(e, r.reply, null);
+}
+
 fn findFrame(e: *const Engine, l: *const Link, key: []const u8) ?*Frame {
     for (e.frames.items) |f| if (f.via == l.view and f.addon == l.addon and f.page == l.page and std.mem.eql(u8, f.key, key)) return f;
     return null;
 }
 
-fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value) !*Frame {
+fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*View) !*Frame {
     const url = if (args.len > 0 and args[0] == .string) args[0].string else return error.BadArgument;
     const top = args.len > 1 and args[1] == .bool and args[1].bool;
     if (l.page and !std.mem.startsWith(u8, url, l.addon.base)) return error.denied;
     // A page the background page opened names its window's view.
-    const v = if (l.page and l.view.kind == .background and args.len > 2 and args[2] == .string)
+    const v = want orelse if (l.page and l.view.kind == .background and args.len > 2 and args[2] == .string)
         openedView(e, l.addon, args[2].string) orelse l.view
     else
         l.view;
@@ -4094,6 +4251,7 @@ fn onExtensionCreate(_: *c.WebKitWebView, nav: *c.WebKitNavigationAction, v: *Vi
         };
         pv.id = o.id;
         pv.opener = a;
+        pv.host = v;
         showPopup(e, a, pv);
         return pv.wv;
     }

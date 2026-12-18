@@ -327,7 +327,7 @@ pub const App = struct {
         connect(wv, "web-process-terminated", &onWebProcessTerminated, t);
         t.id = app.next_tab_id;
         app.next_tab_id += 1;
-        if (app.addons) |e| addons.attachTab(e, t) catch |err| std.log.warn("add-ons cannot reach a tab: {t}", .{err});
+        if (app.addons) |e| addons.attachTab(e, t, related) catch |err| std.log.warn("add-ons cannot reach a tab: {t}", .{err});
         const fc = c.webkit_web_view_get_find_controller(wv);
         connect(fc, "counted-matches", &onCountedMatches, t);
         connect(fc, "failed-to-find-text", &onFailedToFind, t);

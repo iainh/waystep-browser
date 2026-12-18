@@ -36,8 +36,25 @@ function topName() {
         return "";
     }
 }
+// Tabs a page opened run on its opener's scripts, so the browser asks
+// each tab's top frame, in this world, for its key to tell them apart;
+// a frame within one gives its top's origin.
+// A frame within one names its top's key when it can read it, else
+// its top's origin, and waits until its top is known.
+function topOrigin() {
+    const o = location.ancestorOrigins;
+    return o && o.length ? o[o.length - 1] : location.origin;
+}
+function topOf() {
+    try {
+        return { key: window.top.__waystepFrame || "", ready: window.top.__waystepReady };
+    } catch (e) {
+        return { key: "", ready: null };
+    }
+}
 function hello() {
-    return post("hello", [location.href, window === window.top, topName()]).then((raw) => {
+    const t = window === window.top ? { key: "", ready: null } : topOf();
+    return Promise.resolve(t.ready).catch(() => {}).then(() => post("hello", [location.href, window === window.top, topName(), topOrigin(), t.key])).then((raw) => {
         try {
             const r = JSONparse(raw);
             if (Array.isArray(r.r)) views = r.r;
@@ -53,6 +70,10 @@ if (isPage && cfg.background && topName().startsWith("waystep-view-") && topName
 }
 if (isPage && window === window.top && cfg.name) window.name = cfg.name;
 let ready = hello();
+if (!isPage && window === window.top) {
+    Object.defineProperty(window, "__waystepFrame", { value: frame });
+    Object.defineProperty(window, "__waystepReady", { get: () => ready });
+}
 
 function call(n, args) {
     return ready.then(() => post(n, args)).then((raw) => {
