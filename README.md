@@ -129,7 +129,9 @@ zoom level pages open at and whether zooming makes only the text
 bigger, whether pages may run JavaScript (pages loaded already keep
 what they had until they are reloaded), and the download folder, which must be a
 full path. A new zoom level also applies to the open tabs, except
-those zoomed by hand. Tab goes between the fields; Return or Save keeps the changes,
+those zoomed by hand. Clear Cookies and Website Data Now signs you
+out of sites at once, emptying their cookies, caches and storage; the
+history and bookmarks stay. Tab goes between the fields; Return or Save keeps the changes,
 and Escape or Close drops them. While there is a home page, a Home
 button after Reload goes to it. Private windows use the same settings.
 They are kept in `$XDG_DATA_HOME/waystep-browser/settings`.

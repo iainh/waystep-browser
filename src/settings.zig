@@ -159,7 +159,8 @@ pub const Page = struct {
     restore: bool,
     zoom_text_only: bool,
     javascript: bool,
-    problem: ?[]const u8 = null,
+    /// Why Save did not keep the changes, or what Clear did.
+    note: ?[]const u8 = null,
 
     pub fn init(gpa: Allocator, u: *const ui.Context, s: *const Settings) !Page {
         const fh = u.theme.metrics.field_height;
@@ -183,7 +184,7 @@ pub const Page = struct {
         p.folder.deinit(gpa);
     }
 
-    pub const Outcome = enum { none, save, close };
+    pub const Outcome = enum { none, save, close, clear_data };
 
     /// Draws and handles the page in `r`, taking the pass's event.
     /// `default_dir` is shown in the folder field when it is empty.
@@ -212,7 +213,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Content", "Download folder" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Content", "Download folder", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @min(r.w - 48 - lw, 520);
@@ -242,7 +243,13 @@ pub const Page = struct {
         u.text(f, x, y + ty, pal.black, "Download folder");
         if (try u.textField(folder_id, &p.folder, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = default_dir }) == .submitted) out = .save;
         y += bh + 14;
-        if (p.problem) |msg| u.text(f, x + lw, y, pal.black, msg);
+        // At once, not on Save, as its words say.
+        u.text(f, x, y + ty, pal.black, "Website data");
+        const clear = "Clear Cookies and Website Data Now";
+        const clw = u.buttonWidth(clear, 120);
+        if (u.button(Id.of("settings-clear-data", 0), .{ .x = x + lw, .y = y, .w = clw, .h = bh }, clear, .{})) out = .clear_data;
+        y += bh + 14;
+        if (p.note) |msg| u.text(f, x + lw, y, pal.black, msg);
         if (u.event == .key and u.event.key.key == .escape) out = .close;
         // Return saves from anywhere, as it does in the fields.
         if (u.event == .key and u.event.key.key == .enter and u.focus == null) out = .save;
@@ -256,7 +263,7 @@ pub const Page = struct {
     pub fn apply(p: *Page, s: *Settings) bool {
         const dir = std.mem.trim(u8, p.folder.text.items, " \t");
         if (dir.len > 0 and dir[0] != '/') {
-            p.problem = "The download folder must be a full path, such as /home/me/Downloads.";
+            p.note = "The download folder must be a full path, such as /home/me/Downloads.";
             return false;
         }
         s.setText(&s.home_page, p.home.text.items);
@@ -267,7 +274,7 @@ pub const Page = struct {
         s.zoom_text_only = p.zoom_text_only;
         s.javascript = p.javascript;
         s.save();
-        p.problem = null;
+        p.note = null;
         return true;
     }
 };

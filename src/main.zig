@@ -583,6 +583,13 @@ const App = struct {
             switch (try sp.pass(u, r, def orelse "")) {
                 .none => {},
                 .close => app.closeSettings(),
+                .clear_data => {
+                    // Cookies, caches and the sites' storage; the history
+                    // and the bookmarks' icons stay.
+                    const dm = c.webkit_network_session_get_website_data_manager(app.net);
+                    c.webkit_website_data_manager_clear(dm, c.WEBKIT_WEBSITE_DATA_ALL, 0, null, null, null);
+                    sp.note = "Cookies, caches and the sites' storage were cleared.";
+                },
                 .save => {
                     const old_zoom = app.settings.zoomLevel();
                     if (sp.apply(&app.settings)) {
