@@ -997,6 +997,17 @@ const App = struct {
     }
 
     /// Opens `uri` in a new tab at the end, behind the one shown.
+    /// Ctrl+S: the page shown, saved as a download into the download
+    /// folder.
+    fn savePage(app: *App) void {
+        const t = app.tab();
+        if (t.uri().len == 0 or t.crashed != null) return;
+        const z = gpa.dupeSentinel(u8, t.uri(), 0) catch return;
+        defer gpa.free(z);
+        // The network session's download-started adds it to the list.
+        if (c.webkit_web_view_download_uri(t.web_view, z.ptr)) |dl| c.g_object_unref(dl);
+    }
+
     /// Ctrl+U: the source of the page shown, as text in a tab of its own.
     fn viewSource(app: *App) void {
         const t = app.tab();
@@ -1279,6 +1290,7 @@ const App = struct {
                     c.XKB_KEY_h => return app.openHistory(),
                     c.XKB_KEY_comma => return app.openSettings(),
                     c.XKB_KEY_u => return app.viewSource(),
+                    c.XKB_KEY_s => return app.savePage(),
                     c.XKB_KEY_j, c.XKB_KEY_Y => return app.showDownloads(),
                     c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),

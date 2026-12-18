@@ -52,6 +52,7 @@ The pages visited are kept in
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+, | The settings page |
 | Ctrl+U | View the page's source |
+| Ctrl+S | Save the page into the download folder |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
@@ -107,6 +108,7 @@ A file the page cannot show, or a link that says to download, goes to
 the folder the settings choose, else your download directory
 (`XDG_DOWNLOAD_DIR`, else `~/Downloads`), under
 the name the server suggests, numbered when a file of that name exists.
+Ctrl+S saves the page shown the same way, as the HTML the server sent.
 A bar along the foot lists downloads with their progress. Click one
 that finished to open it; its close box cancels one still going, and
 otherwise takes it off the bar.
