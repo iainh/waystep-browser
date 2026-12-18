@@ -30,6 +30,7 @@ const Manifest = manifest_mod.Manifest;
 const Messages = manifest_mod.Messages;
 const Area = @import("addon_storage.zig").Area;
 const match_pattern = @import("match_pattern.zig");
+const native = @import("native_messaging.zig");
 const history = @import("history.zig");
 const Page = @import("platform.zig").Page;
 
@@ -255,6 +256,13 @@ pub const Engine = struct {
     popup_pending: ?*AddOn = null,
     /// Content scripts' hellos waiting to learn their tab.
     resolves: std.ArrayList(*Resolve) = .empty,
+    /// When the user last used the window, for idle.
+    last_input: i64 = 0,
+    idle_interval: i64 = 60,
+    idle_state: []const u8 = "active",
+    idle_timer: c_uint = 0,
+    /// privacy settings the add-ons set: kept, not acted on.
+    privacy: std.StringHashMapUnmanaged([]u8) = .empty,
     popup_size: [2]i32 = .{ 0, 0 },
     popup_timer: c_uint = 0,
     /// The add-on whose pop-up the last press closed, so its button's
@@ -288,6 +296,7 @@ pub const Engine = struct {
         const sm = c.webkit_web_context_get_security_manager(ctx);
         c.webkit_security_manager_register_uri_scheme_as_secure(sm, scheme);
         c.webkit_security_manager_register_uri_scheme_as_cors_enabled(sm, scheme);
+        e.last_input = milliNow();
         e.loadList();
         return e;
     }
@@ -402,6 +411,7 @@ pub const Engine = struct {
         // may write to the clipboard when it asked to.
         c.webkit_settings_set_enable_javascript(a.settings, 1);
         c.webkit_settings_set_enable_developer_extras(a.settings, 1);
+        if (a.has("clipboardWrite")) c.webkit_settings_set_javascript_can_access_clipboard(a.settings, 1);
         // Its background page opens its pop-up and tabs (see `Opening`).
         c.webkit_settings_set_javascript_can_open_windows_automatically(a.settings, 1);
         return a;
@@ -441,6 +451,7 @@ pub const Engine = struct {
     pub fn start(e: *Engine) void {
         for (e.addons.items) |a| if (a.enabled and !a.running) e.enable(a, true);
         refill(e);
+        e.idle_timer = c.g_timeout_add_seconds(5, &onIdleTimer, e);
     }
 
     pub fn find(e: *const Engine, id: []const u8) ?*AddOn {
@@ -836,6 +847,12 @@ pub const View = struct {
     host: ?*View = null,
     /// Whether it holds a reference on `ucm`, taken over from its host.
     ucm_held: bool = false,
+    /// After a failed load, WebKit finishes it and shows its error page:
+    /// webNavigation says neither, as Firefox does not.
+    nav_after_error: enum { none, finish, error_page, in_error_page } = .none,
+    /// The address a page opened it for, which WebKit has not yet given
+    /// it when its first load starts.
+    opened_url: ?[]u8 = null,
     /// Its number, which names its window for the add-ons' pages.
     id: u32 = 0,
     /// For an add-on's view, its place in the platform.
@@ -948,6 +965,7 @@ pub const View = struct {
             c.webkit_user_style_sheet_unref(s.sheet);
         }
         v.sheets.deinit(gpa);
+        if (v.opened_url) |u| gpa.free(u);
         if (v.page) |p| p.destroy();
         if (v.ucm_held) c.g_object_unref(v.ucm);
         if (v.kind != .tab) {
@@ -1282,6 +1300,8 @@ const Frame = struct {
     top: bool,
     /// frameId: 0 for the top frame.
     id: i32,
+    /// parentFrameId: -1 for the top frame.
+    parent: i32 = -1,
     url: []u8,
     /// The view's load it came in.
     seq: u64,
@@ -1323,6 +1343,8 @@ const Port = struct {
     asked: std.ArrayList(*Frame) = .empty,
     /// The opener's messages from before anyone took it.
     held: std.ArrayList([]u8) = .empty,
+    /// The native messaging host it talks to, for runtime.connectNative.
+    host: ?*native.Host = null,
 };
 
 const Call = struct {
@@ -1453,7 +1475,7 @@ const content_calls = [_][]const u8{
     "storage.local.set",  "storage.local.remove", "storage.local.clear",  "storage.local.getBytesInUse",
     "storage.sync.get",   "storage.sync.set",     "storage.sync.remove",  "storage.sync.clear",  "storage.sync.getBytesInUse",
     "storage.session.get", "storage.session.set", "storage.session.remove", "storage.session.clear", "storage.session.getBytesInUse",
-    "storage.managed.get", "i18n.getAcceptLanguages", "i18n.detectLanguage",
+    "storage.managed.get", "i18n.getAcceptLanguages", "i18n.detectLanguage", "nav",
 };
 
 fn contentMay(name: []const u8) bool {
@@ -1670,7 +1692,17 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
         .url = try gpa.dupe(u8, url),
         .seq = v.seq,
     };
+    // A content script's frame within a page names its parent's key.
+    if (!l.page and !top) {
+        f.parent = 0;
+        if (args.len > 5 and args[5] == .string and args[5].string.len > 0) {
+            for (e.frames.items) |x| if (x.view == v and x.addon == l.addon and !x.page and std.mem.eql(u8, x.key, args[5].string)) {
+                f.parent = x.id;
+            };
+        }
+    }
     try e.frames.append(gpa, f);
+    if (!l.page and !top) subframeNav(e, f, &.{ "webNavigation.onBeforeNavigate", "webNavigation.onCommitted" });
     // The background page's first events.
     const a = l.addon;
     if (l.page and top) tellViews(e, a);
@@ -2005,6 +2037,12 @@ fn portAccept(cl: *Call) !Answer {
 fn portPost(cl: *Call) !Answer {
     const e = cl.e;
     const p = findPort(e, cl.addon, try cl.str(0)) orelse return cl.fail("Attempt to postMessage on disconnected port", .{});
+    if (p.host) |h| {
+        if (cl.frame != p.opener) return .now;
+        const json = try std.json.Stringify.valueAlloc(cl.a, cl.arg(1), .{});
+        h.send(json) catch return cl.fail("Attempt to postMessage on disconnected port", .{});
+        return .now;
+    }
     var out: std.Io.Writer.Allocating = .init(cl.a);
     const w = &out.writer;
     try w.writeAll("{\"t\":\"portMessage\",\"port\":");
@@ -2070,6 +2108,7 @@ fn closePort(e: *Engine, p: *Port, from: ?*Frame, err: ?[]const u8) void {
     w.writeByte('}') catch {};
     for (p.others.items) |f| if (f != from) push(f, out.written());
     for (p.asked.items) |f| if (f != from) push(f, out.written());
+    if (p.host) |h| h.stop();
     for (p.held.items) |m| gpa.free(m);
     p.held.deinit(gpa);
     p.others.deinit(gpa);
@@ -2077,6 +2116,83 @@ fn closePort(e: *Engine, p: *Port, from: ?*Frame, err: ?[]const u8) void {
     gpa.free(p.id);
     gpa.free(p.name);
     gpa.destroy(p);
+}
+
+// ---- native messaging ----
+
+fn startHost(cl: *Call, name: []const u8, ctx: *anyopaque, on_message: *const fn (*anyopaque, []const u8) void, on_exit: *const fn (*anyopaque, ?[]const u8) void) !*native.Host {
+    try cl.need("nativeMessaging");
+    const found = native.find(gpa, cl.e.home, name, cl.addon.id) catch |err| {
+        log("[{s}] native messaging host {s}: {t}", .{ cl.addon.name, name, err });
+        return cl.fail("No such native application {s}", .{name});
+    };
+    defer found.deinit(gpa);
+    log("[{s}] starting native messaging host {s}: {s}", .{ cl.addon.name, name, found.program });
+    return native.Host.start(found, cl.addon.id, ctx, on_message, on_exit) catch cl.fail("No such native application {s}", .{name});
+}
+
+fn rtConnectNative(cl: *Call) !Answer {
+    const name = try cl.str(1);
+    const p = try newPort(cl.e, cl, name);
+    p.host = startHost(cl, name, p, &onHostMessage, &onHostExit) catch |err| {
+        closePort(cl.e, p, cl.frame, null);
+        return err;
+    };
+    return .now;
+}
+
+fn onHostMessage(ctx: *anyopaque, json: []const u8) void {
+    const p: *Port = @ptrCast(@alignCast(ctx));
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    w.writeAll("{\"t\":\"portMessage\",\"port\":") catch return;
+    jstr(w, p.id) catch return;
+    w.writeAll(",\"m\":") catch return;
+    if (!(std.json.validate(gpa, json) catch false)) return;
+    w.writeAll(json) catch return;
+    w.writeByte('}') catch return;
+    push(p.opener, out.written());
+}
+
+fn onHostExit(ctx: *anyopaque, why: ?[]const u8) void {
+    const p: *Port = @ptrCast(@alignCast(ctx));
+    const e = p.addon.e;
+    log("[{s}] native messaging host {s} ended{s}{s}", .{ p.addon.name, p.name, if (why != null) ": " else "", why orelse "" });
+    closePort(e, p, null, why orelse "Native application tried to send a message of an invalid length.");
+}
+
+const OneShot = struct { e: *Engine, reply: *c.WebKitScriptMessageReply, host: ?*native.Host = null, answered: bool = false };
+
+fn rtSendNativeMessage(cl: *Call) !Answer {
+    const name = try cl.str(0);
+    const json = try std.json.Stringify.valueAlloc(cl.a, cl.arg(1), .{});
+    const o = try gpa.create(OneShot);
+    o.* = .{ .e = cl.e, .reply = undefined };
+    o.host = startHost(cl, name, o, &onOneShotMessage, &onOneShotExit) catch |err| {
+        gpa.destroy(o);
+        return err;
+    };
+    o.reply = cl.later();
+    o.host.?.send(json) catch {};
+    return .later;
+}
+
+fn onOneShotMessage(ctx: *anyopaque, json: []const u8) void {
+    const o: *OneShot = @ptrCast(@alignCast(ctx));
+    if (o.answered) return;
+    o.answered = true;
+    if (std.json.validate(gpa, json) catch false) finish(o.e, o.reply, json) else finishError(o.e, o.reply, "the native host sent bad JSON");
+    // Its first reply is all: it stops, as Firefox stops it.
+    o.host.?.stop();
+    gpa.destroy(o);
+}
+
+fn onOneShotExit(ctx: *anyopaque, _: ?[]const u8) void {
+    const o: *OneShot = @ptrCast(@alignCast(ctx));
+    if (!o.answered) finishError(o.e, o.reply, "No response from the native messaging host.");
+    o.host.?.stop();
+    gpa.destroy(o);
 }
 
 // ---- the calls every script makes ----
@@ -2260,12 +2376,20 @@ fn tabsQuery(cl: *Call) !Answer {
     const e = cl.e;
     const q = try cl.obj(0);
     var patterns: std.ArrayList(match_pattern.Pattern) = .empty;
+    // The add-on's own pages, as globs, as Firefox takes them.
+    var own: std.ArrayList([]const u8) = .empty;
+    var strs: std.ArrayList([]const u8) = .empty;
     switch (field(q, "url")) {
-        .string => |s| try patterns.append(cl.a, match_pattern.Pattern.parse(s) catch return cl.fail("Invalid url pattern: {s}", .{s})),
-        .array => |list| for (list.items) |x| if (x == .string) {
-            try patterns.append(cl.a, match_pattern.Pattern.parse(x.string) catch return cl.fail("Invalid url pattern: {s}", .{x.string}));
-        },
+        .string => |x| try strs.append(cl.a, x),
+        .array => |list| for (list.items) |x| if (x == .string) try strs.append(cl.a, x.string),
         else => {},
+    }
+    for (strs.items) |x| {
+        if (std.mem.startsWith(u8, x, cl.addon.base)) {
+            try own.append(cl.a, x);
+            continue;
+        }
+        try patterns.append(cl.a, match_pattern.Pattern.parse(x) catch return cl.fail("Invalid url pattern: {s}", .{x}));
     }
     if (patterns.items.len > 0 and !cl.addon.has("tabs")) {
         // Matching addresses needs the tabs permission or the hosts.
@@ -2287,10 +2411,12 @@ fn tabsQuery(cl: *Call) !Answer {
             const loading = c.webkit_web_view_is_loading(t.web_view) != 0;
             if (std.mem.eql(u8, s, "loading") != loading) continue;
         }
-        if (patterns.items.len > 0) {
-            if (!maySee(cl.addon, t)) continue;
+        if (strs.items.len > 0) {
             var any = false;
-            for (patterns.items) |p| any = any or p.matches(tabUrl(t));
+            for (own.items) |g| any = any or match_pattern.glob(g, tabUrl(t));
+            if (!any and maySee(cl.addon, t)) for (patterns.items) |p| {
+                any = any or p.matches(tabUrl(t));
+            };
             if (!any) continue;
         }
         if (fieldStr(q, "title")) |g| if (!maySee(cl.addon, t) or !match_pattern.glob(g, t.title())) continue;
@@ -4192,6 +4318,346 @@ fn permissionsRequest(cl: *Call) !Answer {
     return .now;
 }
 
+// ---- webNavigation ----
+
+pub const NavEvent = enum { before, committed, completed, failed };
+
+/// webNavigation for tab `t`'s top frame, from its web view's loads.
+pub fn navigation(e: *Engine, t: *Tab, ev: NavEvent, url_now: []const u8, err: ?[]const u8) void {
+    const opened = if (t.view) |v| v.opened_url else null;
+    defer if (ev != .before) if (t.view) |v| if (v.opened_url) |u| {
+        gpa.free(u);
+        v.opened_url = null;
+    };
+    const url = if (url_now.len == 0) opened orelse url_now else url_now;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    w.print("{{\"tabId\":{d},\"frameId\":0,\"parentFrameId\":-1,\"processId\":-1,\"timeStamp\":{d},\"url\":", .{ t.id, milliNow() }) catch return;
+    jstr(w, url) catch return;
+    if (ev == .committed) w.writeAll(",\"transitionType\":\"link\",\"transitionQualifiers\":[]") catch return;
+    if (err) |m| {
+        w.writeAll(",\"error\":") catch return;
+        jstr(w, m) catch return;
+    }
+    w.writeByte('}') catch return;
+    if (t.view) |v| switch (ev) {
+        .failed => v.nav_after_error = .finish,
+        .completed => switch (v.nav_after_error) {
+            .finish => {
+                v.nav_after_error = .error_page;
+                return;
+            },
+            .in_error_page => {
+                v.nav_after_error = .none;
+                return;
+            },
+            else => {},
+        },
+        .before => switch (v.nav_after_error) {
+            .error_page => {
+                v.nav_after_error = .in_error_page;
+                return;
+            },
+            else => v.nav_after_error = .none,
+        },
+        .committed => if (v.nav_after_error == .in_error_page) return,
+    };
+    for (e.addons.items) |a| {
+        if (!a.enabled or !a.has("webNavigation")) continue;
+        switch (ev) {
+            .before => emit(e, a, "webNavigation.onBeforeNavigate", &.{out.written()}, .pages),
+            .committed => emit(e, a, "webNavigation.onCommitted", &.{out.written()}, .pages),
+            .completed => {
+                emit(e, a, "webNavigation.onDOMContentLoaded", &.{out.written()}, .pages);
+                emit(e, a, "webNavigation.onCompleted", &.{out.written()}, .pages);
+            },
+            .failed => emit(e, a, "webNavigation.onErrorOccurred", &.{out.written()}, .pages),
+        }
+    }
+}
+
+/// Tab `t` was opened by a page for `url`.
+pub fn tabOpened(t: *Tab, url: []const u8) void {
+    const v = t.view orelse return;
+    if (v.opened_url != null or url.len == 0) return;
+    v.opened_url = gpa.dupe(u8, url) catch null;
+}
+
+/// webNavigation events `names` for frame `f`, a content script's frame
+/// within a page: the browser learns of it only from its script, so its
+/// tab and frameId are the ones scripting and tabs.sendMessage use.
+fn subframeNav(e: *Engine, f: *const Frame, names: []const []const u8) void {
+    const t = f.tab() orelse return;
+    const a = f.addon;
+    if (!a.enabled or !a.has("webNavigation")) return;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    for (names) |n| {
+        out.clearRetainingCapacity();
+        w.print("{{\"tabId\":{d},\"frameId\":{d},\"parentFrameId\":{d},\"processId\":-1,\"timeStamp\":{d},\"url\":", .{ t.id, f.id, f.parent, milliNow() }) catch return;
+        jstr(w, f.url) catch return;
+        if (std.mem.endsWith(u8, n, "onCommitted")) w.writeAll(",\"transitionType\":\"auto_subframe\",\"transitionQualifiers\":[]") catch return;
+        w.writeByte('}') catch return;
+        emit(e, a, n, &.{out.written()}, .pages);
+    }
+}
+
+/// A content script's frame within a page loaded its document, or all.
+fn callNav(cl: *Call) !Answer {
+    const f = cl.frame;
+    if (f.page or f.top) return .now;
+    const what = try cl.str(0);
+    if (std.mem.eql(u8, what, "dom")) subframeNav(cl.e, f, &.{"webNavigation.onDOMContentLoaded"});
+    if (std.mem.eql(u8, what, "load")) subframeNav(cl.e, f, &.{"webNavigation.onCompleted"});
+    return .now;
+}
+
+fn writeFrame(w: *std.Io.Writer, id: i32, parent: i32, url: []const u8) !void {
+    try w.print("{{\"frameId\":{d},\"parentFrameId\":{d},\"errorOccurred\":false,\"url\":", .{ id, parent });
+    try jstr(w, url);
+    try w.writeByte('}');
+}
+
+/// The frames of tab `t` the add-on's content-script world knows, the
+/// top one first, as webNavigation describes them.
+fn writeFrames(cl: *Call, t: *Tab, only: ?i64) !void {
+    var first = true;
+    if (only == null) try cl.out.writeByte('[');
+    if (only == null or only.? == 0) {
+        try writeFrame(cl.out, 0, -1, tabUrl(t));
+        first = false;
+        if (only != null) return;
+    }
+    for (cl.e.frames.items) |f| {
+        if (f.page or f.top or f.addon != cl.addon or f.tab() != t) continue;
+        if (only) |o| if (o != f.id) continue;
+        if (!first) try cl.out.writeByte(',');
+        first = false;
+        try writeFrame(cl.out, f.id, f.parent, f.url);
+        if (only != null) return;
+    }
+    if (only != null) return cl.out.writeAll("null");
+    try cl.out.writeByte(']');
+}
+
+fn navTab(cl: *Call) !*Tab {
+    try cl.need("webNavigation");
+    const d = try cl.obj(0);
+    // The webNavigation permission shows frames' addresses by itself.
+    return tabById(cl.e, intOf(field(d, "tabId")) orelse -1) orelse cl.fail("Invalid tab ID", .{});
+}
+
+fn navGetAllFrames(cl: *Call) !Answer {
+    try writeFrames(cl, try navTab(cl), null);
+    return .now;
+}
+
+fn navGetFrame(cl: *Call) !Answer {
+    const t = try navTab(cl);
+    try writeFrames(cl, t, intOf(field(try cl.obj(0), "frameId")) orelse 0);
+    return .now;
+}
+
+// ---- idle ----
+
+fn idleState(e: *const Engine, interval: i64) []const u8 {
+    const idle_ms = milliNow() - e.last_input;
+    return if (idle_ms >= interval * 1000) "idle" else "active";
+}
+
+fn idleQuery(cl: *Call) !Answer {
+    try cl.need("idle");
+    const interval = @max(15, intOf(cl.arg(0)) orelse 60);
+    try cl.out.print("\"{s}\"", .{idleState(cl.e, interval)});
+    return .now;
+}
+
+fn idleSetInterval(cl: *Call) !Answer {
+    try cl.need("idle");
+    cl.e.idle_interval = @max(15, try cl.int(0));
+    return .now;
+}
+
+fn idleAutoLock(cl: *Call) !Answer {
+    try cl.out.writeAll("0");
+    return .now;
+}
+
+fn tellIdle(e: *Engine, state: []const u8) void {
+    if (std.mem.eql(u8, state, e.idle_state)) return;
+    e.idle_state = state;
+    var buf: [16]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "\"{s}\"", .{state}) catch return;
+    for (e.addons.items) |a| if (a.enabled and a.has("idle")) emit(e, a, "idle.onStateChanged", &.{s}, .pages);
+}
+
+fn onIdleTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
+    const e: *Engine = @ptrCast(@alignCast(data));
+    tellIdle(e, idleState(e, e.idle_interval));
+    return 1;
+}
+
+/// The user did something in the window.
+pub fn noteInput(e: *Engine) void {
+    e.last_input = milliNow();
+    if (!std.mem.eql(u8, e.idle_state, "active")) tellIdle(e, "active");
+}
+
+// ---- privacy ----
+
+fn privacyDefault(name: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, name, "webRTCIPHandlingPolicy")) return "\"default\"";
+    if (std.mem.endsWith(u8, name, "trackingProtectionMode")) return "\"private_browsing\"";
+    if (std.mem.endsWith(u8, name, "cookieConfig")) return "{\"behavior\":\"reject_trackers\",\"nonPersistentCookies\":false}";
+    if (std.mem.endsWith(u8, name, "resistFingerprinting") or std.mem.endsWith(u8, name, "firstPartyIsolate") or std.mem.endsWith(u8, name, "httpsOnlyMode") or std.mem.endsWith(u8, name, "globalPrivacyControl")) return "false";
+    // The browser saves no passwords and fills no forms itself.
+    if (std.mem.startsWith(u8, name, "services.")) return "false";
+    return "true";
+}
+
+fn privacyGet(cl: *Call) !Answer {
+    try cl.need("privacy");
+    const name = try cl.str(0);
+    const v = cl.e.privacy.get(name) orelse privacyDefault(name);
+    try cl.out.print("{{\"value\":{s},\"levelOfControl\":\"controllable_by_this_extension\"}}", .{v});
+    return .now;
+}
+
+fn privacySet(cl: *Call) !Answer {
+    try cl.need("privacy");
+    const name = try cl.str(0);
+    const d = try cl.obj(1);
+    const json = try std.json.Stringify.valueAlloc(gpa, field(d, "value"), .{});
+    const gop = try cl.e.privacy.getOrPut(gpa, name);
+    if (gop.found_existing) gpa.free(gop.value_ptr.*) else gop.key_ptr.* = try gpa.dupe(u8, name);
+    gop.value_ptr.* = json;
+    cl.addon.logOnce("sets privacy.{s}, which the browser keeps but does not act on", name);
+    try cl.out.writeAll("true");
+    return .now;
+}
+
+fn privacyClear(cl: *Call) !Answer {
+    try cl.need("privacy");
+    if (cl.e.privacy.fetchRemove(try cl.str(0))) |kv| {
+        gpa.free(kv.key);
+        gpa.free(kv.value);
+    }
+    try cl.out.writeAll("true");
+    return .now;
+}
+
+// ---- management ----
+
+fn writeInfo(w: *std.Io.Writer, a: *const AddOn) !void {
+    try w.writeAll("{\"id\":");
+    try jstr(w, a.id);
+    try w.writeAll(",\"name\":");
+    try jstr(w, a.name);
+    try w.writeAll(",\"shortName\":");
+    try jstr(w, if (a.manifest.short_name.len > 0) a.manifest.short_name else a.name);
+    try w.writeAll(",\"description\":");
+    try jstr(w, a.description);
+    try w.writeAll(",\"version\":");
+    try jstr(w, a.manifest.version);
+    try w.print(",\"mayDisable\":true,\"enabled\":{},\"installType\":\"normal\",\"type\":\"extension\",\"offlineEnabled\":false,\"optionsUrl\":", .{a.enabled});
+    if (a.manifest.options_page) |p| {
+        var buf: [512]u8 = undefined;
+        try jstr(w, std.fmt.bufPrint(&buf, "{s}{s}", .{ a.base, std.mem.trimStart(u8, p, "/") }) catch "");
+    } else try w.writeAll("\"\"");
+    try w.writeAll(",\"permissions\":[");
+    for (a.manifest.permissions, 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        try jstr(w, p);
+    }
+    try w.writeAll("],\"hostPermissions\":[");
+    for (a.manifest.host_strings, 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        try jstr(w, p);
+    }
+    try w.writeAll("],\"icons\":[");
+    for (a.manifest.icons, 0..) |ic, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{{\"size\":{d},\"url\":\"{s}{s}\"}}", .{ ic.size, a.base, std.mem.trimStart(u8, ic.path, "/") });
+    }
+    try w.writeAll("]}");
+}
+
+/// The browser's one look, listed as Firefox lists its built-in themes:
+/// add-ons that switch themes find it, and switching to it changes
+/// nothing.
+const default_theme = "default-theme@mozilla.org";
+const default_theme_json = "{\"id\":\"" ++ default_theme ++ "\",\"name\":\"System theme\",\"shortName\":\"System theme\",\"description\":\"The browser's own look\",\"version\":\"1.0\",\"mayDisable\":false,\"enabled\":true,\"installType\":\"normal\",\"type\":\"theme\",\"offlineEnabled\":false,\"optionsUrl\":\"\",\"permissions\":[],\"hostPermissions\":[],\"icons\":[]}";
+
+fn managementGetSelf(cl: *Call) !Answer {
+    try writeInfo(cl.out, cl.addon);
+    return .now;
+}
+
+fn managementGetAll(cl: *Call) !Answer {
+    try cl.need("management");
+    try cl.out.writeByte('[');
+    for (cl.e.addons.items) |a| {
+        try writeInfo(cl.out, a);
+        try cl.out.writeByte(',');
+    }
+    try cl.out.writeAll(default_theme_json ++ "]");
+    return .now;
+}
+
+fn managementGet(cl: *Call) !Answer {
+    const id = try cl.str(0);
+    if (!std.mem.eql(u8, id, cl.addon.id)) try cl.need("management");
+    if (std.mem.eql(u8, id, default_theme)) {
+        try cl.out.writeAll(default_theme_json);
+        return .now;
+    }
+    const a = cl.e.find(id) orelse return cl.fail("No such addon {s}", .{id});
+    try writeInfo(cl.out, a);
+    return .now;
+}
+
+/// Firefox lets add-ons turn only themes on and off, and the browser
+/// has none.
+fn managementSetEnabled(cl: *Call) !Answer {
+    try cl.need("management");
+    const id = try cl.str(0);
+    if (std.mem.eql(u8, id, default_theme)) {
+        if (cl.arg(1) == .bool and !cl.arg(1).bool) return cl.fail("The system theme cannot be disabled", .{});
+        return .now;
+    }
+    const a = cl.e.find(id) orelse return cl.fail("No such addon {s}", .{id});
+    return cl.fail("setEnabled can only be used for themes, and {s} is not one", .{a.id});
+}
+
+fn emptyList(cl: *Call) !Answer {
+    try cl.out.writeAll("[]");
+    return .now;
+}
+
+// ---- what is accepted and not acted on ----
+
+/// declarativeNetRequest: rules are taken and not applied.
+fn dnr(cl: *Call) !Answer {
+    cl.addon.logOnce("calls browser.{s}: declarativeNetRequest rules are accepted but not applied", cl.name);
+    const n = cl.name["declarativeNetRequest.".len..];
+    if (std.mem.eql(u8, n, "isRegexSupported")) {
+        try cl.out.writeAll("{\"isSupported\":true}");
+    } else if (std.mem.eql(u8, n, "getAvailableStaticRuleCount")) {
+        try cl.out.writeAll("30000");
+    } else if (std.mem.eql(u8, n, "testMatchOutcome")) {
+        try cl.out.writeAll("{\"matchedRules\":[]}");
+    } else if (std.mem.eql(u8, n, "getMatchedRules")) {
+        try cl.out.writeAll("{\"rulesMatchedInfo\":[]}");
+    } else if (std.mem.eql(u8, n, "getEnabledRulesets")) {
+        try cl.out.writeByte('[');
+        // The rulesets the manifest enables.
+        try cl.out.writeByte(']');
+    } else if (std.mem.startsWith(u8, n, "get")) try cl.out.writeAll("[]");
+    return .now;
+}
+
 // ---- the table ----
 
 const handlers = std.StaticStringMap(Handler).initComptime(.{
@@ -4247,6 +4713,36 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "tabs.reload", tabsReload },
     .{ "tabs.duplicate", tabsDuplicate },
     .{ "tabs.executeScript", tabsExecuteScript },
+    .{ "nav", callNav },
+    .{ "runtime.connectNative", rtConnectNative },
+    .{ "runtime.sendNativeMessage", rtSendNativeMessage },
+    .{ "webNavigation.getFrame", navGetFrame },
+    .{ "webNavigation.getAllFrames", navGetAllFrames },
+    .{ "idle.queryState", idleQuery },
+    .{ "idle.setDetectionInterval", idleSetInterval },
+    .{ "idle.getAutoLockDelay", idleAutoLock },
+    .{ "privacy.get", privacyGet },
+    .{ "privacy.set", privacySet },
+    .{ "privacy.clear", privacyClear },
+    .{ "management.getSelf", managementGetSelf },
+    .{ "management.getAll", managementGetAll },
+    .{ "management.get", managementGet },
+    .{ "management.setEnabled", managementSetEnabled },
+    .{ "management.getPermissionWarningsByManifest", emptyList },
+    .{ "webRequest.handlerBehaviorChanged", nothing },
+    .{ "declarativeNetRequest.updateDynamicRules", dnr },
+    .{ "declarativeNetRequest.getDynamicRules", dnr },
+    .{ "declarativeNetRequest.updateSessionRules", dnr },
+    .{ "declarativeNetRequest.getSessionRules", dnr },
+    .{ "declarativeNetRequest.updateEnabledRulesets", dnr },
+    .{ "declarativeNetRequest.getEnabledRulesets", dnr },
+    .{ "declarativeNetRequest.updateStaticRules", dnr },
+    .{ "declarativeNetRequest.getDisabledRuleIds", dnr },
+    .{ "declarativeNetRequest.getAvailableStaticRuleCount", dnr },
+    .{ "declarativeNetRequest.isRegexSupported", dnr },
+    .{ "declarativeNetRequest.testMatchOutcome", dnr },
+    .{ "declarativeNetRequest.setExtensionActionOptions", dnr },
+    .{ "declarativeNetRequest.getMatchedRules", dnr },
     .{ "scripting.executeScript", scriptingExecuteScript },
     .{ "scripting.insertCSS", scriptingInsertCss },
     .{ "scripting.removeCSS", scriptingRemoveCss },

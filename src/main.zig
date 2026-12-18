@@ -317,6 +317,7 @@ pub const App = struct {
         connect(wv, "notify::estimated-load-progress", &onProgress, t);
         connect(wv, "mouse-target-changed", &onMouseTarget, t);
         connect(wv, "load-changed", &onLoadChanged, t);
+        connect(wv, "load-failed", &onLoadFailed, t);
         connect(wv, "create", &onCreate, t);
         connect(wv, "ready-to-show", &onReadyToShow, t);
         connect(wv, "close", &onClose, t);
@@ -1422,6 +1423,7 @@ pub const App = struct {
         const u = &app.ui;
         const co = &app.completion;
         if (app.addons) |e| {
+            if (ev == .key or ev == .press) addons.noteInput(e);
             if (ev == .press) e.dismissed = null;
             // The pop-up has the keyboard and the pointer over it; a
             // press elsewhere or Escape closes it.
@@ -1653,11 +1655,21 @@ pub const App = struct {
     fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
         const app = t.app;
         app.win.redraw();
-        if (app.addons) |e| switch (event) {
-            c.WEBKIT_LOAD_STARTED => addons.tabUpdated(e, t, .{ .status = "loading" }),
-            c.WEBKIT_LOAD_FINISHED => addons.tabUpdated(e, t, .{ .status = "complete" }),
-            else => {},
-        };
+        if (app.addons) |e| {
+            const u = cText(c.webkit_web_view_get_uri(wv));
+            switch (event) {
+                c.WEBKIT_LOAD_STARTED => {
+                    addons.tabUpdated(e, t, .{ .status = "loading" });
+                    addons.navigation(e, t, .before, u, null);
+                },
+                c.WEBKIT_LOAD_COMMITTED => addons.navigation(e, t, .committed, u, null),
+                c.WEBKIT_LOAD_FINISHED => {
+                    addons.tabUpdated(e, t, .{ .status = "complete" });
+                    addons.navigation(e, t, .completed, u, null);
+                },
+                else => {},
+            }
+        }
         // A new process took up the page.
         if (event == c.WEBKIT_LOAD_STARTED and t.crashed != null) {
             t.recovered();
@@ -1670,10 +1682,16 @@ pub const App = struct {
         }
     }
 
+    fn onLoadFailed(_: *c.WebKitWebView, _: c.WebKitLoadEvent, uri: [*:0]const u8, err: *c.GError, t: *Tab) callconv(.c) c.gboolean {
+        if (t.app.addons) |e| addons.navigation(e, t, .failed, std.mem.span(uri), std.mem.span(err.message));
+        return 0;
+    }
+
     /// A page opens a window, as a link to a new one does: it becomes a
     /// tab after the page's, shown when WebKit says it is ready.
-    fn onCreate(wv: *c.WebKitWebView, _: *c.WebKitNavigationAction, t: *Tab) callconv(.c) ?*c.WebKitWebView {
+    fn onCreate(wv: *c.WebKitWebView, nav: *c.WebKitNavigationAction, t: *Tab) callconv(.c) ?*c.WebKitWebView {
         const nt = t.app.newTab(null, wv) catch return null;
+        if (c.webkit_navigation_action_get_request(nav)) |r| addons.tabOpened(nt, cText(c.webkit_uri_request_get_uri(r)));
         return nt.web_view;
     }
 
@@ -2170,4 +2188,5 @@ test {
     _ = @import("addon_manifest.zig");
     _ = @import("addon_storage.zig");
     _ = @import("addons.zig");
+    _ = @import("native_messaging.zig");
 }

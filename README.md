@@ -171,8 +171,17 @@ They have `runtime` (messages and ports), `extension`, `i18n`,
 (`executeScript`, `insertCSS` and `removeCSS`), `windows`, `alarms`,
 `browserAction`, `commands`, `menus`, `notifications` (through the
 desktop's notification service, or in the window), `cookies`,
-`downloads` and `permissions`. What an add-on calls or looks for that
-the browser lacks is written to its log, once each, with the add-on's
+`downloads`, `permissions`, `webNavigation` (for every frame its
+content scripts reach), `idle` (from input in the browser's window),
+`management` (the add-ons installed, and the browser's look as one
+built-in theme) and native messaging (`runtime.connectNative` and
+`sendNativeMessage`, with hosts found in
+`~/.mozilla/native-messaging-hosts`, `/usr/lib/mozilla/...` and
+`/usr/lib64/mozilla/...`). `privacy` settings are kept but change
+nothing; `webRequest` listeners and `declarativeNetRequest` rules are
+accepted but never applied. With `clipboardWrite`, an add-on's pages
+may write the clipboard. What an add-on calls or looks for that the
+browser lacks is written to its log, once each, with the add-on's
 name, as are its pages' console messages and errors.
 
 ## Building

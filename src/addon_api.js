@@ -45,16 +45,19 @@ function topOrigin() {
     const o = location.ancestorOrigins;
     return o && o.length ? o[o.length - 1] : location.origin;
 }
-function topOf() {
+function keyOf(w) {
     try {
-        return { key: window.top.__waystepFrame || "", ready: window.top.__waystepReady };
+        return { key: w.__waystepFrame || "", ready: w.__waystepReady };
     } catch (e) {
         return { key: "", ready: null };
     }
 }
+// Its parent's key too, for webNavigation's parentFrameId.
 function hello() {
-    const t = window === window.top ? { key: "", ready: null } : topOf();
-    return Promise.resolve(t.ready).catch(() => {}).then(() => post("hello", [location.href, window === window.top, topName(), topOrigin(), t.key])).then((raw) => {
+    const none = { key: "", ready: null };
+    const t = window === window.top ? none : keyOf(window.top);
+    const p = window === window.top ? none : keyOf(window.parent);
+    return Promise.all([t.ready, p.ready]).catch(() => {}).then(() => post("hello", [location.href, window === window.top, topName(), topOrigin(), t.key, p.key])).then((raw) => {
         try {
             const r = JSONparse(raw);
             if (Array.isArray(r.r)) views = r.r;
@@ -70,9 +73,15 @@ if (isPage && cfg.background && topName().startsWith("waystep-view-") && topName
 }
 if (isPage && window === window.top && cfg.name) window.name = cfg.name;
 let ready = hello();
-if (!isPage && window === window.top) {
+if (!isPage) {
     Object.defineProperty(window, "__waystepFrame", { value: frame });
     Object.defineProperty(window, "__waystepReady", { get: () => ready });
+    // The browser sees only the top frame load; a frame within tells
+    // it, for webNavigation.
+    if (window !== window.top && perms.has("webNavigation")) {
+        document.addEventListener("DOMContentLoaded", () => { ready.then(() => post("nav", ["dom"])).catch(() => {}); });
+        window.addEventListener("load", () => { ready.then(() => post("nav", ["load"])).catch(() => {}); });
+    }
 }
 
 function call(n, args) {
@@ -422,6 +431,10 @@ if (isPage) {
         onPerformanceWarning: ev("runtime.onPerformanceWarning"),
         PlatformOs: { MAC: "mac", WIN: "win", ANDROID: "android", CROS: "cros", LINUX: "linux", OPENBSD: "openbsd" },
     });
+    if (perms.has("nativeMessaging")) {
+        runtime.connectNative = (name) => connect("runtime.connectNative", name, { name: name });
+        runtime.sendNativeMessage = fn("runtime.sendNativeMessage");
+    }
     // The add-on's pages share a web process, and each window is named,
     // so the others are found by name; only same-origin ones count.
     const windowNamed = (n) => {
@@ -615,6 +628,65 @@ if (isPage) {
             onChanged: ev("cookies.onChanged"),
         };
     }
+    if (perms.has("webNavigation")) {
+        api.webNavigation = {
+            getFrame: fn("webNavigation.getFrame"),
+            getAllFrames: fn("webNavigation.getAllFrames"),
+        };
+        for (const e of ["onBeforeNavigate", "onCommitted", "onDOMContentLoaded", "onCompleted", "onErrorOccurred"]) api.webNavigation[e] = ev("webNavigation." + e);
+        for (const e of ["onCreatedNavigationTarget", "onHistoryStateUpdated", "onReferenceFragmentUpdated", "onTabReplaced"]) api.webNavigation[e] = ev("webNavigation." + e, true);
+    }
+    if (perms.has("idle")) {
+        api.idle = {
+            queryState: fn("idle.queryState"),
+            setDetectionInterval: fn("idle.setDetectionInterval"),
+            getAutoLockDelay: fn("idle.getAutoLockDelay"),
+            onStateChanged: ev("idle.onStateChanged"),
+        };
+    }
+    if (perms.has("privacy")) {
+        const setting = (name) => ({
+            get: fn("privacy.get", (a) => [name, a[0] || {}]),
+            set: fn("privacy.set", (a) => [name, a[0] || {}]),
+            clear: fn("privacy.clear", (a) => [name, a[0] || {}]),
+            onChange: ev("privacy." + name + ".onChange"),
+        });
+        const group = (g, names) => Object.fromEntries(names.map((n) => [n, setting(g + "." + n)]));
+        api.privacy = {
+            network: group("network", ["networkPredictionEnabled", "peerConnectionEnabled", "webRTCIPHandlingPolicy", "httpsOnlyMode", "globalPrivacyControl"]),
+            services: group("services", ["passwordSavingEnabled", "autofillAddressEnabled", "autofillCreditCardEnabled", "autofillEnabled"]),
+            websites: group("websites", ["thirdPartyCookiesAllowed", "hyperlinkAuditingEnabled", "referrersEnabled", "resistFingerprinting", "firstPartyIsolate", "protectedContentEnabled", "trackingProtectionMode", "cookieConfig"]),
+        };
+    }
+    // getSelf and uninstallSelf need no permission.
+    api.management = {
+        getSelf: fn("management.getSelf"),
+        uninstallSelf: unsupported("management.uninstallSelf"),
+    };
+    if (perms.has("management")) {
+        Object.assign(api.management, {
+            getAll: fn("management.getAll"),
+            get: fn("management.get"),
+            setEnabled: fn("management.setEnabled"),
+            uninstall: unsupported("management.uninstall"),
+            getPermissionWarningsByManifest: fn("management.getPermissionWarningsByManifest"),
+            onInstalled: ev("management.onInstalled"),
+            onUninstalled: ev("management.onUninstalled"),
+            onEnabled: ev("management.onEnabled"),
+            onDisabled: ev("management.onDisabled"),
+        });
+    }
+    if (perms.has("webRequest")) {
+        api.webRequest = { handlerBehaviorChanged: fn("webRequest.handlerBehaviorChanged"), filterResponseData: unsupported("webRequest.filterResponseData"), getSecurityInfo: unsupported("webRequest.getSecurityInfo") };
+        for (const e of ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred"]) api.webRequest[e] = ev("webRequest." + e, true);
+    }
+    if (perms.has("declarativeNetRequest") || perms.has("declarativeNetRequestWithHostAccess")) {
+        const dnr = { MAX_NUMBER_OF_DYNAMIC_RULES: 5000, MAX_NUMBER_OF_SESSION_RULES: 5000, GUARANTEED_MINIMUM_STATIC_RULES: 30000, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50, DYNAMIC_RULESET_ID: "_dynamic", SESSION_RULESET_ID: "_session" };
+        for (const f of ["updateDynamicRules", "getDynamicRules", "updateSessionRules", "getSessionRules", "updateEnabledRulesets", "getEnabledRulesets",
+            "updateStaticRules", "getDisabledRuleIds", "getAvailableStaticRuleCount", "isRegexSupported", "testMatchOutcome", "setExtensionActionOptions", "getMatchedRules"]) dnr[f] = fn("declarativeNetRequest." + f);
+        dnr.onRuleMatchedDebug = ev("declarativeNetRequest.onRuleMatchedDebug", true);
+        api.declarativeNetRequest = dnr;
+    }
     if (perms.has("scripting")) {
         api.scripting = {
             // A function goes as its source, run with its arguments.
@@ -667,7 +739,7 @@ if (isPage) {
         };
     }
     window.addEventListener("error", (e) => post("log", ["error", (e.message || "error") + " at " + e.filename + ":" + e.lineno]).catch(() => {}));
-    window.addEventListener("unhandledrejection", (e) => post("log", ["error", "Unhandled rejection: " + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason)]).catch(() => {}));
+    window.addEventListener("unhandledrejection", (e) => post("log", ["error", "Unhandled rejection: " + (e.reason && e.reason.message !== undefined ? e.reason.message + (e.reason.stack ? "\n" + e.reason.stack : "") : String(e.reason))]).catch(() => {}));
 }
 
 // An add-on that looks for something missing is told so in the log, so
