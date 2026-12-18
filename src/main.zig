@@ -198,6 +198,9 @@ const App = struct {
     favicons: Favicons = undefined,
     /// The dialog editing a bookmark, over the page.
     editor: ?bookmark_editor.Editor = null,
+    /// The address of the link under the pointer in the page shown,
+    /// told in a bubble at the foot of the page.
+    hover_link: ?[]u8 = null,
     /// The link a page's context menu was opened on, for Bookmark Link.
     context_link: ?struct { uri: []u8, title: []u8 } = null,
     /// A private window: pages keep their cookies and storage in memory,
@@ -263,6 +266,7 @@ const App = struct {
         connect(wv, "notify::title", &onTitle, t);
         connect(wv, "notify::page-icons", &onPageIcons, t);
         connect(wv, "notify::estimated-load-progress", &onProgress, t);
+        connect(wv, "mouse-target-changed", &onMouseTarget, t);
         connect(wv, "load-changed", &onLoadChanged, t);
         connect(wv, "create", &onCreate, t);
         connect(wv, "ready-to-show", &onReadyToShow, t);
@@ -292,6 +296,7 @@ const App = struct {
     fn select(app: *App, i: usize) void {
         app.downloads_page = false;
         app.closeSettings();
+        app.setHoverLink("");
         app.current = i;
         const t = app.tab();
         app.menus.close();
@@ -1112,7 +1117,7 @@ const App = struct {
             return app.ui.overlay(p.surface());
         }
         const co = &app.completion;
-        if (!co.open) return null;
+        if (!co.open) return app.linkBubble(p);
         const u = &app.ui;
         const pal = &u.theme.palette;
         const f = u.theme.fonts.normal;
@@ -1138,6 +1143,36 @@ const App = struct {
             u.text(f, tx, ty, if (e.title.len > 0) pal.dark_gray else pal.black, s);
         }
         return co.rect;
+    }
+
+    /// The address of the link under the pointer, in a bubble at the foot
+    /// of the page, as other browsers tell it.
+    fn linkBubble(app: *App, p: *ui.Paint) ?Rect {
+        const link = app.hover_link orelse return null;
+        if (app.tabs.items.len == 0 or app.pageBlocked()) return null;
+        const u = &app.ui;
+        const pal = &u.theme.palette;
+        const f = u.theme.fonts.normal;
+        const pr = app.platform.rect;
+        var buf: [256]u8 = undefined;
+        const s = ui.fit(f, link, @max(40, @divTrunc(pr.w * 2, 3) - 12), &buf);
+        const h: i32 = @as(i32, @intCast(f.height)) + 6;
+        const r: Rect = .{ .x = pr.x, .y = pr.y + pr.h - h, .w = ui.textWidth(f, s) + 12, .h = h };
+        u.surface = p.surface();
+        defer u.surface = null;
+        const cv = p.canvas();
+        cv.fill(r, pal.menu);
+        cv.outline(r, pal.outline);
+        u.text(f, r.x + 6, r.y + 3, pal.black, s);
+        return r;
+    }
+
+    fn setHoverLink(app: *App, link: []const u8) void {
+        const old = app.hover_link orelse "";
+        if (std.mem.eql(u8, old, link)) return;
+        if (app.hover_link) |l| gpa.free(l);
+        app.hover_link = if (link.len > 0) gpa.dupe(u8, link) catch null else null;
+        app.win.redraw();
     }
 
     fn input(ctx: *anyopaque, ev: client.Input) void {
@@ -1308,6 +1343,13 @@ const App = struct {
 
     fn onProgress(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
         if (t.app.tab() == t) t.app.win.redraw();
+    }
+
+    /// The pointer went over a link, or off one.
+    fn onMouseTarget(_: *c.WebKitWebView, hit: *c.WebKitHitTestResult, _: c.guint, t: *Tab) callconv(.c) void {
+        if (t.app.tab() != t) return;
+        const link = if (c.webkit_hit_test_result_context_is_link(hit) != 0) cText(c.webkit_hit_test_result_get_link_uri(hit)) else "";
+        t.app.setHoverLink(link);
     }
 
     fn onFaviconsChanged(ctx: *anyopaque) void {

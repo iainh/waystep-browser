@@ -74,7 +74,8 @@ are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A middle click on a tab closes it, and a link that opens a new window
 opens a tab after its own. A middle click or Ctrl+click on a link
-opens it in a new tab behind the one shown.
+opens it in a new tab behind the one shown. While the pointer is
+over a link, a bubble at the foot of the page shows where it goes.
 
 A right click on a page shows WebKit's menu for what is under the
 pointer, such as a link's Open Link in New Window and Copy Link, and
