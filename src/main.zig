@@ -298,6 +298,7 @@ pub const App = struct {
         // add-ons' scripts.
         const ucm = c.webkit_user_content_manager_new();
         defer c.g_object_unref(ucm);
+        addPageScripts(ucm orelse return error.NoContentManager);
         const wv: *c.WebKitWebView = @ptrCast(@alignCast(if (related) |r|
             // It shares its display with the related view.
             c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, "settings", app.web_settings, "user-content-manager", ucm, @as(?*const u8, null))
@@ -2005,6 +2006,36 @@ pub const App = struct {
 };
 
 /// A C string WebKit gave, empty when null.
+/// WebKit's web process aborts when a page plays audio and GStreamer has
+/// no autoaudiosink (gst-plugins-good), taking the page with it. Without
+/// one, pages go without media rather than crash.
+pub var no_audio_sink = false;
+
+/// Turns media off in `s` when there is no audio sink.
+pub fn guardMedia(s: *c.WebKitSettings) void {
+    if (!no_audio_sink) return;
+    c.webkit_settings_set_enable_media(s, 0);
+    c.webkit_settings_set_enable_webaudio(s, 0);
+}
+
+/// The media setting covers <audio> and createElement, but not `new
+/// Audio()`, whose element still plays: it is made the covered way.
+const audio_shim =
+    \\(() => { const A = function Audio(src) { const a = document.createElement("audio");
+    \\ a.preload = "auto"; if (src !== undefined) a.src = src; return a; };
+    \\ A.prototype = HTMLAudioElement.prototype;
+    \\ Object.defineProperty(window, "Audio", { value: A, writable: true, configurable: true }); })();
+;
+
+/// Adds the scripts every page needs to `ucm`; call again after its
+/// scripts are removed.
+pub fn addPageScripts(ucm: *c.WebKitUserContentManager) void {
+    if (!no_audio_sink) return;
+    const s = c.webkit_user_script_new(audio_shim, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, null, null) orelse return;
+    defer c.webkit_user_script_unref(s);
+    c.webkit_user_content_manager_add_script(ucm, s);
+}
+
 /// Whether GStreamer has the audio sink WebKit plays media through.
 fn hasAudioSink() bool {
     if (c.gst_init_check(null, null, null) == 0) return false;
@@ -2104,14 +2135,9 @@ pub fn main(init: std.process.Init) !void {
     app.downloads.folder = app.settings.download_dir;
     app.web_settings = c.webkit_settings_new() orelse return error.NoSettings;
     app.applyWebSettings();
-    // WebKit's web process aborts when a page plays audio and GStreamer
-    // has no autoaudiosink (gst-plugins-good), taking the page with it:
-    // without one, pages go without media rather than crash.
-    if (!hasAudioSink()) {
-        std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
-        c.webkit_settings_set_enable_media(app.web_settings, 0);
-        c.webkit_settings_set_enable_webaudio(app.web_settings, 0);
-    }
+    no_audio_sink = !hasAudioSink();
+    if (no_audio_sink) std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
+    guardMedia(app.web_settings);
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them; in

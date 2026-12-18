@@ -384,7 +384,11 @@ pub const Engine = struct {
             .world = try std.fmt.allocPrintSentinel(ar, "waystep-addon-{s}", .{key}, 0),
             .content_handler = try std.fmt.allocPrintSentinel(ar, "waystepContent_{s}", .{key}, 0),
             .page_handler = try std.fmt.allocPrintSentinel(ar, "waystepPage_{s}", .{key}, 0),
-            .settings = c.webkit_settings_new().?,
+            .settings = blk: {
+                const s = c.webkit_settings_new().?;
+                main.guardMedia(s);
+                break :blk s;
+            },
             .local = Area.load(gpa, e.storagePath(key, "local")),
             .sync = Area.load(gpa, e.storagePath(key, "sync")),
             .session = .{ .gpa = gpa },
@@ -931,6 +935,7 @@ pub const View = struct {
     fn createExtension(e: *Engine, a: *AddOn, kind: std.meta.Tag(Kind)) !*View {
         const app = e.app;
         const ucm = c.webkit_user_content_manager_new() orelse return error.NoContentManager;
+        main.addPageScripts(ucm);
         const mode: c_uint = if (a.manifest.manifest_version == 3) c.WEBKIT_WEB_EXTENSION_MODE_MANIFESTV3 else c.WEBKIT_WEB_EXTENSION_MODE_MANIFESTV2;
         // Its pages share the background page's web process, so they
         // reach each other's windows (extension.getViews).
@@ -1154,6 +1159,7 @@ fn sync(e: *Engine, v: *View) void {
     }
     c.webkit_user_content_manager_remove_all_scripts(v.ucm);
     c.webkit_user_content_manager_remove_all_style_sheets(v.ucm);
+    main.addPageScripts(v.ucm);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     for (e.addons.items) |a| {
