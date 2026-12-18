@@ -11,8 +11,8 @@
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
 //! The settings page (src/settings.zig) sets session restore, the home
-//! page, the search engine, the zoom level pages open at and the
-//! download folder.
+//! page, the search engine, the zoom level pages open at, text-only
+//! zoom, JavaScript and the download folder.
 //!
 //!   waystep-browser [URL...]
 //!
@@ -240,6 +240,9 @@ const App = struct {
     /// The downloads page shows over the page.
     downloads_page: bool = false,
     settings: settings.Settings,
+    /// What every page is allowed to do, from the settings; shared by
+    /// all the tabs.
+    web_settings: *c.WebKitSettings = undefined,
     /// The settings page, while it shows over the page.
     settings_page: ?settings.Page = null,
     /// The bookmark being dragged along the bookmarks toolbar.
@@ -280,9 +283,9 @@ const App = struct {
     fn newTab(app: *App, uri: ?[:0]const u8, related: ?*c.WebKitWebView) !*Tab {
         const wv: *c.WebKitWebView = @ptrCast(@alignCast(if (related) |r|
             // It shares its display with the related view.
-            c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, @as(?*const u8, null))
+            c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, "settings", app.web_settings, @as(?*const u8, null))
         else
-            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, "network-session", app.net, @as(?*const u8, null)) orelse return error.NoWebView));
+            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, "network-session", app.net, "settings", app.web_settings, @as(?*const u8, null)) orelse return error.NoWebView));
         errdefer c.g_object_unref(wv);
         const t = try gpa.create(Tab);
         errdefer gpa.destroy(t);
@@ -584,6 +587,7 @@ const App = struct {
                     const old_zoom = app.settings.zoomLevel();
                     if (sp.apply(&app.settings)) {
                         app.downloads.folder = app.settings.download_dir;
+                        app.applyWebSettings();
                         // Tabs at the old level go to the new one; those
                         // zoomed by hand stay.
                         for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old_zoom) < 0.001)
@@ -1067,6 +1071,12 @@ const App = struct {
         app.ui.focus = settings.home_id;
         app.platform.focus(false);
         app.win.redraw();
+    }
+
+    /// Gives the pages what the settings allow them.
+    fn applyWebSettings(app: *App) void {
+        c.webkit_settings_set_enable_javascript(app.web_settings, @intFromBool(app.settings.javascript));
+        c.webkit_settings_set_zoom_text_only(app.web_settings, @intFromBool(app.settings.zoom_text_only));
     }
 
     fn closeSettings(app: *App) void {
@@ -1852,6 +1862,8 @@ pub fn main(init: std.process.Init) !void {
     app.downloads = .{ .win = app.win, .path = if (private) null else dataPath(init.environ_map, "downloads") };
     app.downloads.load();
     app.downloads.folder = app.settings.download_dir;
+    app.web_settings = c.webkit_settings_new() orelse return error.NoSettings;
+    app.applyWebSettings();
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them; in

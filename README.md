@@ -125,7 +125,9 @@ tabs from last time (on at first; while it is off, the tabs are not
 kept at all), the home
 page, which a new window and Ctrl+T open (blank when empty), the
 search engine (DuckDuckGo, Google, Bing, Startpage or Wikipedia), the
-zoom level pages open at, and the download folder, which must be a
+zoom level pages open at and whether zooming makes only the text
+bigger, whether pages may run JavaScript (pages loaded already keep
+what they had until they are reloaded), and the download folder, which must be a
 full path. A new zoom level also applies to the open tabs, except
 those zoomed by hand. Tab goes between the fields; Return or Save keeps the changes,
 and Escape or Close drops them. While there is a home page, a Home

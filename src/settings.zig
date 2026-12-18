@@ -1,6 +1,7 @@
 //! The browser's settings: the home page, the search engine, the zoom
-//! level pages open at, whether the tabs from last time come back, and
-//! the download folder, kept in the data directory as "key=value" lines, and
+//! level pages open at and whether it zooms text alone, whether pages
+//! run JavaScript, whether the tabs from last time come back, and the
+//! download folder, kept in the data directory as "key=value" lines, and
 //! the page that edits them, drawn over the web page as the downloads
 //! page is.
 
@@ -57,6 +58,10 @@ pub const Settings = struct {
     zoom: usize = actual_size,
     /// Whether a start with no addresses opens the tabs from last time.
     restore: bool = true,
+    /// Whether zooming makes only the text bigger, not the pictures.
+    zoom_text_only: bool = false,
+    /// Whether pages run their scripts.
+    javascript: bool = true,
     /// Where downloads go; empty for the XDG download directory.
     download_dir: []u8 = &.{},
     path: ?[:0]const u8 = null,
@@ -85,14 +90,22 @@ pub const Settings = struct {
                     s.zoom = i;
                 };
             } else if (std.mem.eql(u8, k, "restore-session")) {
-                if (std.mem.eql(u8, v, "yes")) s.restore = true;
-                if (std.mem.eql(u8, v, "no")) s.restore = false;
+                flag(v, &s.restore);
+            } else if (std.mem.eql(u8, k, "zoom-text-only")) {
+                flag(v, &s.zoom_text_only);
+            } else if (std.mem.eql(u8, k, "javascript")) {
+                flag(v, &s.javascript);
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
                     s.engine = i;
                 };
             }
         }
+    }
+
+    fn flag(v: []const u8, on: *bool) void {
+        if (std.mem.eql(u8, v, "yes")) on.* = true;
+        if (std.mem.eql(u8, v, "no")) on.* = false;
     }
 
     pub fn deinit(s: *Settings) void {
@@ -119,16 +132,22 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nrestore-session={s}\ndownload-dir={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
-            if (s.restore) "yes" else "no",
+            yesNo(s.zoom_text_only),
+            yesNo(s.javascript),
+            yesNo(s.restore),
             s.download_dir,
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
 };
+
+fn yesNo(on: bool) []const u8 {
+    return if (on) "yes" else "no";
+}
 
 /// The settings page while it shows: its fields hold what is typed until
 /// Save.
@@ -138,6 +157,8 @@ pub const Page = struct {
     engine: usize,
     zoom: usize,
     restore: bool,
+    zoom_text_only: bool,
+    javascript: bool,
     problem: ?[]const u8 = null,
 
     pub fn init(gpa: Allocator, u: *const ui.Context, s: *const Settings) !Page {
@@ -148,6 +169,8 @@ pub const Page = struct {
             .engine = s.engine,
             .zoom = s.zoom,
             .restore = s.restore,
+            .zoom_text_only = s.zoom_text_only,
+            .javascript = s.javascript,
         };
         errdefer p.deinit(gpa);
         try p.home.setText(gpa, s.home_page);
@@ -189,7 +212,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Download folder" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Content", "Download folder" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @min(r.w - 48 - lw, 520);
@@ -209,6 +232,12 @@ pub const Page = struct {
         u.text(f, x, y + ty, pal.black, "Page zoom");
         const zw = u.popUpWidth(&zoom_names, 80);
         _ = try u.popUp(Id.of("settings-zoom", 0), .{ .x = x + lw, .y = y, .w = zw, .h = bh }, &p.zoom, .{ .items = &zoom_names });
+        const tw = u.checkWidth("Zoom text only");
+        _ = u.checkBox(Id.of("settings-text-zoom", 0), .{ .x = x + lw + zw + 16, .y = y, .w = tw, .h = bh }, "Zoom text only", &p.zoom_text_only);
+        y += bh + 14;
+        u.text(f, x, y + ty, pal.black, "Content");
+        const jw = u.checkWidth("Enable JavaScript");
+        _ = u.checkBox(Id.of("settings-javascript", 0), .{ .x = x + lw, .y = y, .w = jw, .h = bh }, "Enable JavaScript", &p.javascript);
         y += bh + 14;
         u.text(f, x, y + ty, pal.black, "Download folder");
         if (try u.textField(folder_id, &p.folder, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = default_dir }) == .submitted) out = .save;
@@ -235,6 +264,8 @@ pub const Page = struct {
         s.engine = p.engine;
         s.zoom = p.zoom;
         s.restore = p.restore;
+        s.zoom_text_only = p.zoom_text_only;
+        s.javascript = p.javascript;
         s.save();
         p.problem = null;
         return true;
@@ -246,6 +277,9 @@ test "settings are read back, unknown keys and engines ignored" {
     defer s.deinit();
     try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
     try std.testing.expect(s.restore);
+    try std.testing.expect(s.javascript and !s.zoom_text_only);
+    s.parse("javascript=no\nzoom-text-only=yes\njavascript=maybe\n");
+    try std.testing.expect(!s.javascript and s.zoom_text_only);
     s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\n");
     try std.testing.expectEqualStrings("https://a.org/", s.home_page);
     try std.testing.expectEqual(@as(f64, 1.33), s.zoomLevel());
