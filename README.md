@@ -25,9 +25,13 @@ Return or a click opens it. The pages visited are kept in
 | --- | --- |
 | Ctrl+T | Open a tab |
 | Ctrl+W | Close the tab |
+| Ctrl+Shift+T | Open the tab closed last again |
 | Ctrl+Tab, Ctrl+Page Down | Next tab |
 | Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
-| Ctrl+L | Go to the address field |
+| Ctrl+1 to Ctrl+8 | That tab; Ctrl+9 the last |
+| Alt+Left, Alt+Right | Back, forward (also the Back and Forward keys) |
+| Ctrl+R, F5 | Reload; with Shift, or Ctrl+F5, from the network |
+| Ctrl+L, Ctrl+K, Ctrl+E, Alt+D, F6 | Go to the address field |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |

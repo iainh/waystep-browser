@@ -13,9 +13,11 @@
 //!
 //!   waystep-browser [URL...]
 //!
-//! Ctrl+T opens a tab, Ctrl+W closes one, Ctrl+Tab and Ctrl+Page Down go
-//! to the next and Ctrl+Shift+Tab and Ctrl+Page Up to the one before.
-//! Ctrl+L goes to the address field, Ctrl+D bookmarks the page (the
+//! Ctrl+T opens a tab, Ctrl+W closes one, Ctrl+Shift+T opens it again,
+//! Ctrl+Tab and Ctrl+Page Down go to the next, Ctrl+Shift+Tab and
+//! Ctrl+Page Up to the one before, and Ctrl+1 to Ctrl+9 to one by its
+//! place. Alt+Left and Alt+Right go back and forward, Ctrl+R and F5
+//! reload. Ctrl+L goes to the address field, Ctrl+D bookmarks the page (the
 //! Bookmarks menu lists them, src/bookmarks.zig), Ctrl+F finds in it, Ctrl+=,
 //! Ctrl+- and Ctrl+0 zoom, and Ctrl+Q or closing the window quits.
 
@@ -49,6 +51,8 @@ const address_id = Id.of("address", 0);
 /// it, the web view.
 const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true };
 const max_completions = 8;
+/// How many closed tabs Ctrl+Shift+T can open again.
+const max_closed = 20;
 /// The Bookmarks menu's Edit This Bookmark entry.
 const edit_page = std.math.maxInt(usize);
 /// The entries of a bookmark's menu on the bookmarks toolbar.
@@ -170,6 +174,8 @@ const App = struct {
     platform: Platform = undefined,
     tabs: std.ArrayList(*Tab) = .empty,
     current: usize = 0,
+    /// The addresses of the tabs closed, the last at the end.
+    closed: std.ArrayList([]u8) = .empty,
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
@@ -274,6 +280,11 @@ const App = struct {
     fn closeTab(app: *App, i: usize) void {
         app.menus.close();
         const t = app.tabs.orderedRemove(i);
+        // Kept for Ctrl+Shift+T, the oldest forgotten past the last few.
+        if (t.uri().len > 0) if (gpa.dupe(u8, t.uri())) |s| {
+            if (app.closed.items.len == max_closed) gpa.free(app.closed.orderedRemove(0));
+            app.closed.append(gpa, s) catch gpa.free(s);
+        } else |_| {};
         _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         _ = c.g_signal_handlers_disconnect_matched(c.webkit_web_view_get_find_controller(t.web_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         if (t.dialog) |d| d.finish(false);
@@ -284,6 +295,16 @@ const App = struct {
         if (app.tabs.items.len == 0) return app.disp.quit();
         if (i < app.current or app.current >= app.tabs.items.len) app.current -|= 1;
         app.select(app.current);
+    }
+
+    /// Ctrl+Shift+T: opens the tab closed last again, at the end.
+    fn reopenTab(app: *App) void {
+        const s = app.closed.pop() orelse return;
+        defer gpa.free(s);
+        const z = gpa.dupeSentinel(u8, s, 0) catch return;
+        defer gpa.free(z);
+        const t = app.newTab(z, null) catch return;
+        app.select(app.indexOf(t).?);
     }
 
     /// The tab `step` tabs on, round the ends.
@@ -765,6 +786,29 @@ const App = struct {
         app.win.redraw();
     }
 
+    /// Ctrl+L and the like: the address field has the keyboard, its text
+    /// chosen to type over.
+    fn focusAddress(app: *App) void {
+        app.ui.focus = address_id;
+        app.address.select(0, app.address.text.items.len);
+        app.platform.focus(false);
+        app.win.redraw();
+    }
+
+    fn goBack(app: *App) void {
+        c.webkit_web_view_go_back(app.tab().web_view);
+    }
+
+    fn goForward(app: *App) void {
+        c.webkit_web_view_go_forward(app.tab().web_view);
+    }
+
+    /// Reloads the page shown, from the network when `fresh`.
+    fn reload(app: *App, fresh: bool) void {
+        const wv = app.tab().web_view;
+        if (fresh) c.webkit_web_view_reload_bypass_cache(wv) else c.webkit_web_view_reload(wv);
+    }
+
     /// Zooms the page shown a step in or out, or back to 100%.
     fn zoom(app: *App, how: enum { in, out, reset }) void {
         const wv = app.tab().web_view;
@@ -860,15 +904,32 @@ const App = struct {
         if (u.menu == null or ev == .focus) switch (ev) {
             .key => |k| {
                 if (k.sym == c.XKB_KEY_F3) return app.findStep(k.mods.shift);
+                if (!k.mods.alt) switch (k.sym) {
+                    c.XKB_KEY_F5 => return app.reload(k.mods.ctrl or k.mods.shift),
+                    c.XKB_KEY_F6 => return app.focusAddress(),
+                    c.XKB_KEY_XF86Back => return app.goBack(),
+                    c.XKB_KEY_XF86Forward => return app.goForward(),
+                    c.XKB_KEY_XF86Reload => return app.reload(false),
+                    else => {},
+                };
+                if (k.mods.alt and !k.mods.ctrl) switch (k.sym) {
+                    c.XKB_KEY_Left, c.XKB_KEY_KP_Left => return app.goBack(),
+                    c.XKB_KEY_Right, c.XKB_KEY_KP_Right => return app.goForward(),
+                    c.XKB_KEY_d => return app.focusAddress(),
+                    else => {},
+                };
                 if (k.mods.ctrl and !k.mods.alt) switch (k.sym) {
                     c.XKB_KEY_q => return app.disp.quit(),
-                    c.XKB_KEY_l => {
-                        u.focus = address_id;
-                        app.address.select(0, app.address.text.items.len);
-                        app.platform.focus(false);
-                        app.win.redraw();
+                    c.XKB_KEY_l, c.XKB_KEY_k, c.XKB_KEY_e => return app.focusAddress(),
+                    c.XKB_KEY_r => return app.reload(false),
+                    c.XKB_KEY_R => return app.reload(true),
+                    c.XKB_KEY_T => return app.reopenTab(),
+                    c.XKB_KEY_1...c.XKB_KEY_8 => {
+                        const i: usize = k.sym - c.XKB_KEY_1;
+                        if (i < app.tabs.items.len) app.select(i);
                         return;
                     },
+                    c.XKB_KEY_9 => return app.select(app.tabs.items.len - 1),
                     c.XKB_KEY_t => return app.openBlank(),
                     c.XKB_KEY_f => return app.openFind(),
                     c.XKB_KEY_d => return app.toggleBookmark(),
