@@ -196,6 +196,11 @@ const App = struct {
     editor: ?bookmark_editor.Editor = null,
     /// The link a page's context menu was opened on, for Bookmark Link.
     context_link: ?struct { uri: []u8, title: []u8 } = null,
+    /// A private window: pages keep their cookies and storage in memory,
+    /// and nothing it visits or downloads is written down.
+    private: bool = false,
+    /// The network session its pages use.
+    net: *c.WebKitNetworkSession = undefined,
     /// The downloads page shows over the page.
     downloads_page: bool = false,
     /// The bookmark being dragged along the bookmarks toolbar.
@@ -238,7 +243,7 @@ const App = struct {
             // It shares its display with the related view.
             c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, @as(?*const u8, null))
         else
-            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, @as(?*const u8, null)) orelse return error.NoWebView));
+            c.g_object_new(c.webkit_web_view_get_type(), "display", app.platform.display, "network-session", app.net, @as(?*const u8, null)) orelse return error.NoWebView));
         errdefer c.g_object_unref(wv);
         const t = try gpa.create(Tab);
         errdefer gpa.destroy(t);
@@ -336,7 +341,23 @@ const App = struct {
     }
 
     fn updateTitle(app: *App) void {
-        app.win.setTitle(app.tab().title());
+        if (!app.private) return app.win.setTitle(app.tab().title());
+        var buf: [512]u8 = undefined;
+        const t = app.tab().title();
+        app.win.setTitle(std.fmt.bufPrint(&buf, "{s} (Private)", .{t[0..@min(t.len, 480)]}) catch t);
+    }
+
+    /// Ctrl+Shift+N: a private window, in a browser of its own, so it
+    /// shares nothing with this one.
+    fn openPrivate(_: *App) void {
+        var argv = [_:null]?[*:0]const u8{ "/proc/self/exe", "--private" };
+        var err: ?*c.GError = null;
+        if (c.g_spawn_async(null, @ptrCast(&argv), null, c.G_SPAWN_DEFAULT, null, null, null, &err) == 0) {
+            if (err) |e| {
+                std.log.err("opening a private window: {s}", .{std.mem.span(e.message)});
+                c.g_error_free(e);
+            }
+        }
     }
 
     // ---- the address field ----
@@ -1069,6 +1090,7 @@ const App = struct {
                     c.XKB_KEY_r => return app.reload(false),
                     c.XKB_KEY_R => return app.reload(true),
                     c.XKB_KEY_T => return app.reopenTab(),
+                    c.XKB_KEY_N => return app.openPrivate(),
                     c.XKB_KEY_1...c.XKB_KEY_8 => {
                         const i: usize = k.sym - c.XKB_KEY_1;
                         if (i < app.tabs.items.len) app.select(i);
@@ -1572,7 +1594,14 @@ fn dataPath(env: *const std.process.Environ.Map, name: []const u8) ?[:0]u8 {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const all_args = try init.minimal.args.toSlice(init.arena.allocator());
+    // --private, anywhere, makes a private window; the rest are addresses.
+    var private = false;
+    var addr_buf: std.ArrayList([:0]const u8) = .empty;
+    for (all_args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--private")) private = true else try addr_buf.append(init.arena.allocator(), a);
+    }
+    const addrs = addr_buf.items;
 
     const app = try gpa.create(App);
     const home = init.environ_map.get("HOME");
@@ -1587,6 +1616,7 @@ pub fn main(init: std.process.Init) !void {
         .lib = lib,
         .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
         .history = History.load(gpa, dataPath(init.environ_map, "history")),
+        .private = private,
         .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
         // 16 pixels at the toolkit's 12-pixel font, larger with it.
         .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(16, u.theme.metrics.button_height - 8))),
@@ -1594,6 +1624,8 @@ pub fn main(init: std.process.Init) !void {
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
         .menus = undefined,
     };
+    // A private window completes from the history but adds nothing to it.
+    if (private) app.history.path = null;
     app.disp = try client.Display.connect();
     app.menus = .init(app.disp, &app.ui.theme);
     app.win = try app.disp.window(.{
@@ -1604,13 +1636,17 @@ pub fn main(init: std.process.Init) !void {
         .input = App.input,
         .precise = App.precise,
         .close = App.onWindowClose,
-    }, "Web Browser", "waystep-browser", 1024, 768);
+    }, if (private) "Private Browsing" else "Web Browser", "waystep-browser", 1024, 768);
     app.win.setMinSize(320, 240);
-    app.downloads = .{ .win = app.win, .path = dataPath(init.environ_map, "downloads") };
+    // A private window's downloads still go to the download directory,
+    // but its downloads page lists only this window's.
+    app.downloads = .{ .win = app.win, .path = if (private) null else dataPath(init.environ_map, "downloads") };
     app.downloads.load();
-    connect(c.webkit_network_session_get_default(), "download-started", &App.onDownloadStarted, app);
-    // Pages' icons are kept, so the tabs and bookmarks can show them.
-    const dm = c.webkit_network_session_get_website_data_manager(c.webkit_network_session_get_default());
+    app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
+    connect(app.net, "download-started", &App.onDownloadStarted, app);
+    // Pages' icons are kept, so the tabs and bookmarks can show them; in
+    // a private window, only in memory.
+    const dm = c.webkit_network_session_get_website_data_manager(app.net);
     c.webkit_website_data_manager_set_favicons_enabled(dm, 1);
     app.favicons = .{
         .db = c.webkit_website_data_manager_get_favicon_database(dm) orelse return error.NoFaviconDatabase,
@@ -1622,15 +1658,15 @@ pub fn main(init: std.process.Init) !void {
     try app.platform.init(app.disp, app.win);
 
     // A tab for each address given, else a blank one to type in.
-    for (args[1..]) |a| {
+    for (addrs) |a| {
         const uri = try url.fromEntry(gpa, a, home) orelse continue;
         defer gpa.free(uri);
         _ = try app.newTab(uri, null);
     }
     // Without addresses, the tabs open when it last quit.
-    const session_path = dataPath(init.environ_map, "session");
+    const session_path = if (private) null else dataPath(init.environ_map, "session");
     var shown: usize = 0;
-    if (args.len == 1) if (session_path) |p| if (session.load(gpa, p)) |s| {
+    if (addrs.len == 0) if (session_path) |p| if (session.load(gpa, p)) |s| {
         defer s.deinit(gpa);
         for (s.uris) |su| _ = try app.newTab(su, null);
         shown = s.current;

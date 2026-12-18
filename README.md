@@ -19,6 +19,11 @@ browser last quit come back, the one shown in front, or a blank tab
 waits for an address. They are kept in
 `$XDG_DATA_HOME/waystep-browser/session`.
 
+`waystep-browser --private`, or Ctrl+Shift+N, opens a private window:
+a browser of its own whose pages keep cookies and storage in memory
+only, and which adds nothing to the history, the session or the
+downloads list. Its title says Private. Bookmarks made in it are kept.
+
 The address field takes a URL, a host name such as `example.org`, a
 file path, or words to search for with DuckDuckGo. As you type, it
 lists the pages you visited that match; Down and Up choose one, and
@@ -33,6 +38,7 @@ The pages visited are kept in
 | Ctrl+T | Open a tab |
 | Ctrl+W | Close the tab |
 | Ctrl+Shift+T | Open the tab closed last again |
+| Ctrl+Shift+N | Open a private window |
 | Ctrl+Tab, Ctrl+Page Down | Next tab |
 | Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
 | Ctrl+1 to Ctrl+8 | That tab; Ctrl+9 the last |
