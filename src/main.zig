@@ -43,6 +43,7 @@ const Bookmarks = @import("bookmarks.zig").Bookmarks;
 const crash_page = @import("crash_page.zig");
 const icons = @import("icons.zig");
 const bookmark_editor = @import("bookmark_editor.zig");
+const Favicons = @import("favicons.zig").Favicons;
 
 const gpa = std.heap.c_allocator;
 
@@ -182,6 +183,8 @@ const App = struct {
     history: History,
     bookmarks: Bookmarks,
     icons: icons.Icons,
+    /// The pages' icons, for the tabs and the bookmarks.
+    favicons: Favicons = undefined,
     /// The dialog editing a bookmark, over the page.
     editor: ?bookmark_editor.Editor = null,
     /// The bookmark being dragged along the bookmarks toolbar.
@@ -232,6 +235,7 @@ const App = struct {
         if (at <= app.current and app.tabs.items.len > 1) app.current += 1;
         connect(wv, "notify::uri", &onUri, t);
         connect(wv, "notify::title", &onTitle, t);
+        connect(wv, "notify::page-icons", &onPageIcons, t);
         connect(wv, "load-changed", &onLoadChanged, t);
         connect(wv, "create", &onCreate, t);
         connect(wv, "ready-to-show", &onReadyToShow, t);
@@ -497,8 +501,14 @@ const App = struct {
     /// theme draws it. A button wider than it is high shows `label` after
     /// the icon (see `labelledWidth`). Returns true when it is clicked.
     fn iconButton(app: *App, id: Id, r: Rect, icon: icons.Name, label: []const u8, enabled: bool) bool {
+        return app.imageButton(id, r, app.icons.get(icon, enabled), label, enabled);
+    }
+
+    /// A button showing `img`, as `iconButton` does, or `label` alone
+    /// when there is none.
+    fn imageButton(app: *App, id: Id, r: Rect, image: ?*toolkit.raster.Image, label: []const u8, enabled: bool) bool {
         const u = &app.ui;
-        const img = app.icons.get(icon, enabled) orelse return u.button(id, r, label, .{ .enabled = enabled });
+        const img = image orelse return u.button(id, r, label, .{ .enabled = enabled });
         const clicked = u.button(id, r, "", .{ .enabled = enabled });
         const n: i32 = @intCast(app.icons.px);
         // Pushed in a pixel while pressed, as the face is.
@@ -661,7 +671,7 @@ const App = struct {
             if (i == rects.len) break;
             var buf: [256]u8 = undefined;
             const s = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 160, &buf);
-            const bw = u.buttonWidth(s, 24);
+            const bw = if (app.favicons.get(b.uri) != null) app.labelledWidth(s) else u.buttonWidth(s, 24);
             // The last needs no room for » after it.
             const room = r.x + r.w - x - (if (i + 1 < list.len) more_w + 4 else 0);
             if (bw > room) break;
@@ -716,7 +726,7 @@ const App = struct {
             }
             // While dragged, the button is not pressed: it is not let go
             // on itself.
-            if (u.button(Id.of("bookmark", i), br, s, .{}) and app.bar_drag == null) app.openBookmark(i);
+            if (app.imageButton(Id.of("bookmark", i), br, app.favicons.get(b.uri), s, true) and app.bar_drag == null) app.openBookmark(i);
         }
         if (shown < list.len) {
             const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
@@ -1098,6 +1108,17 @@ const App = struct {
         app.address.setText(gpa, t.uri()) catch {};
     }
 
+    /// The page's icons came, or changed: its tab and bookmark show them.
+    fn onPageIcons(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        const u = c.webkit_web_view_get_uri(wv) orelse return;
+        t.app.favicons.set(std.mem.span(u), c.webkit_web_view_get_page_icons(wv));
+    }
+
+    fn onFaviconsChanged(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.win.redraw();
+    }
+
     fn onTitle(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
         const app = t.app;
         const u = c.webkit_web_view_get_uri(wv);
@@ -1431,6 +1452,15 @@ pub fn main(init: std.process.Init) !void {
     app.win.setMinSize(320, 240);
     app.downloads = .{ .win = app.win };
     connect(c.webkit_network_session_get_default(), "download-started", &App.onDownloadStarted, app);
+    // Pages' icons are kept, so the tabs and bookmarks can show them.
+    const dm = c.webkit_network_session_get_website_data_manager(c.webkit_network_session_get_default());
+    c.webkit_website_data_manager_set_favicons_enabled(dm, 1);
+    app.favicons = .{
+        .db = c.webkit_website_data_manager_get_favicon_database(dm) orelse return error.NoFaviconDatabase,
+        .px = 2 * app.icons.px,
+        .changed = App.onFaviconsChanged,
+        .ctx = app,
+    };
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
 
@@ -1457,4 +1487,5 @@ test {
     _ = @import("bookmarks.zig");
     _ = @import("bookmark_editor.zig");
     _ = @import("crash_page.zig");
+    _ = @import("favicons.zig");
 }
