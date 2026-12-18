@@ -59,6 +59,8 @@ const max_closed = 20;
 const max_history_menu = 15;
 /// The Bookmarks menu's Edit This Bookmark entry.
 const edit_page = std.math.maxInt(usize);
+/// The History menu's Downloads entry.
+const show_downloads = std.math.maxInt(usize) - 1;
 /// The entries of a bookmark's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete };
 const find_id = Id.of("find", 0);
@@ -194,6 +196,8 @@ const App = struct {
     editor: ?bookmark_editor.Editor = null,
     /// The link a page's context menu was opened on, for Bookmark Link.
     context_link: ?struct { uri: []u8, title: []u8 } = null,
+    /// The downloads page shows over the page.
+    downloads_page: bool = false,
     /// The bookmark being dragged along the bookmarks toolbar.
     bar_drag: ?usize = null,
     completion: Completion = .{},
@@ -273,6 +277,7 @@ const App = struct {
 
     /// Shows tab `i`.
     fn select(app: *App, i: usize) void {
+        app.downloads_page = false;
         app.current = i;
         const t = app.tab();
         app.menus.close();
@@ -343,6 +348,7 @@ const App = struct {
     }
 
     fn loadUri(app: *App, uri: [:0]const u8) void {
+        app.closeDownloads();
         c.webkit_web_view_load_uri(app.tab().web_view, uri.ptr);
         app.address.setText(gpa, uri) catch {};
         app.closeCompletion();
@@ -382,7 +388,7 @@ const App = struct {
     /// Whether the page shown is kept from input: by its own dialog or
     /// crash, or by the bookmark editor over it.
     fn pageBlocked(app: *const App) bool {
-        return app.editor != null or app.tab().blocked();
+        return app.editor != null or app.downloads_page or app.tab().blocked();
     }
 
     // ---- laying out ----
@@ -489,6 +495,16 @@ const App = struct {
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
+        if (app.downloads_page) {
+            // Over the page, as the crash page is, and over its dialogs.
+            const r = app.platform.rect;
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            if (app.downloads.page(u, r)) app.closeDownloads();
+            return;
+        }
         if (app.tab().crashed) |k| {
             // Over the page, which is flushed first as under a dialog.
             const r = app.platform.rect;
@@ -670,7 +686,7 @@ const App = struct {
         const a = app.menus.alloc();
         var idx: [max_history_menu]usize = undefined;
         const list = app.history.recent(&idx);
-        const items = a.alloc(menu.Item, @max(list.len, 1) + 2) catch return;
+        const items = a.alloc(menu.Item, @max(list.len, 1) + 4) catch return;
         if (list.len == 0) items[0] = .{ .label = "No pages visited", .enabled = false };
         const f = app.ui.theme.fonts.normal;
         for (list, 0..) |i, k| {
@@ -678,8 +694,10 @@ const App = struct {
             const buf = a.create([256]u8) catch return;
             items[k] = .{ .label = ui.fit(f, if (e.title.len > 0) e.title else e.uri, 360, buf), .id = 1 + i };
         }
+        items[items.len - 4] = .{ .separator = true };
+        items[items.len - 3] = .{ .label = "Clear History", .id = 0, .enabled = list.len > 0 };
         items[items.len - 2] = .{ .separator = true };
-        items[items.len - 1] = .{ .label = "Clear History", .id = 0, .enabled = list.len > 0 };
+        items[items.len - 1] = .{ .label = "Downloads", .id = show_downloads };
         app.menu_for = .history;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
     }
@@ -895,6 +913,24 @@ const App = struct {
         app.win.redraw();
     }
 
+    /// Ctrl+Shift+Y: the downloads page, over the page shown.
+    fn showDownloads(app: *App) void {
+        app.downloads_page = true;
+        app.menus.close();
+        app.closeCompletion();
+        _ = app.platform.input(.leave);
+        app.ui.focus = null;
+        app.platform.focus(false);
+        app.win.redraw();
+    }
+
+    fn closeDownloads(app: *App) void {
+        if (!app.downloads_page) return;
+        app.downloads_page = false;
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
     /// Ctrl+L and the like: the address field has the keyboard, its text
     /// chosen to type over.
     fn focusAddress(app: *App) void {
@@ -1043,6 +1079,7 @@ const App = struct {
                     c.XKB_KEY_f => return app.openFind(),
                     c.XKB_KEY_d => return app.toggleBookmark(),
                     c.XKB_KEY_h => return app.openHistory(),
+                    c.XKB_KEY_j, c.XKB_KEY_Y => return app.showDownloads(),
                     c.XKB_KEY_g, c.XKB_KEY_G => return app.findStep(k.mods.shift),
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
                     c.XKB_KEY_minus, c.XKB_KEY_KP_Subtract => return app.zoom(.out),
@@ -1377,6 +1414,7 @@ const App = struct {
                 app.openBookmark(i - 1);
             },
             .history => if (chosen) |i| {
+                if (i == show_downloads) return app.showDownloads();
                 if (i == 0) {
                     // The completions point into the history.
                     app.completion.open = false;
@@ -1568,7 +1606,8 @@ pub fn main(init: std.process.Init) !void {
         .close = App.onWindowClose,
     }, "Web Browser", "waystep-browser", 1024, 768);
     app.win.setMinSize(320, 240);
-    app.downloads = .{ .win = app.win };
+    app.downloads = .{ .win = app.win, .path = dataPath(init.environ_map, "downloads") };
+    app.downloads.load();
     connect(c.webkit_network_session_get_default(), "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them.
     const dm = c.webkit_network_session_get_website_data_manager(c.webkit_network_session_get_default());

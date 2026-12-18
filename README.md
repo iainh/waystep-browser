@@ -41,6 +41,7 @@ The pages visited are kept in
 | Ctrl+L, Ctrl+K, Ctrl+E, Alt+D, F6 | Go to the address field |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+H | The History menu |
+| Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
@@ -95,6 +96,12 @@ the name the server suggests, numbered when a file of that name exists.
 A bar along the foot lists downloads with their progress. Click one
 that finished to open it; its close box cancels one still going, and
 otherwise takes it off the bar.
+
+Ctrl+J, Ctrl+Shift+Y or the History menu's Downloads entry shows the
+downloads page over the page: every download, newest first, with Open,
+Show in Folder and Remove (Cancel while it runs), and Clear List.
+Escape or Close goes back to the page. The list is kept in
+`$XDG_DATA_HOME/waystep-browser/downloads`.
 
 ## Building
 
