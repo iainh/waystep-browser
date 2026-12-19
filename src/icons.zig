@@ -2,7 +2,8 @@
 //! icon_theme finds them: the theme, the themes it inherits, Adwaita,
 //! then hicolor), loaded once each and kept. An SVG is drawn at twice
 //! the size asked for, so it stays sharp on outputs that scale; the
-//! window scales it down where they do not.
+//! window scales it down where they do not. A symbolic icon, which a
+//! theme draws in one placeholder colour, is drawn in the text's.
 
 const std = @import("std");
 const toolkit = @import("toolkit");
@@ -39,6 +40,8 @@ pub const Name = enum {
 pub const Icons = struct {
     lookup: icon_theme.Lookup,
     px: u32,
+    /// The colour symbolic icons are drawn in.
+    ink: toolkit.ui.Color,
     /// Each icon and a faded copy for a disabled button; null for one no
     /// theme has, or not loaded yet.
     loaded: [count]?[2]*raster.Image = @splat(null),
@@ -46,11 +49,11 @@ pub const Icons = struct {
 
     const count = @typeInfo(Name).@"enum".field_names.len;
 
-    /// Icons `px` logical pixels square.
-    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, px: u32) Icons {
+    /// Icons `px` logical pixels square, the symbolic ones in `ink`.
+    pub fn init(io: std.Io, env: *const std.process.Environ.Map, home: []const u8, px: u32, ink: toolkit.ui.Color) Icons {
         const theme = icon_theme.userTheme(gpa, io, env, home) catch null;
         defer if (theme) |t| gpa.free(t);
-        return .{ .lookup = .init(gpa, io, env, home, theme orelse "Adwaita", &.{"Adwaita"}), .px = px };
+        return .{ .lookup = .init(gpa, io, env, home, theme orelse "Adwaita", &.{"Adwaita"}), .px = px, .ink = ink };
     }
 
     /// Icon `n`, faded when not `enabled`; null when no theme draws it.
@@ -68,6 +71,7 @@ pub const Icons = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = ic.lookup.find(name, ic.px, &buf) orelse return null;
         const img = raster.loadImage(gpa, path, .{ .svg_size = 2 * ic.px }) catch return null;
+        if (std.mem.indexOf(u8, std.fs.path.basename(path), "-symbolic.") != null) recolour(img, ic.ink);
         const faded = fade(img) orelse {
             img.release();
             return null;
@@ -75,6 +79,14 @@ pub const Icons = struct {
         return .{ img, faded };
     }
 };
+
+/// Paints every pixel of `img` in `ink`, keeping how opaque it is.
+fn recolour(img: *raster.Image, ink: toolkit.ui.Color) void {
+    if (img.channels() != 4) return;
+    const px = img.pixels();
+    var i: usize = 0;
+    while (i + 4 <= px.len) : (i += 4) px[i..][0..3].* = .{ ink.r, ink.g, ink.b };
+}
 
 /// A copy of `img` at 40% opacity.
 fn fade(img: *raster.Image) ?*raster.Image {

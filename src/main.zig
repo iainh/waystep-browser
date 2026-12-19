@@ -2573,9 +2573,9 @@ pub fn main(init: std.process.Init) !void {
         .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
         // The toolbar's: 20 pixels at the toolkit's 12-pixel font, larger
         // with it.
-        .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(20, bar_h - 12))),
+        .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(20, bar_h - 12)), u.theme.palette.black),
         // 24 pixels at the 12-pixel font.
-        .section_icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(24, u.theme.metrics.button_height))),
+        .section_icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(24, u.theme.metrics.button_height)), u.theme.palette.black),
         .home = home,
         .settings = settings.Settings.load(gpa, dataPath(init.environ_map, "settings")),
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
