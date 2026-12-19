@@ -131,7 +131,7 @@ Tier 2, what 1Password asks for beyond the core:
 - `privacy`: settings objects (`services.passwordSavingEnabled` and others the add-on touches) whose `get` and `set` resolve sensibly and change nothing.
 - `management`: `getSelf` and `getAll` describing installed add-ons.
 - `clipboardWrite`: allow extension views to write the clipboard (`javascript-can-access-clipboard` on their settings).
-- `webRequest` and `declarativeNetRequest`: accept listeners and rules without acting on them, log that they are not supported, and find out in testing whether 1Password works without them. Real request blocking is out of scope for now.
+- `webRequest` and `declarativeNetRequest`: accept listeners and rules without acting on them, give `webRequest` Firefox's enum objects (`ResourceType`, `OnBeforeRequestOptions` and the like, keyed by each value upper-cased) since add-ons test them to tell browsers apart, log that they are not supported, and find out in testing whether 1Password works without them. Real request blocking is out of scope for now.
 
 ### The Add-ons page
 

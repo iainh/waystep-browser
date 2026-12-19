@@ -699,7 +699,20 @@ if (isPage) {
         });
     }
     if (perms.has("webRequest")) {
-        api.webRequest = { handlerBehaviorChanged: fn("webRequest.handlerBehaviorChanged"), filterResponseData: unsupported("webRequest.filterResponseData"), getSecurityInfo: unsupported("webRequest.getSecurityInfo") };
+        api.webRequest = { handlerBehaviorChanged: fn("webRequest.handlerBehaviorChanged"), filterResponseData: unsupported("webRequest.filterResponseData"), getSecurityInfo: unsupported("webRequest.getSecurityInfo"), MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20 };
+        // Firefox's enums, keyed as it keys them: each value upper-cased.
+        const enums = {
+            ResourceType: ["main_frame", "sub_frame", "stylesheet", "script", "image", "object", "xmlhttprequest", "xslt", "ping", "beacon", "xml_dtd", "font", "media", "websocket", "csp_report", "imageset", "web_manifest", "speculative", "json", "other"],
+            OnBeforeRequestOptions: ["blocking", "requestBody"],
+            OnBeforeSendHeadersOptions: ["requestHeaders", "blocking"],
+            OnSendHeadersOptions: ["requestHeaders"],
+            OnHeadersReceivedOptions: ["blocking", "responseHeaders"],
+            OnAuthRequiredOptions: ["responseHeaders", "blocking", "asyncBlocking"],
+            OnResponseStartedOptions: ["responseHeaders"],
+            OnBeforeRedirectOptions: ["responseHeaders"],
+            OnCompletedOptions: ["responseHeaders"],
+        };
+        for (const [name, values] of Object.entries(enums)) api.webRequest[name] = Object.fromEntries(values.map(v => [v.toUpperCase(), v]));
         for (const e of ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred"]) api.webRequest[e] = ev("webRequest." + e, true);
     }
     if (perms.has("declarativeNetRequest") || perms.has("declarativeNetRequestWithHostAccess")) {
