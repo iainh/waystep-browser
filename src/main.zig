@@ -680,11 +680,7 @@ pub const App = struct {
         {
             const r: Rect = .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh };
             app.app_menu_rect = r;
-            if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
-                u.event = .none;
-                app.openAppMenu(null);
-            }
-            _ = app.iconButton(Id.of("app-menu", 0), r, .@"open-menu", "≡", true);
+            if (app.imageButton(Id.of("app-menu", 0), r, app.icons.get(.@"open-menu", true), "≡", .{ .menu = true })) app.openAppMenu(null);
         }
         const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = bh };
         app.address_rect = field;
@@ -836,18 +832,20 @@ pub const App = struct {
     /// theme draws it. A button wider than it is high shows `label` after
     /// the icon (see `labelledWidth`). Returns true when it is clicked.
     fn iconButton(app: *App, id: Id, r: Rect, icon: icons.Name, label: []const u8, enabled: bool) bool {
-        return app.imageButton(id, r, app.icons.get(icon, enabled), label, enabled);
+        return app.imageButton(id, r, app.icons.get(icon, enabled), label, .{ .enabled = enabled });
     }
 
     /// A button showing `img`, as `iconButton` does, or `label` alone
     /// when there is none.
-    fn imageButton(app: *App, id: Id, r: Rect, image: ?*toolkit.raster.Image, label: []const u8, enabled: bool) bool {
+    fn imageButton(app: *App, id: Id, r: Rect, image: ?*toolkit.raster.Image, label: []const u8, o: ui.Context.ButtonOptions) bool {
         const u = &app.ui;
-        const img = image orelse return u.button(id, r, label, .{ .enabled = enabled });
-        const clicked = u.button(id, r, "", .{ .enabled = enabled });
+        const enabled = o.enabled;
+        const img = image orelse return u.button(id, r, label, o);
+        const clicked = u.button(id, r, "", o);
         const n: i32 = @intCast(app.icons.px);
-        // Pushed in a pixel while pressed, as the face is.
-        const d: i32 = @intFromBool(u.active == id and r.contains(u.pointer));
+        // Pushed in a pixel while pressed, or while its menu is open, as
+        // the face is.
+        const d: i32 = @intFromBool(u.pushed(id, r));
         const iy = r.y + @divTrunc(r.h - n, 2) + d;
         if (r.w <= r.h) {
             u.image(img, .{ .x = r.x + @divTrunc(r.w - n, 2) + d, .y = iy, .w = n, .h = n });
@@ -889,7 +887,7 @@ pub const App = struct {
             u.changed = true;
         }
         if (!u.painting()) return clicked;
-        const pressed = u.active == id and r.contains(u.pointer);
+        const pressed = u.pushed(id, r);
         if (pressed) {
             ui.look.buttonFace(u.canvas(), pal, r, .pushed);
         } else if (hovered) {
@@ -1179,6 +1177,7 @@ pub const App = struct {
             const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
             if (u.event == .press and u.event.press.button == c.BTN_LEFT and mr.contains(u.pointer)) {
                 u.event = .none;
+                u.menu_button = Id.of("bookmarks-more", 0);
                 app.openBookmarkList(mr, shown);
             }
             _ = app.flatButton(Id.of("bookmarks-more", 0), mr, null, "»");
@@ -1443,7 +1442,7 @@ pub const App = struct {
                 u.event = .none;
                 continue;
             }
-            if (app.imageButton(Id.of("addon-action", i), r, a.action.icon, short, a.action.enabled)) addons.actionClicked(e, a);
+            if (app.imageButton(Id.of("addon-action", i), r, a.action.icon, short, .{ .enabled = a.action.enabled })) addons.actionClicked(e, a);
             if (a.action.badge.len > 0 and u.painting()) {
                 const f = u.theme.fonts.normal;
                 var buf: [256]u8 = undefined;
