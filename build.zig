@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
     // default for web pages.
     const datadir = b.option([]const u8, "datadir", "Data directory, relative to the prefix (default: share)") orelse "share";
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("data/waystep-browser.desktop"), .{ .custom = datadir }, "applications/waystep-browser.desktop").step);
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = b.path("data/icons"), .install_dir = .{ .custom = datadir }, .install_subdir = "icons" }).step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addPassthruArgs();

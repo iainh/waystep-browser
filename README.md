@@ -232,7 +232,9 @@ zig build -Doptimize=ReleaseSafe --prefix /usr/local install
 ```
 
 This installs `waystep-browser.desktop` in `share/applications` too
-(`-Ddatadir` changes `share`), so menus list the browser. To make it
+(`-Ddatadir` changes `share`), so menus list the browser, and its
+icon, drawn in the style of WayStep's own icons, in `share/icons/hicolor`
+at 64, 128 and 256 pixels. To make it
 the browser that `waystep-default browser` and links in other programs
 open:
 
@@ -256,4 +258,5 @@ memory.
 
 ## Licence
 
-GNU General Public License, version 2 or later. See `COPYING`.
+GNU General Public License, version 2 or later, icon included. See
+`COPYING`.
