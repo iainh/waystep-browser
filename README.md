@@ -171,6 +171,30 @@ but changes none. They are kept in
 `$XDG_DATA_HOME/waystep-browser/settings`, and a change saved by one
 browser running reaches the others, private windows too, at once.
 
+## Blocking ads and trackers
+
+The browser blocks ads and trackers itself, without an add-on. It reads
+the same lists uBlock Origin uses (EasyList, EasyPrivacy, Peter Lowe's
+list, and uBlock's own filters, privacy, badware and unbreak lists),
+fetches each one when it is missing or four days old (looking 20
+seconds after the browser starts and every six hours after), and turns
+them into WebKit content rules. Turning the rules into WebKit's form
+takes a few seconds on a background thread after a list changes;
+later starts load the result kept from last time. Requests the lists
+name are stopped before they are sent, and the page elements they name
+are hidden. Filters WebKit's rules cannot express are left out: those
+that run scripts in the page, change or redirect requests, or pick
+elements by their text or other procedural tests.
+
+The shield before the bookmark star shows whether blocking is on for
+the site in the tab. A click turns it off for that site, or back on,
+and reloads the page. Privacy in Settings turns blocking off
+everywhere with Block ads and trackers. The lists, their compiled form
+and the sites allowed are kept in
+`$XDG_DATA_HOME/waystep-browser/filter-lists`. Private windows block
+with the lists already there but fetch none, and a site allowed in
+one is allowed only until the window closes.
+
 ## Add-ons
 
 The browser runs Firefox add-ons (WebExtensions), Manifest V2 and the

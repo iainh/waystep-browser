@@ -21,6 +21,9 @@ pub const Name = enum {
     @"non-starred",
     @"go-home",
     @"open-menu",
+    // The blocker's switch: on and off for the site.
+    @"security-high",
+    @"security-low",
     // The Settings window's sections.
     @"preferences-system",
     @"system-search",

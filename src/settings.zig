@@ -2,7 +2,8 @@
 //! level pages open at and whether it zooms text alone, whether pages
 //! run JavaScript, whether the tabs from last time come back, the
 //! download folder, whether add-ons update by themselves, and whether
-//! requests ask sites not to track (DNT and Sec-GPC), kept in
+//! requests ask sites not to track (DNT and Sec-GPC) and whether ads
+//! and trackers are blocked, kept in
 //! the data directory as "key=value" lines; and the sections of the
 //! Settings window that change them.
 
@@ -70,6 +71,8 @@ pub const Settings = struct {
     /// Whether every request asks sites not to track the user or sell
     /// their data (DNT and Sec-GPC), and pages are told so too.
     privacy_signals: bool = false,
+    /// Whether ads and trackers are blocked (src/blocker.zig).
+    block_ads: bool = true,
     path: ?[:0]const u8 = null,
 
     pub fn load(gpa: Allocator, path: ?[:0]const u8) Settings {
@@ -99,7 +102,7 @@ pub const Settings = struct {
         if (std.mem.eql(u8, n.home_page, s.home_page) and n.engine == s.engine and n.zoom == s.zoom and
             n.restore == s.restore and n.zoom_text_only == s.zoom_text_only and n.javascript == s.javascript and
             std.mem.eql(u8, n.download_dir, s.download_dir) and n.update_addons == s.update_addons and
-            n.privacy_signals == s.privacy_signals)
+            n.privacy_signals == s.privacy_signals and n.block_ads == s.block_ads)
         {
             n.deinit();
             return false;
@@ -133,6 +136,8 @@ pub const Settings = struct {
                 flag(v, &s.update_addons);
             } else if (std.mem.eql(u8, k, "privacy-signals")) {
                 flag(v, &s.privacy_signals);
+            } else if (std.mem.eql(u8, k, "block-ads")) {
+                flag(v, &s.block_ads);
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
                     s.engine = i;
@@ -170,7 +175,7 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
@@ -180,6 +185,7 @@ pub const Settings = struct {
             s.download_dir,
             yesNo(s.update_addons),
             yesNo(s.privacy_signals),
+            yesNo(s.block_ads),
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
@@ -324,6 +330,9 @@ pub const Page = struct {
                 u.text(f, x, y + ty, pal.black, "Tracking");
                 const tl = "Tell websites not to track me or sell my data";
                 if (u.checkBox(Id.of("settings-privacy-signals", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(tl), .h = bh }, tl, &s.privacy_signals)) out = .changed;
+                y += bh + 8;
+                const bl = "Block ads and trackers";
+                if (u.checkBox(Id.of("settings-block-ads", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(bl), .h = bh }, bl, &s.block_ads)) out = .changed;
                 y += bh + 14;
                 // At once, as its words say.
                 u.text(f, x, y + ty, pal.black, "Website data");
@@ -347,10 +356,10 @@ test "settings are read back, unknown keys and engines ignored" {
     try std.testing.expect(s.javascript and !s.zoom_text_only and s.update_addons and !s.privacy_signals);
     s.parse("javascript=no\nzoom-text-only=yes\njavascript=maybe\n");
     try std.testing.expect(!s.javascript and s.zoom_text_only);
-    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\nupdate-addons=no\nprivacy-signals=yes\n");
+    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\n");
     try std.testing.expectEqualStrings("https://a.org/", s.home_page);
     try std.testing.expectEqual(@as(f64, 1.33), s.zoomLevel());
-    try std.testing.expect(!s.restore and !s.update_addons and s.privacy_signals);
+    try std.testing.expect(!s.restore and !s.update_addons and s.privacy_signals and !s.block_ads);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
     try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
 }
@@ -358,19 +367,19 @@ test "settings are read back, unknown keys and engines ignored" {
 test "settings read again change only when a setting differs" {
     var s: Settings = .{ .gpa = std.testing.allocator };
     defer s.deinit();
-    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\n";
+    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\n";
     try std.testing.expect(s.replace(saved));
     // The same, read back after a save, changes nothing.
     try std.testing.expect(!s.replace(saved));
     // Any one setting another browser changed is taken.
-    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no" }) |line| {
+    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes" }) |line| {
         try std.testing.expect(s.replace(saved ++ line ++ "\n"));
         try std.testing.expect(s.replace(saved));
     }
     // Keys left out go back to their defaults, as on a fresh start.
     try std.testing.expect(s.replace("home=https://a.org/\n"));
     try std.testing.expectEqualStrings("https://a.org/", s.home_page);
-    try std.testing.expect(s.javascript and s.restore and s.update_addons and !s.privacy_signals);
+    try std.testing.expect(s.javascript and s.restore and s.update_addons and !s.privacy_signals and s.block_ads);
     try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
     try std.testing.expectEqualStrings("", s.download_dir);
 }

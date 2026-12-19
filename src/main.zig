@@ -56,6 +56,7 @@ const Favicons = @import("favicons.zig").Favicons;
 const session = @import("session.zig");
 const settings = @import("settings.zig");
 const addons = @import("addons.zig");
+const blocker_mod = @import("blocker.zig");
 const addons_page = @import("addons_page.zig");
 const addon_updates = @import("addon_updates.zig");
 const settings_window = @import("settings_window.zig");
@@ -304,6 +305,8 @@ pub const App = struct {
     dialog_rect: ?Rect = null,
     /// The add-ons, but in a private window.
     addons: ?*addons.Engine = null,
+    /// The blocker of ads and trackers.
+    blocker: ?*blocker_mod.Blocker = null,
     next_tab_id: i32 = 1,
     /// The id of the tab shown, for tabs.onActivated.
     shown_tab: i32 = 0,
@@ -332,6 +335,8 @@ pub const App = struct {
         const ucm = c.webkit_user_content_manager_new();
         defer c.g_object_unref(ucm);
         addPageScripts(ucm orelse return error.NoContentManager);
+        if (app.blocker) |b| b.attach(ucm.?);
+        errdefer if (app.blocker) |b| b.detach(ucm.?);
         const wv: *c.WebKitWebView = @ptrCast(@alignCast(if (related) |r|
             // It shares its display with the related view.
             c.g_object_new(c.webkit_web_view_get_type(), "related-view", r, "settings", app.web_settings, "user-content-manager", ucm, @as(?*const u8, null))
@@ -421,6 +426,7 @@ pub const App = struct {
         _ = c.g_signal_handlers_disconnect_matched(c.webkit_web_view_get_find_controller(t.web_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         if (t.dialog) |d| d.finish(false);
         if (app.addons) |e| addons.detachTab(e, t);
+        if (app.blocker) |b| b.detach(c.webkit_web_view_get_user_content_manager(t.web_view).?);
         t.recovered();
         t.page.destroy();
         c.g_object_unref(t.web_view);
@@ -568,8 +574,21 @@ pub const App = struct {
             if (u.button(Id.of("zoom", 0), .{ .x = x, .y = y, .w = bw, .h = bh }, s, .{})) app.zoom(.reset);
             x += bw + 4;
         }
+        // The blocker's switch for the site, before the star, when the
+        // page is a site's and blocking is on.
+        const shield_w: i32 = if (app.blocker) |b| blk: {
+            const site = blocker_mod.hostOf(app.tab().uri());
+            if (!b.enabled or site.len == 0) break :blk 0;
+            const on = !b.siteAllowed(site);
+            const r: Rect = .{ .x = area.x + area.w - 3 * bh - 4, .y = y, .w = bh, .h = bh };
+            if (app.iconButton(Id.of("blocker", 0), r, if (on) .@"security-high" else .@"security-low", if (on) "◆" else "◇", true)) {
+                _ = b.toggleSite(app.tab().uri());
+                c.webkit_web_view_reload(wv);
+            }
+            break :blk bh + 2;
+        } else 0;
         // The add-ons' buttons, between the address field and the star.
-        const actions_w = app.actionButtons(area.x + area.w - 2 * bh - 4, y);
+        const actions_w = shield_w + app.actionButtons(area.x + area.w - 2 * bh - 4 - shield_w, y);
         // The star after the address field, lit when the page is
         // bookmarked; a click bookmarks it or removes its bookmark.
         {
@@ -1237,6 +1256,7 @@ pub const App = struct {
     /// Puts the settings to use. Tabs at `old_zoom`, the level pages
     /// opened at before, go to the new one; those zoomed by hand stay.
     fn applySettings(app: *App, old_zoom: f64) void {
+        if (app.blocker) |b| b.setEnabled(app.settings.block_ads);
         if (@abs(app.settings.zoomLevel() - old_zoom) > 0.001) {
             for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old_zoom) < 0.001)
                 c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
@@ -1868,6 +1888,9 @@ pub const App = struct {
     fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
         const app = t.app;
         app.win.redraw();
+        // The rule lists follow the site, before the page asks for more.
+        if (event == c.WEBKIT_LOAD_STARTED or event == c.WEBKIT_LOAD_REDIRECTED) if (app.blocker) |b|
+            b.navigate(c.webkit_web_view_get_user_content_manager(wv).?, cText(c.webkit_web_view_get_uri(wv)));
         if (app.addons) |e| {
             const u = cText(c.webkit_web_view_get_uri(wv));
             switch (event) {
@@ -2424,6 +2447,17 @@ pub fn main(init: std.process.Init) !void {
     };
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
+    if (dataPath(init.environ_map, "filter-lists/x")) |p| {
+        defer gpa.free(p);
+        const dir = std.fs.path.dirname(p).?;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&buf, "{s}", .{dir}, 0)) |d| {
+            app.blocker = blocker_mod.Blocker.create(d, app.settings.block_ads, private) catch |err| blk: {
+                std.log.err("the blocker is off: {t}", .{err});
+                break :blk null;
+            };
+        } else |_| {}
+    }
     // Private windows run no add-ons.
     if (!private) {
         app.addons = addons.Engine.create(app, init.io, init.environ_map) catch |err| blk: {
@@ -2505,6 +2539,7 @@ test {
     _ = @import("addon_manifest.zig");
     _ = @import("dnr.zig");
     _ = @import("filters.zig");
+    _ = @import("blocker.zig");
     _ = @import("addon_storage.zig");
     _ = @import("addons.zig");
     _ = @import("addon_updates.zig");

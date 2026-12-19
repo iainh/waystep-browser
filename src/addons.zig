@@ -1362,6 +1362,7 @@ fn sync(e: *Engine, v: *View) void {
     c.webkit_user_content_manager_remove_all_style_sheets(v.ucm);
     c.webkit_user_content_manager_remove_all_filters(v.ucm);
     main.addPageScripts(v.ucm);
+    if (e.app.blocker) |b| b.fill(v.ucm);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     for (e.addons.items) |a| {
