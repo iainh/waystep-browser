@@ -27,6 +27,7 @@ const App = main.App;
 const Tab = main.Tab;
 const manifest_mod = @import("addon_manifest.zig");
 const Manifest = manifest_mod.Manifest;
+const ContentScript = manifest_mod.ContentScript;
 const Messages = manifest_mod.Messages;
 const Area = @import("addon_storage.zig").Area;
 const match_pattern = @import("match_pattern.zig");
@@ -133,6 +134,11 @@ pub const AddOn = struct {
     local: Area,
     sync: Area,
     session: Area,
+    /// The content scripts it registered (scripting.registerContentScripts)
+    /// by id, as RegisteredContentScript JSON with the defaults filled in:
+    /// those kept across sessions, saved, and those for this one only.
+    scripts: Area,
+    session_scripts: Area,
     background: ?*View = null,
     /// Its pages that its background page was asked to open.
     opening: std.ArrayList(Opening) = .empty,
@@ -426,6 +432,8 @@ pub const Engine = struct {
             .local = Area.load(gpa, e.storagePath(key, "local")),
             .sync = Area.load(gpa, e.storagePath(key, "sync")),
             .session = .{ .gpa = gpa },
+            .scripts = Area.load(gpa, e.storagePath(key, "scripts")),
+            .session_scripts = .{ .gpa = gpa },
         };
         // Moved into the add-on: the arena is its own from here.
         arena = std.heap.ArenaAllocator.init(gpa);
@@ -468,6 +476,8 @@ pub const Engine = struct {
         a.local.deinit();
         a.sync.deinit();
         a.session.deinit();
+        a.scripts.deinit();
+        a.session_scripts.deinit();
         gpa.free(a.action.title);
         gpa.free(a.action.popup);
         gpa.free(a.action.badge);
@@ -573,6 +583,9 @@ pub const Engine = struct {
         a.alarms.clearRetainingCapacity();
         for (a.menus.items) |*m| freeMenu(m);
         a.menus.clearRetainingCapacity();
+        // Scripts registered for this session go with the add-on's run.
+        a.session_scripts.deinit();
+        a.session_scripts = .{ .gpa = gpa };
         e.app.redraw();
     }
 
@@ -686,6 +699,14 @@ pub const Engine = struct {
                 break;
             };
             e.free(old);
+        }
+        // An update clears the content scripts the old version registered.
+        if (previous != null) {
+            var kb: [32]u8 = undefined;
+            if (e.storagePath(keyOf(&kb, id), "scripts")) |p| {
+                defer gpa.free(p);
+                _ = c.unlink(p.ptr);
+            }
         }
         root.deleteTree(io, id) catch {};
         try root.rename(st.tmp, root, id, io);
@@ -1340,28 +1361,67 @@ fn fillFor(e: *Engine, v: *View, a: *AddOn, ar: Allocator) !void {
     // Its content scripts, and the API they use, in its world.
     try link(v, a, false);
     addScript(v.ucm, try shim(e, ar, a, v, false), true, true, a.world.ptr, &.{}, &.{});
-    for (a.manifest.content_scripts) |cs| {
-        var allow: std.ArrayList([:0]const u8) = .empty;
-        var block: std.ArrayList([:0]const u8) = .empty;
-        for (cs.matches) |m| if (match_pattern.Pattern.parse(m)) |p| try p.webkitForms(ar, &allow) else |_| {};
-        for (cs.exclude_matches) |m| if (match_pattern.Pattern.parse(m)) |p| try p.webkitForms(ar, &block) else |_| {};
-        if (allow.items.len == 0) continue;
-        const allow_c = try cList(ar, allow.items);
-        const block_c = try cList(ar, block.items);
-        for (cs.css) |f| {
-            const src = a.file(f) orelse continue;
-            const sheet = c.webkit_user_style_sheet_new(src.ptr, if (cs.all_frames) c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES else c.WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, c.WEBKIT_USER_STYLE_LEVEL_USER, allow_c.ptr, block_c.ptr);
-            c.webkit_user_content_manager_add_style_sheet(v.ucm, sheet);
-            c.webkit_user_style_sheet_unref(sheet);
-        }
-        for (cs.js) |f| {
-            const src = a.file(f) orelse {
-                log("[{s}] content script {s} is missing", .{ a.name, f });
-                continue;
-            };
-            addScriptC(v.ucm, src, cs.all_frames, cs.run_at == .document_start, if (cs.main_world) null else a.world.ptr, allow_c, block_c);
-        }
+    for (a.manifest.content_scripts) |cs| try addContentScript(v, a, ar, cs);
+    for ([_]*const Area{ &a.scripts, &a.session_scripts }) |area| for (area.map.values()) |json| {
+        const cs = registeredScript(ar, a, json) catch continue;
+        try addContentScript(v, a, ar, cs);
+    };
+}
+
+fn addContentScript(v: *View, a: *AddOn, ar: Allocator, cs: ContentScript) !void {
+    var allow: std.ArrayList([:0]const u8) = .empty;
+    var block: std.ArrayList([:0]const u8) = .empty;
+    for (cs.matches) |m| if (match_pattern.Pattern.parse(m)) |p| try p.webkitForms(ar, &allow) else |_| {};
+    for (cs.exclude_matches) |m| if (match_pattern.Pattern.parse(m)) |p| try p.webkitForms(ar, &block) else |_| {};
+    if (allow.items.len == 0) return;
+    const allow_c = try cList(ar, allow.items);
+    const block_c = try cList(ar, block.items);
+    for (cs.css) |f| {
+        const src = a.file(f) orelse continue;
+        const sheet = c.webkit_user_style_sheet_new(src.ptr, if (cs.all_frames) c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES else c.WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, c.WEBKIT_USER_STYLE_LEVEL_USER, allow_c.ptr, block_c.ptr);
+        c.webkit_user_content_manager_add_style_sheet(v.ucm, sheet);
+        c.webkit_user_style_sheet_unref(sheet);
     }
+    for (cs.js) |f| {
+        const src = a.file(f) orelse {
+            log("[{s}] content script {s} is missing", .{ a.name, f });
+            continue;
+        };
+        addScriptC(v.ucm, src, cs.all_frames, cs.run_at == .document_start, if (cs.main_world) null else a.world.ptr, allow_c, block_c);
+    }
+}
+
+/// A script add-on `a` registered, from its JSON, running only where
+/// `a` has host permission: each pattern it gave that a host permission
+/// covers, and each host permission inside one it gave.
+fn registeredScript(ar: Allocator, a: *const AddOn, json: []const u8) !ContentScript {
+    const o = (try std.json.parseFromSliceLeaky(Value, ar, json, .{})).object;
+    var matches: std.ArrayList([]const u8) = .empty;
+    for (try stringsOf(ar, field(o, "matches"))) |m| {
+        const p = match_pattern.Pattern.parse(m) catch continue;
+        var covered = false;
+        for (a.manifest.hosts) |h| covered = covered or p.within(h);
+        if (covered) {
+            try matches.append(ar, m);
+        } else for (a.manifest.hosts, a.manifest.host_strings) |h, hs| if (h.within(p)) try matches.append(ar, hs);
+    }
+    return .{
+        .matches = matches.items,
+        .exclude_matches = try stringsOf(ar, field(o, "excludeMatches")),
+        .js = try stringsOf(ar, field(o, "js")),
+        .css = try stringsOf(ar, field(o, "css")),
+        .run_at = std.meta.stringToEnum(manifest_mod.RunAt, fieldStr(o, "runAt") orelse "") orelse .document_idle,
+        .all_frames = fieldBool(o, "allFrames") orelse false,
+        .main_world = std.mem.eql(u8, fieldStr(o, "world") orelse "", "MAIN"),
+    };
+}
+
+/// The strings of the JSON list `v`; none when it is not one.
+fn stringsOf(ar: Allocator, v: Value) ![]const []const u8 {
+    if (v != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (v.array.items) |s| if (s == .string) try out.append(ar, s.string);
+    return out.items;
 }
 
 fn cList(ar: Allocator, items: []const [:0]const u8) ![:null]?[*:0]const u8 {
@@ -1693,13 +1753,13 @@ fn finishError(e: *Engine, reply: *c.WebKitScriptMessageReply, msg: []const u8) 
 /// What content scripts may call; everything else is for the add-on's
 /// own pages.
 const content_calls = [_][]const u8{
-    "hello",              "poll",                 "bye",                  "log",                 "missing",
-    "unsupported",        "unsupported-listener", "runtime.sendMessage",  "runtime.connect",     "runtime.reply",
-    "port.post",          "port.disconnect",      "port.accept",          "exec.result",         "storage.local.get",
-    "storage.local.set",  "storage.local.remove", "storage.local.clear",  "storage.local.getBytesInUse",
-    "storage.sync.get",   "storage.sync.set",     "storage.sync.remove",  "storage.sync.clear",  "storage.sync.getBytesInUse",
-    "storage.session.get", "storage.session.set", "storage.session.remove", "storage.session.clear", "storage.session.getBytesInUse",
-    "storage.managed.get", "i18n.getAcceptLanguages", "i18n.detectLanguage", "nav",
+    "hello",                   "poll",                   "bye",                   "log",                           "missing",
+    "unsupported",             "unsupported-listener",   "runtime.sendMessage",   "runtime.connect",               "runtime.reply",
+    "port.post",               "port.disconnect",        "port.accept",           "exec.result",                   "storage.local.get",
+    "storage.local.set",       "storage.local.remove",   "storage.local.clear",   "storage.local.getBytesInUse",   "storage.sync.get",
+    "storage.sync.set",        "storage.sync.remove",    "storage.sync.clear",    "storage.sync.getBytesInUse",    "storage.session.get",
+    "storage.session.set",     "storage.session.remove", "storage.session.clear", "storage.session.getBytesInUse", "storage.managed.get",
+    "i18n.getAcceptLanguages", "i18n.detectLanguage",    "nav",
 };
 
 fn contentMay(name: []const u8) bool {
@@ -3106,8 +3166,130 @@ fn scriptingRemoveCss(cl: *Call) !Answer {
     return scriptingCss(cl, true);
 }
 
+/// The area holding script `id` of the calling add-on, if it registered it.
+fn scriptArea(a: *AddOn, id: []const u8) ?*Area {
+    if (a.scripts.map.contains(id)) return &a.scripts;
+    if (a.session_scripts.map.contains(id)) return &a.session_scripts;
+    return null;
+}
+
+/// RegisteredContentScript `d`, over `base` when updating one, checked
+/// as Firefox checks it and with its defaults filled in.
+fn scriptOf(cl: *Call, d: std.json.ObjectMap, base: ?std.json.ObjectMap) !std.json.ObjectMap {
+    var o: std.json.ObjectMap = .{};
+    if (base) |b| for (b.keys(), b.values()) |k, v| try o.put(cl.a, k, v);
+    for (d.keys(), d.values()) |k, v| try o.put(cl.a, k, v);
+    const id = fieldStr(o, "id") orelse return cl.fail("A content script needs an id", .{});
+    if (id.len == 0 or id[0] == '_') return cl.fail("Invalid content script id: \"{s}\"", .{id});
+    for ([_][]const u8{ "matches", "excludeMatches", "js", "css" }) |k| switch (field(o, k)) {
+        .null => _ = o.orderedRemove(k),
+        .array => |list| for (list.items) |s| if (s != .string) return cl.fail("{s} of content script \"{s}\" must be strings", .{ k, id }),
+        else => return cl.fail("{s} of content script \"{s}\" must be a list", .{ k, id }),
+    };
+    const matches = field(o, "matches");
+    if (matches != .array or matches.array.items.len == 0) return cl.fail("Content script \"{s}\" must specify matches", .{id});
+    for ([_][]const u8{ "matches", "excludeMatches" }) |k| for (try stringsOf(cl.a, field(o, k))) |m| {
+        _ = match_pattern.Pattern.parse(m) catch return cl.fail("Invalid url pattern: {s}", .{m});
+    };
+    const js = try stringsOf(cl.a, field(o, "js"));
+    const css = try stringsOf(cl.a, field(o, "css"));
+    if (js.len + css.len == 0) return cl.fail("Content script \"{s}\" must specify js or css", .{id});
+    for (js) |f| _ = cl.addon.file(f) orelse return cl.fail("Unable to load script: {s}", .{f});
+    for (css) |f| _ = cl.addon.file(f) orelse return cl.fail("Unable to load style sheet: {s}", .{f});
+    const run_at = fieldStr(o, "runAt") orelse "document_idle";
+    if (std.meta.stringToEnum(manifest_mod.RunAt, run_at) == null) return cl.fail("Invalid runAt: {s}", .{run_at});
+    try o.put(cl.a, "runAt", .{ .string = run_at });
+    const world = fieldStr(o, "world") orelse "ISOLATED";
+    if (!std.mem.eql(u8, world, "ISOLATED") and !std.mem.eql(u8, world, "MAIN")) return cl.fail("Invalid world: {s}", .{world});
+    try o.put(cl.a, "world", .{ .string = world });
+    for ([_]struct { []const u8, bool }{ .{ "allFrames", false }, .{ "persistAcrossSessions", true }, .{ "matchOriginAsFallback", false } }) |b| {
+        const v = field(o, b[0]);
+        if (v != .null and v != .bool) return cl.fail("{s} must be true or false", .{b[0]});
+        if (v == .null) try o.put(cl.a, b[0], .{ .bool = b[1] });
+    }
+    return o;
+}
+
+/// Puts the checked scripts in `keep` (kept across sessions) and
+/// `session` in place, moving any that changed area, and refills the
+/// views: pages loaded from now on get them.
+fn storeScripts(cl: *Call, keep: std.json.ObjectMap, session: std.json.ObjectMap) !void {
+    const a = cl.addon;
+    var changes: std.Io.Writer.Allocating = .init(cl.a);
+    for (keep.keys()) |id| try a.session_scripts.remove(.{ .string = id }, &changes.writer);
+    for (session.keys()) |id| try a.scripts.remove(.{ .string = id }, &changes.writer);
+    if (keep.count() > 0) try a.scripts.set(.{ .object = keep }, &changes.writer);
+    if (session.count() > 0) try a.session_scripts.set(.{ .object = session }, &changes.writer);
+    refill(cl.e);
+}
+
+/// Each checked script of `list` into `keep` or `session`, by whether
+/// it persists; `update` takes registered ids, else new ones.
+fn checkScripts(cl: *Call, list: Value, update: bool, keep: *std.json.ObjectMap, session: *std.json.ObjectMap) !void {
+    if (list != .array) return cl.fail("argument 1 must be a list of content scripts", .{});
+    for (list.array.items) |s| {
+        if (s != .object) return cl.fail("each content script must be an object", .{});
+        const id = fieldStr(s.object, "id") orelse return cl.fail("A content script needs an id", .{});
+        if (keep.contains(id) or session.contains(id)) return cl.fail("Content script id \"{s}\" is given twice", .{id});
+        const area = scriptArea(cl.addon, id);
+        if (update and area == null) return cl.fail("Content script with id \"{s}\" does not exist", .{id});
+        if (!update and area != null) return cl.fail("Content script with id \"{s}\" is already registered", .{id});
+        const base = if (area) |ar| (try std.json.parseFromSliceLeaky(Value, cl.a, ar.map.get(id).?, .{})).object else null;
+        const o = try scriptOf(cl, s.object, base);
+        try (if (fieldBool(o, "persistAcrossSessions").?) keep else session).put(cl.a, id, .{ .object = o });
+    }
+}
+
+fn scriptingRegister(cl: *Call) !Answer {
+    var keep: std.json.ObjectMap = .{};
+    var session: std.json.ObjectMap = .{};
+    try checkScripts(cl, cl.arg(0), false, &keep, &session);
+    try storeScripts(cl, keep, session);
+    return .now;
+}
+
+fn scriptingUpdate(cl: *Call) !Answer {
+    var keep: std.json.ObjectMap = .{};
+    var session: std.json.ObjectMap = .{};
+    try checkScripts(cl, cl.arg(0), true, &keep, &session);
+    try storeScripts(cl, keep, session);
+    return .now;
+}
+
+/// The ids a ContentScriptFilter `{ ids }` names, or null for all.
+fn filterIds(cl: *Call) !?[]const []const u8 {
+    const ids = field(try cl.obj(0), "ids");
+    if (ids == .null) return null;
+    if (ids != .array) return cl.fail("ids must be a list of strings", .{});
+    return try stringsOf(cl.a, ids);
+}
+
+fn scriptingUnregister(cl: *Call) !Answer {
+    const a = cl.addon;
+    var changes: std.Io.Writer.Allocating = .init(cl.a);
+    const ids = try filterIds(cl) orelse {
+        try a.scripts.remove(.null, &changes.writer);
+        try a.session_scripts.remove(.null, &changes.writer);
+        refill(cl.e);
+        return .now;
+    };
+    for (ids) |id| if (scriptArea(a, id) == null) return cl.fail("Content script with id \"{s}\" does not exist", .{id});
+    for (ids) |id| if (scriptArea(a, id)) |area| try area.remove(.{ .string = id }, &changes.writer);
+    refill(cl.e);
+    return .now;
+}
+
 fn scriptingRegistered(cl: *Call) !Answer {
-    try cl.out.writeAll("[]");
+    const ids = try filterIds(cl);
+    try cl.out.writeByte('[');
+    var first = true;
+    for ([_]*const Area{ &cl.addon.scripts, &cl.addon.session_scripts }) |area| for (area.map.keys(), area.map.values()) |id, json| {
+        if (ids) |list| if (!containsStr(list, id)) continue;
+        if (!first) try cl.out.writeByte(',');
+        first = false;
+        try cl.out.writeAll(json);
+    };
+    try cl.out.writeByte(']');
     return .now;
 }
 
@@ -3544,8 +3726,8 @@ fn parseColor(v: Value) ?[4]u8 {
         },
         .string => |s| {
             const names = [_]struct { []const u8, [4]u8 }{
-                .{ "red", .{ 255, 0, 0, 255 } },     .{ "green", .{ 0, 128, 0, 255 } }, .{ "blue", .{ 0, 0, 255, 255 } },
-                .{ "black", .{ 0, 0, 0, 255 } },     .{ "white", .{ 255, 255, 255, 255 } }, .{ "gray", .{ 128, 128, 128, 255 } },
+                .{ "red", .{ 255, 0, 0, 255 } },      .{ "green", .{ 0, 128, 0, 255 } },     .{ "blue", .{ 0, 0, 255, 255 } },
+                .{ "black", .{ 0, 0, 0, 255 } },      .{ "white", .{ 255, 255, 255, 255 } }, .{ "gray", .{ 128, 128, 128, 255 } },
                 .{ "orange", .{ 255, 165, 0, 255 } }, .{ "transparent", .{ 0, 0, 0, 0 } },
             };
             for (names) |n| if (std.ascii.eqlIgnoreCase(n[0], s)) return n[1];
@@ -3704,10 +3886,10 @@ pub fn shortcutIs(shortcut: []const u8, sym: u32, mods: Mods) bool {
         return lower == ch;
     }
     const named = [_]struct { []const u8, u32 }{
-        .{ "Comma", c.XKB_KEY_comma },        .{ "Period", c.XKB_KEY_period },      .{ "Space", c.XKB_KEY_space },
-        .{ "Home", c.XKB_KEY_Home },          .{ "End", c.XKB_KEY_End },            .{ "PageUp", c.XKB_KEY_Page_Up },
-        .{ "PageDown", c.XKB_KEY_Page_Down }, .{ "Insert", c.XKB_KEY_Insert },      .{ "Delete", c.XKB_KEY_Delete },
-        .{ "Up", c.XKB_KEY_Up },              .{ "Down", c.XKB_KEY_Down },          .{ "Left", c.XKB_KEY_Left },
+        .{ "Comma", c.XKB_KEY_comma },        .{ "Period", c.XKB_KEY_period }, .{ "Space", c.XKB_KEY_space },
+        .{ "Home", c.XKB_KEY_Home },          .{ "End", c.XKB_KEY_End },       .{ "PageUp", c.XKB_KEY_Page_Up },
+        .{ "PageDown", c.XKB_KEY_Page_Down }, .{ "Insert", c.XKB_KEY_Insert }, .{ "Delete", c.XKB_KEY_Delete },
+        .{ "Up", c.XKB_KEY_Up },              .{ "Down", c.XKB_KEY_Down },     .{ "Left", c.XKB_KEY_Left },
         .{ "Right", c.XKB_KEY_Right },
     };
     for (named) |n| if (std.mem.eql(u8, n[0], key)) return lower == n[1] or (n[1] == c.XKB_KEY_comma and sym == c.XKB_KEY_less) or (n[1] == c.XKB_KEY_period and sym == c.XKB_KEY_greater);
@@ -5093,6 +5275,9 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "scripting.insertCSS", scriptingInsertCss },
     .{ "scripting.removeCSS", scriptingRemoveCss },
     .{ "scripting.getRegisteredContentScripts", scriptingRegistered },
+    .{ "scripting.registerContentScripts", scriptingRegister },
+    .{ "scripting.updateContentScripts", scriptingUpdate },
+    .{ "scripting.unregisterContentScripts", scriptingUnregister },
     .{ "tabs.insertCSS", tabsInsertCss },
     .{ "tabs.removeCSS", tabsRemoveCss },
     .{ "tabs.sendMessage", tabsSendMessage },

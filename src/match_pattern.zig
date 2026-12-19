@@ -74,6 +74,18 @@ pub const Pattern = struct {
         return h[h.len - p.host.len - 1] == '.' and std.ascii.eqlIgnoreCase(h[h.len - p.host.len ..], p.host);
     }
 
+    /// Whether every URL `p` matches, `h` matches too. A path with stars
+    /// counts as within `h` when `h`'s glob takes it as written.
+    pub fn within(p: Pattern, h: Pattern) bool {
+        if (h.all_urls) return true;
+        if (p.all_urls) return false;
+        if (p.scheme != h.scheme and !(h.scheme == .http_or_https and (p.scheme == .http or p.scheme == .https))) return false;
+        if (p.scheme != .file and p.scheme != .data and !h.any_host) {
+            if (p.any_host or (p.subdomains and !h.subdomains) or !h.hostMatches(p.host)) return false;
+        }
+        return glob(h.path, p.path);
+    }
+
     /// The pattern as WebKit's user scripts and CORS allowlists take it,
     /// which have no `<all_urls>` and read a `*` scheme loosely: one or
     /// more strings, written to `out`.
@@ -203,6 +215,25 @@ test "bad patterns are refused" {
     for ([_][]const u8{ "https://a.org", "https://*a.org/", "https://a.*.org/", "file://host/x", "chrome://a/", "http://a.org:80/", "https:///x", "*" }) |s| {
         try t.expectError(error.InvalidPattern, Pattern.parse(s));
     }
+}
+
+fn in(p: []const u8, h: []const u8) !bool {
+    return (try Pattern.parse(p)).within(try Pattern.parse(h));
+}
+
+test "within: a pattern lies inside another only when all it matches does" {
+    try t.expect(try in("https://a.org/*", "<all_urls>"));
+    try t.expect(!try in("<all_urls>", "*://*/*"));
+    try t.expect(try in("https://a.org/x", "*://*/*"));
+    try t.expect(!try in("ftp://a.org/*", "*://*/*"));
+    try t.expect(!try in("*://a.org/*", "https://a.org/*"));
+    try t.expect(try in("https://b.a.org/*", "https://*.a.org/*"));
+    try t.expect(try in("https://*.b.a.org/*", "https://*.a.org/*"));
+    try t.expect(!try in("https://*.a.org/*", "https://a.org/*"));
+    try t.expect(!try in("https://*/*", "https://*.a.org/*"));
+    try t.expect(!try in("https://notb.org/*", "https://*.b.org/*"));
+    try t.expect(try in("https://a.org/x/*", "https://a.org/*"));
+    try t.expect(!try in("https://a.org/*", "https://a.org/x/*"));
 }
 
 test "WebKit forms" {

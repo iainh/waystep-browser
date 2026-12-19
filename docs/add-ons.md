@@ -125,7 +125,7 @@ Tier 1, the common core:
 Tier 2, what 1Password asks for beyond the core:
 
 - Native messaging and ports, above.
-- `scripting`: `executeScript` (with `func` + `args` or `files`, `target.tabId`, `target.frameIds`, `allFrames`), `insertCSS`, `removeCSS`, run in the add-on's content-script world.
+- `scripting`: `executeScript` (with `func` + `args` or `files`, `target.tabId`, `target.frameIds`, `allFrames`), `insertCSS`, `removeCSS`, run in the add-on's content-script world. `registerContentScripts`, `updateContentScripts`, `unregisterContentScripts` and `getRegisteredContentScripts` keep scripts that run on pages loaded afterwards, as the manifest's do, but only where the add-on has host permission; those with `persistAcrossSessions` (the default) are kept in `extension-data/<key>/scripts.json` until the add-on updates. `matchOriginAsFallback` is kept and reported but not acted on.
 - `webNavigation`: `onBeforeNavigate`, `onCommitted`, `onDOMContentLoaded`, `onCompleted`, `onErrorOccurred` for the top frame at least, and `getFrame` / `getAllFrames` as far as WebKit lets us know the frames.
 - `idle`: `queryState`, `setDetectionInterval`, `onStateChanged`, with "active" and "idle" based on the browser's own input; "locked" may come from logind over D-Bus if simple.
 - `privacy`: settings objects (`services.passwordSavingEnabled` and others the add-on touches) whose `get` and `set` resolve sensibly and change nothing.

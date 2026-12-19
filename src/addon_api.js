@@ -733,9 +733,9 @@ if (isPage) {
             insertCSS: fn("scripting.insertCSS"),
             removeCSS: fn("scripting.removeCSS"),
             getRegisteredContentScripts: fn("scripting.getRegisteredContentScripts"),
-            registerContentScripts: unsupported("scripting.registerContentScripts"),
-            unregisterContentScripts: unsupported("scripting.unregisterContentScripts"),
-            updateContentScripts: unsupported("scripting.updateContentScripts"),
+            registerContentScripts: fn("scripting.registerContentScripts"),
+            unregisterContentScripts: fn("scripting.unregisterContentScripts"),
+            updateContentScripts: fn("scripting.updateContentScripts"),
             ExecutionWorld: { ISOLATED: "ISOLATED", MAIN: "MAIN" },
         };
     }
