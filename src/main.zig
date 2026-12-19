@@ -248,6 +248,10 @@ pub const App = struct {
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
+    /// The height of the toolbar's buttons and address field: a third
+    /// more than the theme's buttons, as the window is used through them
+    /// most.
+    bar_h: i32,
     /// Where the menu button is, for F10's and Ctrl+H's menus.
     app_menu_rect: Rect = .{},
     history: History,
@@ -544,7 +548,7 @@ pub const App = struct {
         if (app.tabs.items.len == 0) return;
 
         // The toolbar, at the top of the page.
-        const bh = u.theme.metrics.button_height;
+        const bh = app.bar_h;
         const y = area.y;
         var x: i32 = area.x;
         const wv = app.tab().web_view;
@@ -607,8 +611,7 @@ pub const App = struct {
             }
             _ = app.iconButton(Id.of("app-menu", 0), r, .@"open-menu", "≡", true);
         }
-        const fh = u.theme.metrics.field_height;
-        const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = fh };
+        const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = bh };
         app.address_rect = field;
         const had_focus = u.focus == address_id;
         switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
@@ -632,15 +635,16 @@ pub const App = struct {
         // The web page in a well, then the find bar on its foot.
         // The bookmarks toolbar, when there are bookmarks.
         var top = y + bh + 4;
+        const th = u.theme.metrics.button_height;
         if (app.bookmarks.items.items.len > 0) {
             // An etched line under the toolbar, as between a menu's groups.
             u.fill(.{ .x = area.x, .y = top - 2, .w = area.w, .h = 1 }, pal.shade);
             u.fill(.{ .x = area.x, .y = top - 1, .w = area.w, .h = 1 }, pal.white);
             top += 1;
-            app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = bh });
-            top += bh + 4;
+            app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
+            top += th + 4;
         }
-        const find_h = if (app.find.open) bh + 8 else 0;
+        const find_h = if (app.find.open) th + 8 else 0;
         const well: Rect = .{ .x = area.x, .y = top, .w = area.w, .h = @max(2, area.y + area.h - top - find_h) };
         if (u.painting()) u.canvas().outline(well, pal.outline);
         // The downloads, crash and start pages are the window's own, drawn
@@ -667,7 +671,7 @@ pub const App = struct {
         }
         if (start) {
             const r = app.platform.rect;
-            if (start_page.pass(u, r, &app.history, &app.favicons, 2 * @as(i32, @intCast(app.icons.px)))) |site| {
+            if (start_page.pass(u, r, &app.history, &app.favicons, @intCast(app.favicons.px))) |site| {
                 const z = try gpa.dupeSentinel(u8, site, 0);
                 defer gpa.free(z);
                 c.webkit_web_view_load_uri(app.tab().web_view, z.ptr);
@@ -778,7 +782,7 @@ pub const App = struct {
             u.text(f, r.x + @divTrunc(r.w - ui.textWidth(f, s), 2) + d, ty, pal.black, s);
             return clicked;
         };
-        const n: i32 = @intCast(app.icons.px);
+        const n: i32 = @intCast(app.favicons.px / 2);
         const ix = r.x + @divTrunc(r.h - n, 2) + d;
         u.image(img, .{ .x = ix, .y = r.y + @divTrunc(r.h - n, 2) + d, .w = n, .h = n });
         const tx = ix + n + 5;
@@ -789,7 +793,7 @@ pub const App = struct {
     /// The width of an icon button that shows `label` after its icon.
     fn labelledWidth(app: *const App, label: []const u8) i32 {
         const u = &app.ui;
-        const n: i32 = @intCast(app.icons.px);
+        const n: i32 = @intCast(app.favicons.px / 2);
         // The icon's margin, the icon, the gap, the text and its margin.
         return @divTrunc(u.theme.metrics.button_height - n, 2) + n + 5 + ui.textWidth(u.theme.fonts.normal, label) + 8;
     }
@@ -1292,7 +1296,7 @@ pub const App = struct {
     fn actionButtons(app: *App, right: i32, y: i32) i32 {
         const e = app.addons orelse return 0;
         const u = &app.ui;
-        const bh = u.theme.metrics.button_height;
+        const bh = app.bar_h;
         var n: i32 = 0;
         for (e.addons.items) |a| {
             if (a.running and a.manifest.browser_action != null) n += 1;
@@ -2373,18 +2377,22 @@ pub fn main(init: std.process.Init) !void {
     const cfg = toolkit.gtk_settings.fontConfig(gpa, init.io, init.environ_map, home orelse "/") orelse ui.FontConfig{};
     const lib = try gpa.create(toolkit.font.Library);
     lib.* = try toolkit.font.Library.init(gpa, .{});
-    const u = try ui.Context.init(gpa, lib, cfg);
+    var u = try ui.Context.init(gpa, lib, cfg);
+    const bar_h = @divTrunc(u.theme.metrics.button_height * 4, 3);
     app.* = .{
         .disp = undefined,
         .win = undefined,
         .ui = u,
         .lib = lib,
-        .address = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }),
+        // A size up from the system font: 14 pixels at 12.
+        .address = ui.TextField.init(u.theme.fonts.ofSize(@divTrunc(u.theme.fonts.config.default_font_size * 7, 6)) catch u.theme.fonts.normal, .{ .h = bar_h }),
+        .bar_h = bar_h,
         .history = History.load(gpa, dataPath(init.environ_map, "history")),
         .private = private,
         .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
-        // 16 pixels at the toolkit's 12-pixel font, larger with it.
-        .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(16, u.theme.metrics.button_height - 8))),
+        // The toolbar's: 20 pixels at the toolkit's 12-pixel font, larger
+        // with it.
+        .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(20, bar_h - 12))),
         // 24 pixels at the 12-pixel font.
         .section_icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(24, u.theme.metrics.button_height))),
         .home = home,
@@ -2441,7 +2449,9 @@ pub fn main(init: std.process.Init) !void {
     c.webkit_website_data_manager_set_favicons_enabled(dm, 1);
     app.favicons = .{
         .db = c.webkit_website_data_manager_get_favicon_database(dm) orelse return error.NoFaviconDatabase,
-        .px = 2 * app.icons.px,
+        // Drawn at half this, which is 16 pixels at the 12-pixel font,
+        // and loaded at twice it for scaled outputs.
+        .px = 2 * @as(u32, @intCast(@max(16, app.ui.theme.metrics.button_height - 8))),
         .changed = App.onFaviconsChanged,
         .ctx = app,
     };
