@@ -218,6 +218,38 @@ may write the clipboard. What an add-on calls or looks for that the
 browser lacks is written to its log, once each, with the add-on's
 name, as are its pages' console messages and errors.
 
+### 1Password
+
+1Password's add-on fills logins from the 1Password desktop app, which
+answers only browsers it trusts. Until it does, the add-on reports
+`BrowserSignatureInvalid`, and the app's reason is in
+`~/.config/1Password/logs/BrowserSupport/`.
+
+- List the browser's binary name in
+  `/etc/1password/custom_allowed_browsers`, a file owned by root, then
+  quit 1Password (including its tray icon) and start it again:
+
+  ```sh
+  sudo mkdir -p /etc/1password
+  echo waystep-browser | sudo tee -a /etc/1password/custom_allowed_browsers
+  sudo chown root:root /etc/1password/custom_allowed_browsers
+  sudo chmod 755 /etc/1password/custom_allowed_browsers
+  ```
+
+- Run the browser from a binary owned by root and not writable by you,
+  such as `/usr/bin/waystep-browser` from a package, not
+  `zig-out/bin`.
+- 1Password's helper, `/opt/1Password/1Password-BrowserSupport`, must
+  be setgid to the `onepassword` group, and that group's id must be
+  1000 or more. If the group was made again with another id, reinstall
+  1Password, or set the helper's group again (`chgrp` before `chmod`,
+  as `chgrp` clears the setgid bit):
+
+  ```sh
+  sudo chgrp onepassword /opt/1Password/1Password-BrowserSupport
+  sudo chmod g+s /opt/1Password/1Password-BrowserSupport
+  ```
+
 ## Building
 
 It needs Zig 0.17.1, [wstk](https://github.com/iainh/wstk), the WayStep Toolkit, which `zig build`
