@@ -7,6 +7,7 @@
 const std = @import("std");
 const c = @import("c");
 const Allocator = std.mem.Allocator;
+const hostOf = @import("script_dialog.zig").hostOf;
 
 pub const Entry = struct {
     uri: []u8,
@@ -97,6 +98,38 @@ pub const History = struct {
             std.mem.copyBackwards(usize, out[at + 1 .. n], out[at .. n - 1]);
             out[at] = i;
         }
+        return out[0..n];
+    }
+
+    /// The sites visited most, one entry each, into `out`: pages are
+    /// grouped by host (with or without "www."), the hosts ranked by
+    /// their pages' visits together, the later visited first on a tie,
+    /// and each given by its page visited most.
+    pub fn topSites(h: *const History, out: []usize) []usize {
+        const Site = struct { visits: u64 = 0, last: i64 = 0, best: usize = 0 };
+        var sites: std.StringArrayHashMapUnmanaged(Site) = .empty;
+        defer sites.deinit(h.gpa);
+        for (h.entries.items, 0..) |e, i| {
+            if (!std.ascii.startsWithIgnoreCase(e.uri, "http:") and !std.ascii.startsWithIgnoreCase(e.uri, "https:")) continue;
+            var host = hostOf(e.uri);
+            if (std.ascii.startsWithIgnoreCase(host, "www.")) host = host[4..];
+            if (host.len == 0) continue;
+            const gop = sites.getOrPut(h.gpa, host) catch return out[0..0];
+            if (!gop.found_existing) gop.value_ptr.* = .{ .best = i };
+            const s = gop.value_ptr;
+            s.visits += e.visits;
+            s.last = @max(s.last, e.last);
+            const b = h.entries.items[s.best];
+            if (e.visits > b.visits or (e.visits == b.visits and e.last > b.last)) s.best = i;
+        }
+        const all = sites.values();
+        std.mem.sort(Site, all, {}, struct {
+            fn more(_: void, a: Site, b: Site) bool {
+                return a.visits > b.visits or (a.visits == b.visits and a.last > b.last);
+            }
+        }.more);
+        const n = @min(out.len, all.len);
+        for (all[0..n], out[0..n]) |s, *o| o.* = s.best;
         return out[0..n];
     }
 
@@ -241,6 +274,31 @@ test "completion ranks typed prefixes first, then visits weighed by age" {
     try expectCompletions(&h, "notes example", &.{"https://example.org/git"});
     try expectCompletions(&h, "notes github", &.{});
     try expectCompletions(&h, "  ", &.{});
+}
+
+test "top sites rank hosts by all their pages' visits, each by its page visited most" {
+    var h: History = .{ .gpa = std.testing.allocator };
+    defer h.deinit();
+    // news.org's one page has the most visits of any page, but
+    // github.com's pages, with and without "www.", have more together.
+    try h.add("https://news.org/", "News", 30, 5 * day);
+    try h.add("https://github.com/", "GitHub", 5, 9 * day);
+    try h.add("https://www.github.com/notifications", "Notifications", 20, 2 * day);
+    try h.add("http://github.com/old", "", 10, 1 * day);
+    // A tie on visits goes to the site visited later.
+    try h.add("https://early.org/", "", 7, 1 * day);
+    try h.add("https://late.org/", "", 7, 8 * day);
+    // Pages without a web host are left out, however often visited.
+    try h.add("file:///home/me/notes.html", "", 99, 9 * day);
+    var out: [8]usize = undefined;
+    var buf: [8][]const u8 = undefined;
+    const got = uris(&h, h.topSites(&out), &buf);
+    const want = [_][]const u8{ "https://www.github.com/notifications", "https://news.org/", "https://late.org/", "https://early.org/" };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+    // As many as fit.
+    var two: [2]usize = undefined;
+    try std.testing.expectEqualStrings("https://news.org/", h.entries.items[h.topSites(&two)[1]].uri);
 }
 
 test "recent lists the latest visits first, as many as fit" {

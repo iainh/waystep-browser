@@ -11,6 +11,7 @@
 //! dialog that edits a bookmark (src/bookmark_editor.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
+//! A blank tab shows the sites visited most (src/start_page.zig).
 //! The Settings window (src/settings_window.zig) sets session restore,
 //! the home page, the search engine, the zoom level pages open at,
 //! text-only zoom, JavaScript and the download folder (src/settings.zig),
@@ -48,6 +49,7 @@ const ScriptDialog = script_dialog.ScriptDialog;
 const Downloads = @import("downloads.zig").Downloads;
 const Bookmarks = @import("bookmarks.zig").Bookmarks;
 const crash_page = @import("crash_page.zig");
+const start_page = @import("start_page.zig");
 const icons = @import("icons.zig");
 const bookmark_editor = @import("bookmark_editor.zig");
 const Favicons = @import("favicons.zig").Favicons;
@@ -167,6 +169,14 @@ pub const Tab = struct {
         uri: []u8,
         title: []u8,
     } = null,
+    /// Opened blank by the browser, not by a page, so it shows the start
+    /// page while it has no address.
+    start: bool = false,
+
+    /// Whether it shows the start page (src/start_page.zig).
+    fn showsStart(t: *const Tab) bool {
+        return t.start and t.crashed == null and t.uri().len == 0;
+    }
 
     /// Whether the page is kept from input: it waits for its dialog's
     /// answer, or its process is gone.
@@ -329,7 +339,7 @@ pub const App = struct {
         errdefer c.g_object_unref(wv);
         const t = try gpa.create(Tab);
         errdefer gpa.destroy(t);
-        t.* = .{ .app = app, .web_view = wv, .page = try Page.create(&app.platform, c.webkit_web_view_get_wpe_view(wv) orelse return error.NoWebView) };
+        t.* = .{ .app = app, .web_view = wv, .page = try Page.create(&app.platform, c.webkit_web_view_get_wpe_view(wv) orelse return error.NoWebView), .start = uri == null and related == null };
         errdefer t.page.destroy();
         const at = if (related != null and app.tabs.items.len > 0) app.current + 1 else app.tabs.items.len;
         try app.tabs.insert(gpa, at, t);
@@ -507,9 +517,10 @@ pub const App = struct {
     }
 
     /// Whether the page shown is kept from input: by its own dialog or
-    /// crash, or by the bookmark editor over it.
+    /// crash, or by the bookmark editor, the downloads or the start page
+    /// over it.
     fn pageBlocked(app: *const App) bool {
-        return app.editor != null or app.downloads_page or app.tab().blocked();
+        return app.editor != null or app.downloads_page or app.tab().blocked() or app.tab().showsStart();
     }
 
     // ---- laying out ----
@@ -653,6 +664,19 @@ pub const App = struct {
                 app.dialog_rect = r;
             };
             if (crash_page.pass(u, r, k.reason, k.uri)) c.webkit_web_view_reload(app.tab().web_view);
+        }
+        if (app.tab().showsStart() and app.tab().dialog == null and app.editor == null) {
+            // Over the blank page, as the crash page is.
+            const r = app.platform.rect;
+            if (u.painting()) if (app.paint_to) |p| {
+                p.flush(null);
+                app.dialog_rect = r;
+            };
+            if (start_page.pass(u, r, &app.history, &app.favicons, 2 * @as(i32, @intCast(app.icons.px)))) |site| {
+                const z = try gpa.dupeSentinel(u8, site, 0);
+                defer gpa.free(z);
+                c.webkit_web_view_load_uri(app.tab().web_view, z.ptr);
+            }
         }
         if (app.tab().dialog) |d| {
             const r = d.bounds(u, app.platform.rect);
@@ -1124,6 +1148,8 @@ pub const App = struct {
         defer gpa.free(html);
         const app = req.app;
         const t = app.newTab(null, null) catch return;
+        // The source has no address of its own, but is no start page.
+        t.start = false;
         c.webkit_web_view_load_html(t.web_view, html.ptr, null);
         app.select(app.indexOf(t).?);
     }
@@ -1765,6 +1791,8 @@ pub const App = struct {
         if (app.addons) |e| addons.tabUpdated(e, t, .{ .url = if (t.uri().len > 0) t.uri() else "about:blank" });
         // An untitled page is called by its address.
         if (app.tab() == t) app.updateTitle();
+        // Leaving the start page, or coming back to it, moves the keyboard.
+        if (app.tab() == t) app.platform.focus(app.win.focused and app.pageHasKeyboard());
         if (app.tab() != t or app.ui.focus == address_id) return;
         app.address.setText(gpa, t.uri()) catch {};
     }
@@ -2420,6 +2448,7 @@ test {
     _ = @import("bookmarks.zig");
     _ = @import("bookmark_editor.zig");
     _ = @import("crash_page.zig");
+    _ = @import("start_page.zig");
     _ = @import("favicons.zig");
     _ = @import("session.zig");
     _ = @import("settings.zig");

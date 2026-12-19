@@ -16,8 +16,13 @@ waystep-browser [URL...]
 
 Each address given opens in a tab; with none, the tabs open when the
 browser last quit come back, the one shown in front (unless the
-settings say not to), or else the home page opens, or a blank tab waits for an address. They are kept in
+settings say not to), or else the home page opens, or the start page waits for an address. They are kept in
 `$XDG_DATA_HOME/waystep-browser/session`.
+
+The start page, which a new tab shows when no home page is set, lays
+out the sites visited most as tiles, most used first: each site's
+pages count together, with or without "www.", and its tile opens the
+page of it visited most. Until there is history it says so.
 
 `waystep-browser --private`, or Ctrl+Shift+N, opens a private window:
 a browser of its own whose pages keep cookies and storage in memory
@@ -140,7 +145,7 @@ goes between General, Search, Privacy and Add-ons. Each change is kept
 as it is made: there is no Save. General sets whether a start with no
 addresses opens the tabs from last time (on at first; while it is
 off, the tabs are not kept at all), the home page, which a new window
-and Ctrl+T open (blank when empty), the download folder, which must
+and Ctrl+T open (the start page when empty), the download folder, which must
 be a full path and is kept on Return or when the field loses the
 keyboard, and the zoom level pages open at, which also applies to the
 open tabs except those zoomed by hand, and whether zooming makes only

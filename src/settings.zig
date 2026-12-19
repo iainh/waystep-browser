@@ -50,8 +50,8 @@ pub const folder_id = Id.of("settings-folder", 0);
 
 pub const Settings = struct {
     gpa: Allocator,
-    /// What a new window and Alt+Home open, as typed; empty for a blank
-    /// page.
+    /// What a new window and Alt+Home open, as typed; empty for the
+    /// start page.
     home_page: []u8 = &.{},
     engine: usize = 0,
     /// The zoom level pages open at, an index into `zoom_steps`.
@@ -273,7 +273,7 @@ pub const Page = struct {
                 if (u.checkBox(Id.of("settings-restore", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(rl), .h = bh }, rl, &s.restore)) out = .changed;
                 y += bh + 14;
                 u.text(f, x, y + ty, pal.black, "Home page");
-                if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Blank page" }) == .edited) {
+                if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Start page" }) == .edited) {
                     s.setText(&s.home_page, p.home.text.items);
                     out = .changed;
                 }
