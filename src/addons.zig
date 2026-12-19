@@ -1512,6 +1512,9 @@ const Frame = struct {
     /// parentFrameId: -1 for the top frame.
     parent: i32 = -1,
     url: []u8,
+    /// Its origin, which an about:blank or sandboxed frame's URL does not
+    /// tell: "null" when opaque.
+    origin: []u8,
     /// The view's load it came in.
     seq: u64,
     /// Its "poll" call, held until there are events to answer it with.
@@ -1994,6 +1997,10 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
     const url = if (args.len > 0 and args[0] == .string) args[0].string else return error.BadArgument;
     const top = args.len > 1 and args[1] == .bool and args[1].bool;
     if (l.page and !std.mem.startsWith(u8, url, l.addon.base)) return error.denied;
+    // An add-on page's is the add-on's, as its URL was checked to be.
+    const origin = if (l.page)
+        l.addon.base[0 .. l.addon.base.len - 1]
+    else if (args.len > 6 and args[6] == .string) args[6].string else "null";
     // A page the background page opened names its window's view.
     const v = want orelse if (l.page and l.view.kind == .background and args.len > 2 and args[2] == .string)
         openedView(e, l.addon, args[2].string) orelse l.view
@@ -2001,8 +2008,12 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
         l.view;
     if (findFrame(e, l, key)) |f| {
         const u = try gpa.dupe(u8, url);
+        errdefer gpa.free(u);
+        const o = try gpa.dupe(u8, origin);
         gpa.free(f.url);
+        gpa.free(f.origin);
         f.url = u;
+        f.origin = o;
         f.seq = v.seq;
         return f;
     }
@@ -2020,6 +2031,7 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
             break :blk v.next_frame - 1;
         },
         .url = try gpa.dupe(u8, url),
+        .origin = try gpa.dupe(u8, origin),
         .seq = v.seq,
     };
     // A content script's frame within a page names its parent's key.
@@ -2144,6 +2156,7 @@ fn removeFrame(e: *Engine, f: *Frame) void {
     f.queue.deinit(gpa);
     gpa.free(f.key);
     gpa.free(f.url);
+    gpa.free(f.origin);
     gpa.destroy(f);
 }
 
@@ -2205,6 +2218,8 @@ fn writeSender(e: *Engine, w: *std.Io.Writer, f: *const Frame) !void {
     try jstr(w, f.addon.id);
     try w.writeAll(",\"url\":");
     try jstr(w, f.url);
+    try w.writeAll(",\"origin\":");
+    try jstr(w, f.origin);
     try w.print(",\"envType\":\"{s}\"", .{if (f.page) "addon_child" else "content_child"});
     if (f.tab()) |t| {
         try w.print(",\"frameId\":{d},\"tab\":", .{f.id});

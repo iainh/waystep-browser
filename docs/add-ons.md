@@ -90,7 +90,7 @@ Follow MDN for `runtime.sendMessage`, `runtime.onMessage`, `tabs.sendMessage` an
 
 - `runtime.sendMessage(message)` from an extension view or content script goes to every other extension view of the same add-on. The result is the first reply. A listener replies by calling `sendResponse` synchronously, by returning `true` and calling `sendResponse` later, or by returning a promise. When no listener will reply, the promise resolves to `undefined` once every view has run its listeners. Messages to other add-ons (an extension id argument) may reject as unsupported.
 - `tabs.sendMessage(tabId, message, { frameId })` goes to that add-on's content scripts in that tab (all frames unless `frameId` is given), with the same reply rules.
-- The `sender` given to listeners has `id`, `url`, and for content scripts `tab` (a tabs.Tab) and `frameId` (0 for the top frame).
+- The `sender` given to listeners has `id`, `url`, `origin` (the frame's own, `"null"` when opaque, as in a sandboxed frame), and for content scripts `tab` (a tabs.Tab) and `frameId` (0 for the top frame).
 - `runtime.connect` / `tabs.connect` and `onConnect` give `Port` objects with `name`, `sender`, `postMessage`, `onMessage`, `disconnect` and `onDisconnect`. A port closes when either end disconnects or its page goes away. 1Password relies on ports, and Epiphany did not have them.
 
 ### Native messaging

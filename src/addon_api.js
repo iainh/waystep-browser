@@ -57,7 +57,7 @@ function hello() {
     const none = { key: "", ready: null };
     const t = window === window.top ? none : keyOf(window.top);
     const p = window === window.top ? none : keyOf(window.parent);
-    return Promise.all([t.ready, p.ready]).catch(() => {}).then(() => post("hello", [location.href, window === window.top, topName(), topOrigin(), t.key, p.key])).then((raw) => {
+    return Promise.all([t.ready, p.ready]).catch(() => {}).then(() => post("hello", [location.href, window === window.top, topName(), topOrigin(), t.key, p.key, self.origin])).then((raw) => {
         try {
             const r = JSONparse(raw);
             if (Array.isArray(r.r)) views = r.r;
