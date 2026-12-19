@@ -1,7 +1,7 @@
 //! The browser's settings: the home page, the search engine, the zoom
 //! level pages open at and whether it zooms text alone, whether pages
-//! run JavaScript, whether the tabs from last time come back, and the
-//! download folder, kept in the data directory as "key=value" lines, and
+//! run JavaScript, whether the tabs from last time come back, the
+//! download folder, and whether add-ons update by themselves, kept in the data directory as "key=value" lines, and
 //! the page that edits them, drawn over the web page as the downloads
 //! page is.
 
@@ -64,6 +64,8 @@ pub const Settings = struct {
     javascript: bool = true,
     /// Where downloads go; empty for the XDG download directory.
     download_dir: []u8 = &.{},
+    /// Whether add-ons are checked for updates daily and updated.
+    update_addons: bool = true,
     path: ?[:0]const u8 = null,
 
     pub fn load(gpa: Allocator, path: ?[:0]const u8) Settings {
@@ -95,6 +97,8 @@ pub const Settings = struct {
                 flag(v, &s.zoom_text_only);
             } else if (std.mem.eql(u8, k, "javascript")) {
                 flag(v, &s.javascript);
+            } else if (std.mem.eql(u8, k, "update-addons")) {
+                flag(v, &s.update_addons);
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
                     s.engine = i;
@@ -132,7 +136,7 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
@@ -140,6 +144,7 @@ pub const Settings = struct {
             yesNo(s.javascript),
             yesNo(s.restore),
             s.download_dir,
+            yesNo(s.update_addons),
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
@@ -159,6 +164,7 @@ pub const Page = struct {
     restore: bool,
     zoom_text_only: bool,
     javascript: bool,
+    update_addons: bool,
     /// Why Save did not keep the changes, or what Clear did.
     note: ?[]const u8 = null,
 
@@ -172,6 +178,7 @@ pub const Page = struct {
             .restore = s.restore,
             .zoom_text_only = s.zoom_text_only,
             .javascript = s.javascript,
+            .update_addons = s.update_addons,
         };
         errdefer p.deinit(gpa);
         try p.home.setText(gpa, s.home_page);
@@ -253,6 +260,8 @@ pub const Page = struct {
         const manage = "Manage Add-ons…";
         const mw = u.buttonWidth(manage, 120);
         if (u.button(Id.of("settings-addons", 0), .{ .x = x + lw, .y = y, .w = mw, .h = bh }, manage, .{})) out = .addons;
+        const auto = "Update add-ons automatically";
+        _ = u.checkBox(Id.of("settings-update-addons", 0), .{ .x = x + lw + mw + 16, .y = y, .w = u.checkWidth(auto), .h = bh }, auto, &p.update_addons);
         y += bh + 14;
         if (p.note) |msg| u.text(f, x + lw, y, pal.black, msg);
         if (u.event == .key and u.event.key.key == .escape) out = .close;
@@ -278,6 +287,7 @@ pub const Page = struct {
         s.restore = p.restore;
         s.zoom_text_only = p.zoom_text_only;
         s.javascript = p.javascript;
+        s.update_addons = p.update_addons;
         s.save();
         p.note = null;
         return true;
@@ -289,13 +299,13 @@ test "settings are read back, unknown keys and engines ignored" {
     defer s.deinit();
     try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
     try std.testing.expect(s.restore);
-    try std.testing.expect(s.javascript and !s.zoom_text_only);
+    try std.testing.expect(s.javascript and !s.zoom_text_only and s.update_addons);
     s.parse("javascript=no\nzoom-text-only=yes\njavascript=maybe\n");
     try std.testing.expect(!s.javascript and s.zoom_text_only);
-    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\n");
+    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\nupdate-addons=no\n");
     try std.testing.expectEqualStrings("https://a.org/", s.home_page);
     try std.testing.expectEqual(@as(f64, 1.33), s.zoomLevel());
-    try std.testing.expect(!s.restore);
+    try std.testing.expect(!s.restore and !s.update_addons);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
     try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
 }

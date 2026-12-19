@@ -1248,11 +1248,12 @@ pub const App = struct {
 
     /// An add-on was downloaded (or read from a file) and unpacked: an
     /// update that asks for nothing new is installed, and the Add-ons
-    /// page asks about anything else.
+    /// page asks about anything else, but for a daily update, which
+    /// waits on the page's Update button instead.
     fn onAddonStaged(ctx: *anyopaque, st: *addons.Staged, kind: addon_updates.Kind) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         const e = app.addons orelse return st.discard();
-        if (kind == .update and st.replaces != null and st.new_permissions.len == 0) {
+        if (kind != .install and st.replaces != null and st.new_permissions.len == 0) {
             var name_buf: [256]u8 = undefined;
             const name = name_buf[0..@min(st.name.len, name_buf.len)];
             @memcpy(name, st.name[0..name.len]);
@@ -1261,6 +1262,10 @@ pub const App = struct {
             } else |err| if (app.addons_page) |*ap| ap.setNoteFmt("{s} could not be updated: {t}", .{ name, err });
             app.win.redraw();
             return;
+        }
+        if (kind == .auto_update) {
+            std.log.info("{s} {s} asks for more ({s}): it waits for Update on the Add-ons page", .{ st.name, st.manifest.version, st.new_permissions });
+            return st.discard();
         }
         app.openAddons();
         if (app.pending_install) |old| old.discard();
@@ -2250,6 +2255,7 @@ pub fn main(init: std.process.Init) !void {
         if (app.addons) |e| {
             app.downloads.hook = .{ .ctx = e, .f = addons.onDownload };
             app.updates = addon_updates.Updates.create(e, app, App.onAddonStaged, App.onAddonNote, App.onUpdatesChanged) catch null;
+            if (app.updates) |up| up.startDaily(dataPath(init.environ_map, "addon-updates-checked"), &app.settings.update_addons);
             for (install_buf.items) |path| {
                 if (e.install(path)) |a| {
                     std.log.info("installed {s}", .{a.name});

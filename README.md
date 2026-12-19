@@ -133,8 +133,8 @@ page, which a new window and Ctrl+T open (blank when empty), the
 search engine (DuckDuckGo, Google, Bing, Startpage or Wikipedia), the
 zoom level pages open at and whether zooming makes only the text
 bigger, whether pages may run JavaScript (pages loaded already keep
-what they had until they are reloaded), and the download folder, which must be a
-full path. A new zoom level also applies to the open tabs, except
+what they had until they are reloaded), the download folder, which must be a
+full path, and whether add-ons update by themselves (see Add-ons). A new zoom level also applies to the open tabs, except
 those zoomed by hand. Clear Cookies and Website Data Now signs you
 out of sites at once, emptying their cookies, caches and storage; the
 history and bookmarks stay. Tab goes between the fields; Return or Save keeps the changes,
@@ -161,7 +161,13 @@ Add. Check for Updates looks for each add-on's newer version where its
 manifest's `update_url` lists them, else on addons.mozilla.org; each
 one found gets an Update button, and Update All updates every one. An
 update that asks for nothing new is installed at once; one that asks
-for more says what and waits for Update. An update or reinstall keeps
+for more says what and waits for Update. While the settings page's
+Update add-ons automatically is on, as it is at first, the browser
+checks every add-on once a day (a minute after it starts, when a day
+has passed since the last check) and installs the updates that ask for
+nothing new; one that asks for more waits on the Add-ons page's Update
+button. The time of the last check is kept in
+`$XDG_DATA_HOME/waystep-browser/addon-updates-checked`. An update or reinstall keeps
 the add-on's storage, and one that is off stays off.
 `waystep-browser --install-addon FILE` installs an `.xpi` without
 asking. Add-ons live in `$XDG_DATA_HOME/waystep-browser/extensions`

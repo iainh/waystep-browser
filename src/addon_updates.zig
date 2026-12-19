@@ -3,7 +3,9 @@
 //! says, as Firefox's update manifests are, or else by
 //! addons.mozilla.org's API. An update, or an .xpi a page links to, is
 //! downloaded and unpacked (`Engine.stage`) and handed to the browser,
-//! which installs it or asks first.
+//! which installs it or asks first. While the setting allows, every
+//! add-on is checked once a day and updated without asking, unless the
+//! update asks for more than the add-on had.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,14 +29,24 @@ pub const Status = union(enum) {
     failed: []const u8,
 };
 
-/// What an add-on downloaded is for.
-pub const Kind = enum { install, update };
+/// What an add-on downloaded is for: `auto_update` was not asked for,
+/// so it is installed only when it asks for nothing new, and its
+/// failures are only logged.
+pub const Kind = enum { install, update, auto_update };
+
+/// How long after one daily check the next is due, and how often and
+/// how soon after start-up whether it is due is asked.
+const day_s = 24 * 60 * 60;
+const tick_s = 60 * 60;
+const first_s = 60;
 
 const Entry = struct {
     id: []u8,
     status: Status,
     /// A request for it is going.
     busy: bool = false,
+    /// The last check was the daily one: what it finds is updated.
+    auto: bool = false,
     /// Owns the strings `status` points at.
     arena: std.heap.ArenaAllocator,
 
@@ -61,6 +73,11 @@ pub const Updates = struct {
     note: *const fn (ctx: *anyopaque, msg: []const u8) void,
     changed: *const fn (ctx: *anyopaque) void,
     serial: u32 = 0,
+    /// Where the time of the last daily check is kept, and whether the
+    /// daily check is on (the setting), once `startDaily` runs.
+    checked_path: ?[:0]const u8 = null,
+    daily: ?*const bool = null,
+    timer: c_uint = 0,
 
     pub fn create(e: *addons.Engine, ctx: *anyopaque, staged: *const fn (*anyopaque, *addons.Staged, Kind) void, note: *const fn (*anyopaque, []const u8) void, changed: *const fn (*anyopaque) void) !*Updates {
         const u = try gpa.create(Updates);
@@ -114,13 +131,57 @@ pub const Updates = struct {
         return en;
     }
 
+    /// Checks for updates once a day while `on` is set, keeping the
+    /// time of the last check in `path`.
+    pub fn startDaily(u: *Updates, path: ?[:0]const u8, on: *const bool) void {
+        u.checked_path = path;
+        u.daily = on;
+        _ = c.g_timeout_add_seconds(first_s, &onFirstTick, u);
+    }
+
+    fn onFirstTick(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const u: *Updates = @ptrCast(@alignCast(data));
+        u.tick();
+        u.timer = c.g_timeout_add_seconds(tick_s, &onTick, u);
+        return 0;
+    }
+
+    fn onTick(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const u: *Updates = @ptrCast(@alignCast(data));
+        u.tick();
+        return 1;
+    }
+
+    /// The daily check, when it is on and due.
+    fn tick(u: *Updates) void {
+        const on = u.daily orelse return;
+        if (!on.* or u.e.addons.items.len == 0) return;
+        const now: i64 = c.time(null);
+        if (u.checked_path) |p| {
+            if (history.readFile(gpa, p)) |data| {
+                defer gpa.free(data);
+                const last = std.fmt.parseInt(i64, std.mem.trim(u8, data, " \n"), 10) catch 0;
+                if (!due(last, now)) return;
+            }
+            var buf: [24]u8 = undefined;
+            history.writeFile(gpa, p, std.fmt.bufPrint(&buf, "{d}\n", .{now}) catch return);
+        }
+        std.log.info("checking add-ons for updates", .{});
+        u.checkAll(true);
+    }
+
     /// Asks where each add-on's updates are listed for a newer version.
     pub fn check(u: *Updates) void {
+        u.checkAll(false);
+    }
+
+    fn checkAll(u: *Updates, auto: bool) void {
         for (u.e.addons.items) |a| {
             const en = u.entry(a.id) orelse continue;
             if (en.busy) continue;
             _ = en.arena.reset(.free_all);
             en.set(.checking);
+            en.auto = auto;
             const uri = if (a.manifest.update_url) |x|
                 gpa.dupeSentinel(u8, x, 0) catch continue
             else blk: {
@@ -138,6 +199,10 @@ pub const Updates = struct {
 
     /// Downloads and unpacks `id`'s update, found by `check`.
     pub fn update(u: *Updates, id: []const u8) void {
+        u.updateAs(id, .update);
+    }
+
+    fn updateAs(u: *Updates, id: []const u8, kind: Kind) void {
         const en = u.entry(id) orelse return;
         if (en.busy) return;
         const offer = switch (u.status(id) orelse return) {
@@ -147,7 +212,7 @@ pub const Updates = struct {
         const uri = gpa.dupeSentinel(u8, offer.link, 0) catch return;
         defer gpa.free(uri);
         en.status = .{ .downloading = offer };
-        u.get(uri, .{ .xpi = .{ .kind = .update, .entry = en } });
+        u.get(uri, .{ .xpi = .{ .kind = kind, .entry = en } });
         u.changed(u.ctx);
     }
 
@@ -224,18 +289,26 @@ pub const Updates = struct {
                     fromUpdateManifest(arena.allocator(), b, a.id)
                 else
                     fromAmo(arena.allocator(), b);
-                if (offer) |o| if (compareVersions(o.version, a.manifest.version) == .gt) return en.set(.{ .available = o });
+                if (offer) |o| if (compareVersions(o.version, a.manifest.version) == .gt) {
+                    en.set(.{ .available = o });
+                    if (en.auto) {
+                        en.auto = false;
+                        u.updateAs(a.id, .auto_update);
+                    }
+                    return;
+                };
                 en.set(.current);
             },
             .xpi => |x| {
                 const failed = struct {
-                    fn f(uu: *Updates, en: ?*Entry, msg: []const u8) void {
+                    fn f(uu: *Updates, en: ?*Entry, kind: Kind, msg: []const u8) void {
                         if (en) |e| e.set(.{ .failed = e.arena.allocator().dupe(u8, msg) catch "" });
+                        if (kind == .auto_update) return std.log.warn("an add-on's update could not be downloaded: {s}", .{msg});
                         var buf: [512]u8 = undefined;
                         uu.note(uu.ctx, std.fmt.bufPrint(&buf, "The add-on could not be downloaded: {s}", .{msg[0..@min(msg.len, 400)]}) catch "The add-on could not be downloaded.");
                     }
                 }.f;
-                const b = body orelse return failed(u, x.entry, why.?);
+                const b = body orelse return failed(u, x.entry, x.kind, why.?);
                 u.serial +%= 1;
                 const path = std.fmt.allocPrintSentinel(gpa, "{s}/.download-{d}-{d}.xpi", .{ u.e.dir, c.getpid(), u.serial }, 0) catch return;
                 defer gpa.free(path);
@@ -243,7 +316,7 @@ pub const Updates = struct {
                 defer _ = c.unlink(path.ptr);
                 const st = u.e.stage(path) catch |err| {
                     var buf: [64]u8 = undefined;
-                    return failed(u, x.entry, std.fmt.bufPrint(&buf, "it is not an add-on ({t})", .{err}) catch "it is not an add-on");
+                    return failed(u, x.entry, x.kind, std.fmt.bufPrint(&buf, "it is not an add-on ({t})", .{err}) catch "it is not an add-on");
                 };
                 // Still on offer until it is installed: the browser may
                 // ask first, and the answer may be no.
@@ -256,6 +329,13 @@ pub const Updates = struct {
         }
     }
 };
+
+/// Whether a daily check is due at `now`, the last having been at
+/// `last` (Unix seconds); one in the future, as after the clock was set
+/// back, does not hold the next off.
+fn due(last: i64, now: i64) bool {
+    return now - last >= day_s or last > now;
+}
 
 /// The current version addons.mozilla.org lists in an add-on's API
 /// entry, with its file.
@@ -320,6 +400,13 @@ fn leadingNumber(s: []const u8) struct { n: u64, len: usize } {
 }
 
 const t = std.testing;
+
+test "a daily check is due a day after the last" {
+    try t.expect(due(0, 1_700_000_000));
+    try t.expect(!due(1_700_000_000, 1_700_000_000 + day_s - 1));
+    try t.expect(due(1_700_000_000, 1_700_000_000 + day_s));
+    try t.expect(due(1_700_000_000 + 5000, 1_700_000_000));
+}
 
 test "versions order as Firefox orders them" {
     try t.expectEqual(.gt, compareVersions("1.10", "1.9"));
