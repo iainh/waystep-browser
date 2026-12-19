@@ -23,6 +23,9 @@ pub const ContentScript = struct {
 
 pub const RunAt = enum { document_start, document_end, document_idle };
 
+/// A declarativeNetRequest ruleset it ships, and whether it starts on.
+pub const Ruleset = struct { id: []const u8, path: []const u8, enabled: bool };
+
 pub const Action = struct {
     title: []const u8 = "",
     icons: []const Icon = &.{},
@@ -58,6 +61,8 @@ pub const Manifest = struct {
     /// Whether its background scripts are ES modules ("type": "module").
     background_module: bool = false,
     content_scripts: []const ContentScript = &.{},
+    /// declarative_net_request.rule_resources.
+    rulesets: []const Ruleset = &.{},
     web_accessible: []const []const u8 = &.{},
     browser_action: ?Action = null,
     page_action: ?Action = null,
@@ -159,6 +164,17 @@ pub const Manifest = struct {
             }
             m.commands = list.items;
         }
+        if (obj(o, "declarative_net_request")) |d| if (d.get("rule_resources")) |rr| if (rr == .array) {
+            var list: std.ArrayList(Ruleset) = .empty;
+            for (rr.array.items) |e| {
+                if (e != .object) continue;
+                const id = str(e.object, "id") orelse continue;
+                const path = str(e.object, "path") orelse continue;
+                const on = if (e.object.get("enabled")) |v| v == .bool and v.bool else false;
+                try list.append(a, .{ .id = id, .path = path, .enabled = on });
+            }
+            m.rulesets = list.items;
+        };
         if (o.get("content_security_policy")) |v| switch (v) {
             .string => |s| m.csp = s,
             .object => |co| m.csp = str(co, "extension_pages"),

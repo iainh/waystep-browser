@@ -131,7 +131,8 @@ Tier 2, what 1Password asks for beyond the core:
 - `privacy`: settings objects (`services.passwordSavingEnabled` and others the add-on touches) whose `get` and `set` resolve sensibly and change nothing.
 - `management`: `getSelf` and `getAll` describing installed add-ons.
 - `clipboardWrite`: allow extension views to write the clipboard (`javascript-can-access-clipboard` on their settings).
-- `webRequest` and `declarativeNetRequest`: accept listeners and rules without acting on them, give `webRequest` Firefox's enum objects (`ResourceType`, `OnBeforeRequestOptions` and the like, keyed by each value upper-cased) since add-ons test them to tell browsers apart, log that they are not supported, and find out in testing whether 1Password works without them. Real request blocking is out of scope for now.
+- `webRequest`: accept listeners without calling them, give it Firefox's enum objects (`ResourceType`, `OnBeforeRequestOptions` and the like, keyed by each value upper-cased) since add-ons test them to tell browsers apart, and log that it is not supported. WebKit has no hook that could hold a request while an add-on decides.
+- `declarativeNetRequest`: translate each add-on's enabled static rulesets, dynamic and session rules into WebKit content rule lists (src/dnr.zig), compiled on a thread and kept in the profile's content-filters store under a hash of what made them, so a start with the same rules only loads them. `block`, `allow`, `allowAllRequests` and `upgradeScheme` apply; `redirect` and `modifyHeaders` are left out and counted in the log, since WebKit applies those actions only for Apple's own add-ons, as are regular expressions WebKit's engine cannot take (alternation, counted repeats, `\d`) and `tabIds`. `getMatchedRules` and `testMatchOutcome` answer with nothing matched, as WebKit does not say which rule matched.
 
 ### The Add-ons page
 

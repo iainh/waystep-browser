@@ -227,8 +227,11 @@ built-in theme) and native messaging (`runtime.connectNative` and
 `sendNativeMessage`, with hosts found in
 `~/.mozilla/native-messaging-hosts`, `/usr/lib/mozilla/...` and
 `/usr/lib64/mozilla/...`). `privacy` settings are kept but change
-nothing; `webRequest` listeners and `declarativeNetRequest` rules are
-accepted but never applied. With `clipboardWrite`, an add-on's pages
+nothing, and `webRequest` listeners are accepted but never called.
+`declarativeNetRequest` rules (static rulesets, dynamic and session
+rules) block, allow and upgrade requests, which is what lets content
+blockers such as uBO Lite work; rules that redirect or change headers
+are left out, as WebKit lets only Apple's own add-ons use those. With `clipboardWrite`, an add-on's pages
 may write the clipboard. What an add-on calls or looks for that the
 browser lacks is written to its log, once each, with the add-on's
 name, as are its pages' console messages and errors.

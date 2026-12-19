@@ -31,6 +31,7 @@ const ContentScript = manifest_mod.ContentScript;
 const Messages = manifest_mod.Messages;
 const Area = @import("addon_storage.zig").Area;
 const match_pattern = @import("match_pattern.zig");
+const dnr_mod = @import("dnr.zig");
 const native = @import("native_messaging.zig");
 const history = @import("history.zig");
 const Page = @import("platform.zig").Page;
@@ -139,6 +140,17 @@ pub const AddOn = struct {
     /// those kept across sessions, saved, and those for this one only.
     scripts: Area,
     session_scripts: Area,
+    /// Its declarativeNetRequest state, kept: "enabled", the static
+    /// rulesets it turned on when not the manifest's; "disabled", rule
+    /// ids it turned off by ruleset; "dynamic", its dynamic rules. And its
+    /// session rules, under "rules", for this session only.
+    dnr: Area,
+    dnr_session: Area,
+    /// Its rules as compiled content rule lists, in every tab.
+    filters: std.ArrayList(*c.WebKitUserContentFilter) = .empty,
+    /// Counts its rules' changes, so a compile overtaken by another is
+    /// dropped.
+    filter_gen: u32 = 0,
     background: ?*View = null,
     /// Its pages that its background page was asked to open.
     opening: std.ArrayList(Opening) = .empty,
@@ -281,6 +293,8 @@ pub const Engine = struct {
     dir: [:0]const u8,
     /// `extension-data/`, where they keep their storage.
     data_dir: [:0]const u8,
+    /// Where the add-ons' declarativeNetRequest rules are kept compiled.
+    filter_store: *c.WebKitUserContentFilterStore,
     lang: []const u8,
     addons: std.ArrayList(*AddOn) = .empty,
     views: std.ArrayList(*View) = .empty,
@@ -323,6 +337,10 @@ pub const Engine = struct {
         defer gpa.free(list);
         const data = main.dataPath(env, "extension-data/x") orelse return error.NoDataDirectory;
         defer gpa.free(data);
+        const filters = main.dataPath(env, "content-filters/x") orelse return error.NoDataDirectory;
+        defer gpa.free(filters);
+        const filters_dir = try gpa.dupeSentinel(u8, std.fs.path.dirname(filters).?, 0);
+        defer gpa.free(filters_dir);
         const e = try gpa.create(Engine);
         e.* = .{
             .app = app,
@@ -332,6 +350,7 @@ pub const Engine = struct {
             .data_dir = try gpa.dupeSentinel(u8, std.fs.path.dirname(data).?, 0),
             .lang = manifest_mod.uiLanguage(env.get("LC_ALL") orelse env.get("LC_MESSAGES") orelse env.get("LANG")),
             .jsc = c.jsc_context_new() orelse return error.NoJavaScriptContext,
+            .filter_store = c.webkit_user_content_filter_store_new(filters_dir.ptr) orelse return error.NoFilterStore,
         };
         const ctx = c.webkit_web_context_get_default();
         c.webkit_web_context_register_uri_scheme(ctx, scheme, &onSchemeRequest, e, null);
@@ -434,6 +453,8 @@ pub const Engine = struct {
             .session = .{ .gpa = gpa },
             .scripts = Area.load(gpa, e.storagePath(key, "scripts")),
             .session_scripts = .{ .gpa = gpa },
+            .dnr = Area.load(gpa, e.storagePath(key, "dnr")),
+            .dnr_session = .{ .gpa = gpa },
         };
         // Moved into the add-on: the arena is its own from here.
         arena = std.heap.ArenaAllocator.init(gpa);
@@ -478,6 +499,9 @@ pub const Engine = struct {
         a.session.deinit();
         a.scripts.deinit();
         a.session_scripts.deinit();
+        a.dnr.deinit();
+        a.dnr_session.deinit();
+        dropFilters(a);
         gpa.free(a.action.title);
         gpa.free(a.action.popup);
         gpa.free(a.action.badge);
@@ -535,6 +559,7 @@ pub const Engine = struct {
         }
         // Told once its background has loaded (see `View.onLoad`).
         a.pending_startup = startup and a.install_reason == null;
+        updateFilters(e, a);
     }
 
     /// Stops `a`: its pages, ports, frames, alarms and menus.
@@ -583,9 +608,14 @@ pub const Engine = struct {
         a.alarms.clearRetainingCapacity();
         for (a.menus.items) |*m| freeMenu(m);
         a.menus.clearRetainingCapacity();
-        // Scripts registered for this session go with the add-on's run.
+        // Scripts and rules registered for this session go with the
+        // add-on's run, and its rules stop.
         a.session_scripts.deinit();
         a.session_scripts = .{ .gpa = gpa };
+        a.dnr_session.deinit();
+        a.dnr_session = .{ .gpa = gpa };
+        a.filter_gen +%= 1;
+        dropFilters(a);
         e.app.redraw();
     }
 
@@ -712,6 +742,12 @@ pub const Engine = struct {
         try root.rename(st.tmp, root, id, io);
         const a = try e.load(id);
         a.install_reason = reason;
+        // An update turns its rulesets back to what the manifest says.
+        if (previous != null) {
+            var ch: std.Io.Writer.Discarding = .init(&.{});
+            a.dnr.remove(.{ .string = "enabled" }, &ch.writer) catch {};
+            a.dnr.remove(.{ .string = "disabled" }, &ch.writer) catch {};
+        }
         if (previous) |p| a.previous_version = try a.allocator().dupe(u8, p);
         try e.addons.append(gpa, a);
         a.enabled = on;
@@ -755,6 +791,7 @@ pub const Engine = struct {
             defer dir.close(e.io);
             dir.deleteTree(e.io, a.key) catch {};
         } else |_| {}
+        forgetFilters(e, a.key, "");
         if (a.uninstall_url.len > 0) e.app.openInTab(a.uninstall_url);
         e.free(a);
     }
@@ -1323,6 +1360,7 @@ fn sync(e: *Engine, v: *View) void {
     }
     c.webkit_user_content_manager_remove_all_scripts(v.ucm);
     c.webkit_user_content_manager_remove_all_style_sheets(v.ucm);
+    c.webkit_user_content_manager_remove_all_filters(v.ucm);
     main.addPageScripts(v.ucm);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -1361,6 +1399,7 @@ fn fillFor(e: *Engine, v: *View, a: *AddOn, ar: Allocator) !void {
     // Its content scripts, and the API they use, in its world.
     try link(v, a, false);
     addScript(v.ucm, try shim(e, ar, a, v, false), true, true, a.world.ptr, &.{}, &.{});
+    for (a.filters.items) |f| c.webkit_user_content_manager_add_filter(v.ucm, f);
     for (a.manifest.content_scripts) |cs| try addContentScript(v, a, ar, cs);
     for ([_]*const Area{ &a.scripts, &a.session_scripts }) |area| for (area.map.values()) |json| {
         const cs = registeredScript(ar, a, json) catch continue;
@@ -5164,25 +5203,460 @@ fn emptyList(cl: *Call) !Answer {
     return .now;
 }
 
-// ---- what is accepted and not acted on ----
+// ---- declarativeNetRequest ----
 
-/// declarativeNetRequest: rules are taken and not applied.
-fn dnr(cl: *Call) !Answer {
-    cl.addon.logOnce("calls browser.{s}: declarativeNetRequest rules are accepted but not applied", cl.name);
+/// Each add-on's static rulesets, dynamic and session rules become
+/// content rule lists (src/dnr.zig) that WebKit checks every request of
+/// every tab against. Compiled lists are kept in the filter store by
+/// `<key>-<hash of what made them>-<n>`, so a start with the same rules
+/// only loads them; new rules are translated on a thread and compiled
+/// by WebKit, and the tabs take them once they are ready.
+
+/// The rules an add-on's compile reads, gathered on the main thread.
+const FilterJob = struct {
+    e: *Engine,
+    key: []u8 = &.{},
+    gen: u32,
+    /// `<key>-<hash>-`, the start of its lists' identifiers.
+    prefix: [:0]u8 = @constCast(""),
+    /// Its enabled rulesets' files, and the ids each has turned off.
+    files: std.ArrayList([:0]u8) = .empty,
+    disabled: std.ArrayList([]u8) = .empty,
+    dynamic: []u8 = &.{},
+    session: []u8 = &.{},
+    /// The lists' JSON, once translated; then the compiled lists.
+    lists: []const []const u8 = &.{},
+    arena: std.heap.ArenaAllocator,
+    filters: std.ArrayList(*c.WebKitUserContentFilter) = .empty,
+    waiting: usize = 0,
+    failed: bool = false,
+    stats: dnr_mod.Stats = .{},
+
+    fn destroy(j: *FilterJob) void {
+        for (j.files.items) |f| gpa.free(f);
+        j.files.deinit(gpa);
+        for (j.disabled.items) |d| gpa.free(d);
+        j.disabled.deinit(gpa);
+        for (j.filters.items) |f| c.webkit_user_content_filter_unref(f);
+        j.filters.deinit(gpa);
+        gpa.free(j.dynamic);
+        gpa.free(j.session);
+        gpa.free(j.prefix);
+        gpa.free(j.key);
+        j.arena.deinit();
+        gpa.destroy(j);
+    }
+};
+
+fn hasDnr(a: *const AddOn) bool {
+    return a.has("declarativeNetRequest") or a.has("declarativeNetRequestWithHostAccess");
+}
+
+/// The static rulesets of `a` that are on.
+fn rulesetEnabled(a: *const AddOn, rs: manifest_mod.Ruleset) bool {
+    const json = a.dnr.map.get("enabled") orelse return rs.enabled;
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    jstr(&w, rs.id) catch return false;
+    return std.mem.indexOf(u8, json, w.buffered()) != null;
+}
+
+fn dropFilters(a: *AddOn) void {
+    for (a.filters.items) |f| c.webkit_user_content_filter_unref(f);
+    a.filters.clearRetainingCapacity();
+}
+
+/// Compiles `a`'s rules anew, or loads them as compiled before, and
+/// gives them to the tabs.
+fn updateFilters(e: *Engine, a: *AddOn) void {
+    a.filter_gen +%= 1;
+    if (!a.running or !hasDnr(a)) {
+        if (a.filters.items.len > 0) {
+            dropFilters(a);
+            refill(e);
+        }
+        return;
+    }
+    const j = gpa.create(FilterJob) catch return;
+    j.* = .{ .e = e, .gen = a.filter_gen, .arena = .init(gpa) };
+    j.key = gpa.dupe(u8, a.key) catch return j.destroy();
+    j.dynamic = gpa.dupe(u8, a.dnr.map.get("dynamic") orelse "[]") catch return j.destroy();
+    j.session = gpa.dupe(u8, a.dnr_session.map.get("rules") orelse "[]") catch return j.destroy();
+    // What the lists are made from: the add-on as installed, its
+    // rulesets turned on and rules turned off, and its other rules.
+    var h = std.hash.Wyhash.init(dnr_mod.version);
+    h.update(a.manifest_json);
+    h.update(a.manifest.version);
+    for (a.manifest.rulesets) |rs| {
+        if (!rulesetEnabled(a, rs)) continue;
+        const path = filePath(gpa, a, rs.path) orelse continue;
+        j.files.append(gpa, path) catch return j.destroy();
+        h.update(rs.id);
+        h.update(&.{0});
+        const off = disabledIds(j.arena.allocator(), a, rs.id);
+        j.disabled.append(gpa, gpa.dupe(u8, off) catch return j.destroy()) catch return j.destroy();
+        h.update(off);
+    }
+    h.update(j.dynamic);
+    h.update(&.{0});
+    h.update(j.session);
+    j.prefix = std.fmt.allocPrintSentinel(gpa, "{s}-{x:0>16}-", .{ a.key, h.final() }, 0) catch return j.destroy();
+    c.webkit_user_content_filter_store_fetch_identifiers(e.filter_store, null, &onFilterIds, j);
+}
+
+/// The ids ruleset `id` of `a` has turned off, as a JSON list.
+fn disabledIds(ar: std.mem.Allocator, a: *const AddOn, id: []const u8) []const u8 {
+    const json = a.dnr.map.get("disabled") orelse return "[]";
+    const v = std.json.parseFromSliceLeaky(Value, ar, json, .{}) catch return "[]";
+    if (v != .object) return "[]";
+    const ids = v.object.get(id) orelse return "[]";
+    return std.json.Stringify.valueAlloc(ar, ids, .{}) catch "[]";
+}
+
+/// The job's add-on, if it is still there and its rules have not
+/// changed since.
+fn jobAddOn(j: *FilterJob) ?*AddOn {
+    const a = j.e.byKey(j.key) orelse return null;
+    return if (a.filter_gen == j.gen and a.running) a else null;
+}
+
+fn onFilterIds(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const j: *FilterJob = @ptrCast(@alignCast(data));
+    const ids = c.webkit_user_content_filter_store_fetch_identifiers_finish(@ptrCast(src), res);
+    defer c.g_strfreev(ids);
+    if (jobAddOn(j) == null) return j.destroy();
+    // Compiled before: load them.
+    var n: usize = 0;
+    if (ids) |list| {
+        var i: usize = 0;
+        while (list[i]) |id| : (i += 1) {
+            if (!std.mem.startsWith(u8, std.mem.span(id), j.prefix)) continue;
+            n += 1;
+        }
+        if (n > 0) {
+            j.waiting = n;
+            i = 0;
+            while (list[i]) |id| : (i += 1) if (std.mem.startsWith(u8, std.mem.span(id), j.prefix))
+                c.webkit_user_content_filter_store_load(j.e.filter_store, id, null, &onFilterLoaded, j);
+            return;
+        }
+    }
+    _ = std.Thread.spawn(.{}, translateFilters, .{j}) catch {
+        log("[{s}] its declarativeNetRequest rules could not be translated", .{j.key});
+        return j.destroy();
+    };
+}
+
+/// On its own thread: reads and translates the job's rules, then goes
+/// back to the main loop to have them compiled.
+fn translateFilters(j: *FilterJob) void {
+    const ar = j.arena.allocator();
+    var rules: std.ArrayList(Value) = .empty;
+    for (j.files.items, j.disabled.items) |path, off| {
+        const text = history.readFile(ar, path) orelse continue;
+        const v = std.json.parseFromSliceLeaky(Value, ar, text, .{}) catch continue;
+        const ids = std.json.parseFromSliceLeaky(Value, ar, off, .{}) catch Value{ .array = .init(ar) };
+        if (v != .array) continue;
+        for (v.array.items) |r| {
+            if (ids == .array and r == .object) if (r.object.get("id")) |id| {
+                const skip = for (ids.array.items) |x| {
+                    if (x == .integer and id == .integer and x.integer == id.integer) break true;
+                } else false;
+                if (skip) continue;
+            };
+            rules.append(ar, r) catch {};
+        }
+    }
+    for ([_][]const u8{ j.dynamic, j.session }) |text| {
+        const v = std.json.parseFromSliceLeaky(Value, ar, text, .{}) catch continue;
+        if (v == .array) rules.appendSlice(ar, v.array.items) catch {};
+    }
+    j.stats = dnr_mod.translate(ar, rules.items) catch .{};
+    j.lists = j.stats.lists;
+    _ = c.g_idle_add(&compileFilters, j);
+}
+
+fn compileFilters(data: ?*anyopaque) callconv(.c) c.gboolean {
+    const j: *FilterJob = @ptrCast(@alignCast(data));
+    const a = jobAddOn(j) orelse {
+        j.destroy();
+        return 0;
+    };
+    if (j.stats.skipped > 0) log("[{s}] {d} of its {d} declarativeNetRequest rules are not supported and are left out", .{ a.name, j.stats.skipped, j.stats.read });
+    if (j.lists.len == 0) {
+        finishFilters(j);
+        return 0;
+    }
+    j.waiting = j.lists.len;
+    for (j.lists, 0..) |list, i| {
+        const id = std.fmt.allocPrintSentinel(j.arena.allocator(), "{s}{d}", .{ j.prefix, i }, 0) catch {
+            j.waiting -= 1;
+            j.failed = true;
+            continue;
+        };
+        const bytes = c.g_bytes_new(list.ptr, list.len);
+        defer c.g_bytes_unref(bytes);
+        c.webkit_user_content_filter_store_save(j.e.filter_store, id.ptr, bytes, null, &onFilterLoaded, j);
+    }
+    return 0;
+}
+
+/// One list compiled or loaded; once all are, the add-on has them.
+fn onFilterLoaded(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const j: *FilterJob = @ptrCast(@alignCast(data));
+    var err: ?*c.GError = null;
+    // The same result type answers load and save.
+    const f = c.webkit_user_content_filter_store_load_finish(@ptrCast(src), res, &err);
+    if (f) |x| {
+        j.filters.append(gpa, x) catch c.webkit_user_content_filter_unref(x);
+    } else {
+        j.failed = true;
+        if (err) |x| {
+            log("[{s}] its declarativeNetRequest rules could not be compiled: {s}", .{ j.key, std.mem.span(x.message) });
+            c.g_error_free(x);
+        }
+    }
+    j.waiting -= 1;
+    if (j.waiting == 0) finishFilters(j);
+}
+
+fn finishFilters(j: *FilterJob) void {
+    defer j.destroy();
+    const a = jobAddOn(j) orelse return;
+    if (j.failed) return;
+    dropFilters(a);
+    a.filters.appendSlice(gpa, j.filters.items) catch return;
+    j.filters.clearRetainingCapacity();
+    forgetFilters(j.e, a.key, j.prefix);
+    refill(j.e);
+}
+
+/// Removes the compiled lists of the add-on with `key` but those
+/// starting with `keep`.
+fn forgetFilters(e: *Engine, key: []const u8, keep: []const u8) void {
+    const ctx = gpa.create(Forget) catch return;
+    ctx.* = .{ .e = e, .key = gpa.dupe(u8, key) catch return gpa.destroy(ctx), .keep = gpa.dupe(u8, keep) catch return gpa.destroy(ctx) };
+    c.webkit_user_content_filter_store_fetch_identifiers(e.filter_store, null, &onForgetIds, ctx);
+}
+
+const Forget = struct { e: *Engine, key: []u8, keep: []u8 };
+
+fn onFilterRemoved(src: ?*c.GObject, res: ?*c.GAsyncResult, _: ?*anyopaque) callconv(.c) void {
+    _ = c.webkit_user_content_filter_store_remove_finish(@ptrCast(src), res, null);
+}
+
+fn onForgetIds(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+    const ctx: *Forget = @ptrCast(@alignCast(data));
+    defer {
+        gpa.free(ctx.key);
+        gpa.free(ctx.keep);
+        gpa.destroy(ctx);
+    }
+    const ids = c.webkit_user_content_filter_store_fetch_identifiers_finish(@ptrCast(src), res) orelse return;
+    defer c.g_strfreev(ids);
+    var i: usize = 0;
+    while (ids[i]) |id| : (i += 1) {
+        const s = std.mem.span(id);
+        if (s.len <= ctx.key.len or !std.mem.startsWith(u8, s, ctx.key) or s[ctx.key.len] != '-') continue;
+        if (ctx.keep.len > 0 and std.mem.startsWith(u8, s, ctx.keep)) continue;
+        c.webkit_user_content_filter_store_remove(ctx.e.filter_store, id, null, &onFilterRemoved, null);
+    }
+}
+
+// ---- declarativeNetRequest calls ----
+
+/// A DNR rule checked as Chrome checks one, its message when it is not.
+fn ruleProblem(r: Value) ?[]const u8 {
+    if (r != .object) return "a rule must be an object";
+    const id = r.object.get("id") orelse return "a rule needs an id";
+    if (id != .integer or id.integer < 1) return "a rule's id must be a positive integer";
+    if (r.object.get("priority")) |p| if (p != .integer or p.integer < 1) return "a rule's priority must be a positive integer";
+    const action = r.object.get("action") orelse return "a rule needs an action";
+    if (action != .object) return "a rule's action must be an object";
+    const kind = fieldStr(action.object, "type") orelse return "a rule's action needs a type";
+    const kinds = [_][]const u8{ "block", "redirect", "allow", "upgradeScheme", "modifyHeaders", "allowAllRequests" };
+    if (!containsStr(&kinds, kind)) return "a rule's action type is not known";
+    if (r.object.get("condition")) |cnd| if (cnd != .object) return "a rule's condition must be an object";
+    return null;
+}
+
+/// The rule list `json` holds, with those whose ids are in `remove`
+/// taken out and `add` checked and put in.
+fn updateRules(cl: *Call, json: []const u8, remove: Value, add: Value, max: usize) ![]const u8 {
+    const now = try std.json.parseFromSliceLeaky(Value, cl.a, json, .{});
+    var out: std.ArrayList(Value) = .empty;
+    for (now.array.items) |r| {
+        const id = r.object.get("id").?.integer;
+        const gone = remove == .array and for (remove.array.items) |x| {
+            if (x == .integer and x.integer == id) break true;
+        } else false;
+        if (!gone) try out.append(cl.a, r);
+    }
+    if (add != .null and add != .array) return cl.fail("addRules must be a list", .{});
+    if (add == .array) for (add.array.items) |r| {
+        if (ruleProblem(r)) |m| return cl.fail("{s}", .{m});
+        const id = r.object.get("id").?.integer;
+        for (out.items) |x| if (x.object.get("id").?.integer == id) return cl.fail("Rule with id {d} does not have a unique ID.", .{id});
+        try out.append(cl.a, r);
+    };
+    if (out.items.len > max) return cl.fail("The number of rules exceeds the maximum of {d}.", .{max});
+    return std.json.Stringify.valueAlloc(cl.a, out.items, .{});
+}
+
+/// `rules` (JSON) but those `filter.ruleIds` leaves out.
+fn writeRules(cl: *Call, rules: []const u8) !Answer {
+    const f = try cl.obj(0);
+    const ids = field(f, "ruleIds");
+    if (ids != .array) {
+        try cl.out.writeAll(rules);
+        return .now;
+    }
+    const v = try std.json.parseFromSliceLeaky(Value, cl.a, rules, .{});
+    try cl.out.writeByte('[');
+    var first = true;
+    for (v.array.items) |r| {
+        const id = r.object.get("id").?.integer;
+        const want = for (ids.array.items) |x| {
+            if (x == .integer and x.integer == id) break true;
+        } else false;
+        if (!want) continue;
+        if (!first) try cl.out.writeByte(',');
+        first = false;
+        try std.json.Stringify.value(r, .{}, cl.out);
+    }
+    try cl.out.writeByte(']');
+    return .now;
+}
+
+fn setRules(cl: *Call, area: *Area, key: []const u8, json: []const u8) !void {
+    var obj: std.json.ObjectMap = .{};
+    try obj.put(cl.a, key, try std.json.parseFromSliceLeaky(Value, cl.a, json, .{}));
+    var ch: std.Io.Writer.Discarding = .init(&.{});
+    try area.set(.{ .object = obj }, &ch.writer);
+    updateFilters(cl.e, cl.addon);
+}
+
+const max_dynamic_rules = 30000;
+const max_session_rules = 5000;
+
+fn dnrUpdateDynamic(cl: *Call) !Answer {
+    const o = try cl.obj(0);
+    const json = try updateRules(cl, cl.addon.dnr.map.get("dynamic") orelse "[]", field(o, "removeRuleIds"), field(o, "addRules"), max_dynamic_rules);
+    try setRules(cl, &cl.addon.dnr, "dynamic", json);
+    return .now;
+}
+
+fn dnrGetDynamic(cl: *Call) !Answer {
+    return writeRules(cl, cl.addon.dnr.map.get("dynamic") orelse "[]");
+}
+
+fn dnrUpdateSession(cl: *Call) !Answer {
+    const o = try cl.obj(0);
+    const json = try updateRules(cl, cl.addon.dnr_session.map.get("rules") orelse "[]", field(o, "removeRuleIds"), field(o, "addRules"), max_session_rules);
+    try setRules(cl, &cl.addon.dnr_session, "rules", json);
+    return .now;
+}
+
+fn dnrGetSession(cl: *Call) !Answer {
+    return writeRules(cl, cl.addon.dnr_session.map.get("rules") orelse "[]");
+}
+
+fn dnrUpdateEnabledRulesets(cl: *Call) !Answer {
+    const a = cl.addon;
+    const o = try cl.obj(0);
+    const off = try stringsOf(cl.a, field(o, "disableRulesetIds"));
+    const on = try stringsOf(cl.a, field(o, "enableRulesetIds"));
+    for ([_][]const []const u8{ off, on }) |ids| for (ids) |id| {
+        const known = for (a.manifest.rulesets) |rs| {
+            if (std.mem.eql(u8, rs.id, id)) break true;
+        } else false;
+        if (!known) return cl.fail("Invalid ruleset id: {s}.", .{id});
+    };
+    var list: std.ArrayList(Value) = .empty;
+    for (a.manifest.rulesets) |rs| {
+        const want = if (containsStr(on, rs.id)) true else if (containsStr(off, rs.id)) false else rulesetEnabled(a, rs);
+        if (want) try list.append(cl.a, .{ .string = rs.id });
+    }
+    const json = try std.json.Stringify.valueAlloc(cl.a, list.items, .{});
+    try setRules(cl, &a.dnr, "enabled", json);
+    return .now;
+}
+
+fn dnrGetEnabledRulesets(cl: *Call) !Answer {
+    try cl.out.writeByte('[');
+    var first = true;
+    for (cl.addon.manifest.rulesets) |rs| if (rulesetEnabled(cl.addon, rs)) {
+        if (!first) try cl.out.writeByte(',');
+        first = false;
+        try jstr(cl.out, rs.id);
+    };
+    try cl.out.writeByte(']');
+    return .now;
+}
+
+fn dnrUpdateStaticRules(cl: *Call) !Answer {
+    const a = cl.addon;
+    const o = try cl.obj(0);
+    const id = fieldStr(o, "rulesetId") orelse return cl.fail("rulesetId must be given", .{});
+    const known = for (a.manifest.rulesets) |rs| {
+        if (std.mem.eql(u8, rs.id, id)) break true;
+    } else false;
+    if (!known) return cl.fail("Invalid ruleset id: {s}.", .{id});
+    var all: std.json.ObjectMap = .{};
+    if (a.dnr.map.get("disabled")) |json| {
+        const v = try std.json.parseFromSliceLeaky(Value, cl.a, json, .{});
+        if (v == .object) all = v.object;
+    }
+    var ids: std.ArrayList(Value) = .empty;
+    if (all.get(id)) |v| if (v == .array) try ids.appendSlice(cl.a, v.array.items);
+    const enable = field(o, "enableRuleIds");
+    const disable = field(o, "disableRuleIds");
+    var keep: std.ArrayList(Value) = .empty;
+    for (ids.items) |x| {
+        const back = enable == .array and for (enable.array.items) |y| {
+            if (y == .integer and x == .integer and y.integer == x.integer) break true;
+        } else false;
+        if (!back) try keep.append(cl.a, x);
+    }
+    if (disable == .array) for (disable.array.items) |y| if (y == .integer) {
+        const have = for (keep.items) |x| {
+            if (x == .integer and x.integer == y.integer) break true;
+        } else false;
+        if (!have) try keep.append(cl.a, y);
+    };
+    try all.put(cl.a, id, .{ .array = .fromOwnedSlice(cl.a, keep.items) });
+    const json = try std.json.Stringify.valueAlloc(cl.a, Value{ .object = all }, .{});
+    try setRules(cl, &a.dnr, "disabled", json);
+    return .now;
+}
+
+fn dnrGetDisabledRuleIds(cl: *Call) !Answer {
+    const id = fieldStr(try cl.obj(0), "rulesetId") orelse return cl.fail("rulesetId must be given", .{});
+    try cl.out.writeAll(disabledIds(cl.a, cl.addon, id));
+    return .now;
+}
+
+fn dnrIsRegexSupported(cl: *Call) !Answer {
+    const re = fieldStr(try cl.obj(0), "regex") orelse return cl.fail("regex must be given", .{});
+    try cl.out.writeAll(if (dnr_mod.regexSupported(re)) "{\"isSupported\":true}" else "{\"isSupported\":false,\"reason\":\"syntaxError\"}");
+    return .now;
+}
+
+fn dnrAvailableStaticRuleCount(cl: *Call) !Answer {
+    try cl.out.writeAll("300000");
+    return .now;
+}
+
+/// What is not done: matched-rule reports, as WebKit does not say
+/// which rule matched.
+fn dnrUnsupported(cl: *Call) !Answer {
+    cl.addon.logOnce("calls browser.{s}, which is not supported", cl.name);
     const n = cl.name["declarativeNetRequest.".len..];
-    if (std.mem.eql(u8, n, "isRegexSupported")) {
-        try cl.out.writeAll("{\"isSupported\":true}");
-    } else if (std.mem.eql(u8, n, "getAvailableStaticRuleCount")) {
-        try cl.out.writeAll("30000");
-    } else if (std.mem.eql(u8, n, "testMatchOutcome")) {
+    if (std.mem.eql(u8, n, "testMatchOutcome")) {
         try cl.out.writeAll("{\"matchedRules\":[]}");
     } else if (std.mem.eql(u8, n, "getMatchedRules")) {
         try cl.out.writeAll("{\"rulesMatchedInfo\":[]}");
-    } else if (std.mem.eql(u8, n, "getEnabledRulesets")) {
-        try cl.out.writeByte('[');
-        // The rulesets the manifest enables.
-        try cl.out.writeByte(']');
-    } else if (std.mem.startsWith(u8, n, "get")) try cl.out.writeAll("[]");
+    }
     return .now;
 }
 
@@ -5258,19 +5732,19 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "management.setEnabled", managementSetEnabled },
     .{ "management.getPermissionWarningsByManifest", emptyList },
     .{ "webRequest.handlerBehaviorChanged", nothing },
-    .{ "declarativeNetRequest.updateDynamicRules", dnr },
-    .{ "declarativeNetRequest.getDynamicRules", dnr },
-    .{ "declarativeNetRequest.updateSessionRules", dnr },
-    .{ "declarativeNetRequest.getSessionRules", dnr },
-    .{ "declarativeNetRequest.updateEnabledRulesets", dnr },
-    .{ "declarativeNetRequest.getEnabledRulesets", dnr },
-    .{ "declarativeNetRequest.updateStaticRules", dnr },
-    .{ "declarativeNetRequest.getDisabledRuleIds", dnr },
-    .{ "declarativeNetRequest.getAvailableStaticRuleCount", dnr },
-    .{ "declarativeNetRequest.isRegexSupported", dnr },
-    .{ "declarativeNetRequest.testMatchOutcome", dnr },
-    .{ "declarativeNetRequest.setExtensionActionOptions", dnr },
-    .{ "declarativeNetRequest.getMatchedRules", dnr },
+    .{ "declarativeNetRequest.updateDynamicRules", dnrUpdateDynamic },
+    .{ "declarativeNetRequest.getDynamicRules", dnrGetDynamic },
+    .{ "declarativeNetRequest.updateSessionRules", dnrUpdateSession },
+    .{ "declarativeNetRequest.getSessionRules", dnrGetSession },
+    .{ "declarativeNetRequest.updateEnabledRulesets", dnrUpdateEnabledRulesets },
+    .{ "declarativeNetRequest.getEnabledRulesets", dnrGetEnabledRulesets },
+    .{ "declarativeNetRequest.updateStaticRules", dnrUpdateStaticRules },
+    .{ "declarativeNetRequest.getDisabledRuleIds", dnrGetDisabledRuleIds },
+    .{ "declarativeNetRequest.getAvailableStaticRuleCount", dnrAvailableStaticRuleCount },
+    .{ "declarativeNetRequest.isRegexSupported", dnrIsRegexSupported },
+    .{ "declarativeNetRequest.testMatchOutcome", dnrUnsupported },
+    .{ "declarativeNetRequest.setExtensionActionOptions", nothing },
+    .{ "declarativeNetRequest.getMatchedRules", dnrUnsupported },
     .{ "scripting.executeScript", scriptingExecuteScript },
     .{ "scripting.insertCSS", scriptingInsertCss },
     .{ "scripting.removeCSS", scriptingRemoveCss },
