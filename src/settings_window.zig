@@ -16,11 +16,13 @@ const App = main.App;
 const settings = @import("settings.zig");
 const addons_page = @import("addons_page.zig");
 const downloads = @import("downloads.zig");
+const icons = @import("icons.zig");
 
 const gpa = std.heap.c_allocator;
 
 pub const Section = enum { general, search, privacy, addons };
 const titles = [_][]const u8{ "General", "Search", "Privacy", "Add-ons" };
+const section_icons = [_]icons.Name{ .@"preferences-system", .@"system-search", .@"preferences-system-privacy", .@"package-x-generic" };
 
 const side_w = 150;
 
@@ -87,7 +89,9 @@ pub const Window = struct {
         const app = w.app;
         const pal = &u.theme.palette;
         const f = u.theme.fonts.normal;
-        const lh = u.theme.metrics.line_height + 10;
+        // Each section's icon before its title.
+        const ip: i32 = @intCast(app.section_icons.px);
+        const lh = @max(u.theme.metrics.line_height, ip) + 10;
         // The sections, down the left side.
         const side: Rect = .{ .w = side_w, .h = w.win.height };
         u.fill(side, pal.white);
@@ -96,7 +100,12 @@ pub const Window = struct {
         for (titles[0..n], 0..) |t, i| {
             const row: Rect = .{ .x = 0, .y = 8 + @as(i32, @intCast(i)) * lh, .w = side.w - 1, .h = lh };
             if (@intFromEnum(w.section) == i) u.fill(row, pal.menu_highlight);
-            u.text(f, row.x + 14, row.y + @divTrunc(lh - @as(i32, @intCast(f.height)), 2), pal.black, t);
+            var tx = row.x + 14;
+            if (app.section_icons.get(section_icons[i], true)) |img| {
+                u.image(img, .{ .x = tx, .y = row.y + @divTrunc(lh - ip, 2), .w = ip, .h = ip });
+                tx += ip + 8;
+            }
+            u.text(f, tx, row.y + @divTrunc(lh - @as(i32, @intCast(f.height)), 2), pal.black, t);
             if (u.event == .press and row.contains(u.pointer)) {
                 w.show(@enumFromInt(i));
                 u.event = .none;

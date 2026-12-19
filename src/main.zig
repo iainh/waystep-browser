@@ -252,6 +252,8 @@ pub const App = struct {
     history: History,
     bookmarks: Bookmarks,
     icons: icons.Icons,
+    /// The Settings window's section icons, larger than the toolbar's.
+    section_icons: icons.Icons,
     /// The pages' icons, for the tabs and the bookmarks.
     favicons: Favicons = undefined,
     /// The dialog editing a bookmark, over the page.
@@ -2360,6 +2362,8 @@ pub fn main(init: std.process.Init) !void {
         .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
         // 16 pixels at the toolkit's 12-pixel font, larger with it.
         .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(16, u.theme.metrics.button_height - 8))),
+        // 24 pixels at the 12-pixel font.
+        .section_icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(24, u.theme.metrics.button_height))),
         .home = home,
         .settings = settings.Settings.load(gpa, dataPath(init.environ_map, "settings")),
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },

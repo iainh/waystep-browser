@@ -1,4 +1,4 @@
-//! The toolbar's icons, from the user's icon theme (the toolkit's
+//! The toolbar's and the Settings window's icons, from the user's icon theme (the toolkit's
 //! icon_theme finds them: the theme, the themes it inherits, Adwaita,
 //! then hicolor), loaded once each and kept. An SVG is drawn at twice
 //! the size asked for, so it stays sharp on outputs that scale; the
@@ -21,6 +21,11 @@ pub const Name = enum {
     @"non-starred",
     @"go-home",
     @"open-menu",
+    // The Settings window's sections.
+    @"preferences-system",
+    @"system-search",
+    @"preferences-system-privacy",
+    @"package-x-generic",
 };
 
 pub const Icons = struct {
