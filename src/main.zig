@@ -14,7 +14,8 @@
 //! The Settings window (src/settings_window.zig) sets session restore,
 //! the home page, the search engine, the zoom level pages open at,
 //! text-only zoom, JavaScript and the download folder (src/settings.zig),
-//! and manages the add-ons (src/addons_page.zig).
+//! and manages the add-ons (src/addons_page.zig). What another browser
+//! running saves to the settings reaches this one too.
 //!
 //!   waystep-browser [URL...]
 //!
@@ -1184,18 +1185,42 @@ pub const App = struct {
                 p.note = "Cookies, caches and the sites' storage were cleared.";
                 return;
             },
-            .changed => {},
-            .zoom => |old| {
-                // Tabs at the old level go to the new one; those zoomed
-                // by hand stay.
-                for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old) < 0.001)
-                    c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
-            },
+            .changed => app.applySettings(app.settings.zoomLevel()),
+            .zoom => |old| app.applySettings(old),
+        }
+        app.settings.save();
+    }
+
+    /// Puts the settings to use. Tabs at `old_zoom`, the level pages
+    /// opened at before, go to the new one; those zoomed by hand stay.
+    fn applySettings(app: *App, old_zoom: f64) void {
+        if (@abs(app.settings.zoomLevel() - old_zoom) > 0.001) {
+            for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old_zoom) < 0.001)
+                c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
         }
         app.downloads.folder = app.settings.download_dir;
         app.applyWebSettings();
-        app.settings.save();
-        app.win.redraw();
+        app.redraw();
+    }
+
+    /// Watches the settings file, so what another browser running saves
+    /// reaches this one.
+    fn watchSettings(app: *App) void {
+        const p = app.settings.path orelse return;
+        const file = c.g_file_new_for_path(p.ptr) orelse return;
+        defer c.g_object_unref(file);
+        const m = c.g_file_monitor_file(file, c.G_FILE_MONITOR_NONE, null, null) orelse return;
+        connect(m, "changed", &onSettingsFile, app);
+    }
+
+    /// The settings file was written, replaced or removed: it is read
+    /// again, and what changed is put to use. This browser's own saves
+    /// read back the same and change nothing.
+    fn onSettingsFile(_: *c.GFileMonitor, _: *c.GFile, _: ?*c.GFile, _: c.GFileMonitorEvent, app: *App) callconv(.c) void {
+        const old_zoom = app.settings.zoomLevel();
+        if (!app.settings.reload()) return;
+        app.applySettings(old_zoom);
+        if (app.settings_window) |w| w.page.reloaded(gpa, w.ui.focus, &app.settings);
     }
 
     /// The add-ons' toolbar buttons, ending at `right`; returns the
@@ -2304,6 +2329,7 @@ pub fn main(init: std.process.Init) !void {
     app.downloads.folder = app.settings.download_dir;
     app.web_settings = c.webkit_settings_new() orelse return error.NoSettings;
     app.applyWebSettings();
+    app.watchSettings();
     no_audio_sink = !hasAudioSink();
     if (no_audio_sink) std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
     guardMedia(app.web_settings);

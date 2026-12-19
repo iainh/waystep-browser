@@ -153,7 +153,8 @@ history and bookmarks stay. Escape or Ctrl+W closes the window. While
 there is a home page, a Home button after Reload goes to it. Private
 windows use the same settings, and their Settings window shows them
 but changes none. They are kept in
-`$XDG_DATA_HOME/waystep-browser/settings`.
+`$XDG_DATA_HOME/waystep-browser/settings`, and a change saved by one
+browser running reaches the others, private windows too, at once.
 
 ## Add-ons
 

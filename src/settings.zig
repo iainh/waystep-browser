@@ -77,6 +77,33 @@ pub const Settings = struct {
         return s;
     }
 
+    /// Reads the file again, as when another browser saved it, and takes
+    /// what it holds. Returns whether anything changed: the browser's own
+    /// saves, read back, change nothing.
+    pub fn reload(s: *Settings) bool {
+        const p = s.path orelse return false;
+        const data = history.readFile(s.gpa, p) orelse return false;
+        defer s.gpa.free(data);
+        return s.replace(data);
+    }
+
+    /// Takes the settings in `data` in place of these, keys it leaves out
+    /// at their defaults, as `load` would; returns whether any differ.
+    fn replace(s: *Settings, data: []const u8) bool {
+        var n: Settings = .{ .gpa = s.gpa, .path = s.path };
+        n.parse(data);
+        if (std.mem.eql(u8, n.home_page, s.home_page) and n.engine == s.engine and n.zoom == s.zoom and
+            n.restore == s.restore and n.zoom_text_only == s.zoom_text_only and n.javascript == s.javascript and
+            std.mem.eql(u8, n.download_dir, s.download_dir) and n.update_addons == s.update_addons)
+        {
+            n.deinit();
+            return false;
+        }
+        s.deinit();
+        s.* = n;
+        return true;
+    }
+
     fn parse(s: *Settings, data: []const u8) void {
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
@@ -185,6 +212,13 @@ pub const Page = struct {
     pub fn deinit(p: *Page, gpa: Allocator) void {
         p.home.deinit(gpa);
         p.folder.deinit(gpa);
+    }
+
+    /// The settings were read again: the fields show them, but for the
+    /// one with the keyboard (`focus`), which keeps what is being typed.
+    pub fn reloaded(p: *Page, gpa: Allocator, focus: ?Id, s: *const Settings) void {
+        if (focus != home_id) p.home.setText(gpa, s.home_page) catch {};
+        if (focus != folder_id) p.folder.setText(gpa, s.download_dir) catch {};
     }
 
     /// `changed`: `s` was changed, to be saved and applied; `zoom` gives
@@ -307,4 +341,24 @@ test "settings are read back, unknown keys and engines ignored" {
     try std.testing.expect(!s.restore and !s.update_addons);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
     try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
+}
+
+test "settings read again change only when a setting differs" {
+    var s: Settings = .{ .gpa = std.testing.allocator };
+    defer s.deinit();
+    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\n";
+    try std.testing.expect(s.replace(saved));
+    // The same, read back after a save, changes nothing.
+    try std.testing.expect(!s.replace(saved));
+    // Any one setting another browser changed is taken.
+    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes" }) |line| {
+        try std.testing.expect(s.replace(saved ++ line ++ "\n"));
+        try std.testing.expect(s.replace(saved));
+    }
+    // Keys left out go back to their defaults, as on a fresh start.
+    try std.testing.expect(s.replace("home=https://a.org/\n"));
+    try std.testing.expectEqualStrings("https://a.org/", s.home_page);
+    try std.testing.expect(s.javascript and s.restore and s.update_addons);
+    try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
+    try std.testing.expectEqualStrings("", s.download_dir);
 }
