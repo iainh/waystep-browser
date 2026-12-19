@@ -851,16 +851,24 @@ fn serve(e: *Engine, req: *c.WebKitURISchemeRequest, u: []const u8) !void {
     defer gpa.free(parts.path);
     const a = e.byKey(parts.key) orelse return error.NoSuchAddOn;
     if (!a.enabled) return error.NoSuchAddOn;
-    if (!mayLoad(e, a, req, parts.path)) {
+    const own = ownRequest(e, a, req);
+    if (!own and !match_pattern.accessible(a.manifest.web_accessible, parts.path)) {
         log("[{s}] {s} is not a web-accessible resource; refused", .{ a.name, parts.path });
         return error.NotAccessible;
     }
+    const mime = mimeType(parts.path);
+    const html = std.mem.eql(u8, mime, "text/html") or std.mem.eql(u8, mime, "application/xhtml+xml");
     const body: []u8 = if (std.mem.eql(u8, parts.path, "/" ++ generated_background) and a.manifest.background_page == null)
         try backgroundPage(a)
     else blk: {
         const full = filePath(gpa, a, parts.path) orelse return error.BadAddress;
         defer gpa.free(full);
-        break :blk history.readFile(gpa, full) orelse return error.NotFound;
+        const file = history.readFile(gpa, full) orelse return error.NotFound;
+        if (own or !html) break :blk file;
+        // A page of its own framed in someone else's page: its scripts and
+        // style sheets load in CORS mode, so they carry its Origin.
+        defer gpa.free(file);
+        break :blk try corsTags(gpa, file);
     };
     // GLib frees it with free(), as gpa allocates with malloc.
     const bytes = c.g_bytes_new_take(body.ptr, body.len);
@@ -869,13 +877,12 @@ fn serve(e: *Engine, req: *c.WebKitURISchemeRequest, u: []const u8) !void {
     defer c.g_object_unref(stream);
     const resp = c.webkit_uri_scheme_response_new(stream, @intCast(body.len));
     defer c.g_object_unref(resp);
-    const mime = mimeType(parts.path);
     c.webkit_uri_scheme_response_set_status(resp, 200, null);
     c.webkit_uri_scheme_response_set_content_type(resp, mime.ptr);
     const headers = c.soup_message_headers_new(c.SOUP_MESSAGE_HEADERS_RESPONSE);
     // Access is decided above; pages that may load a file may fetch it.
     c.soup_message_headers_append(headers, "Access-Control-Allow-Origin", "*");
-    if (std.mem.eql(u8, mime, "text/html") or std.mem.eql(u8, mime, "application/xhtml+xml")) {
+    if (html) {
         const csp = ownCsp(gpa, a.manifest.csp orelse default_csp) catch return error.OutOfMemory;
         defer gpa.free(csp);
         c.soup_message_headers_append(headers, "Content-Security-Policy", csp.ptr);
@@ -928,10 +935,9 @@ test ownCsp {
     }
 }
 
-/// Whether the request may have `path` of add-on `a`: anyone may load
-/// its web-accessible resources, and only its own pages the rest.
-fn mayLoad(e: *Engine, a: *AddOn, req: *c.WebKitURISchemeRequest, path: []const u8) bool {
-    if (match_pattern.accessible(a.manifest.web_accessible, path)) return true;
+/// Whether the request comes from add-on `a`'s own pages, which may load
+/// all its files; anyone else may load only its web-accessible resources.
+fn ownRequest(e: *Engine, a: *AddOn, req: *c.WebKitURISchemeRequest) bool {
     if (c.webkit_uri_scheme_request_get_web_view(req)) |wv| {
         const vu = c.webkit_web_view_get_uri(wv);
         // Its own view, or one its background page opened, loading the
@@ -940,11 +946,58 @@ fn mayLoad(e: *Engine, a: *AddOn, req: *c.WebKitURISchemeRequest, path: []const 
         // A tab showing one of its pages, or going to one.
         if (vu != null and std.mem.startsWith(u8, std.mem.span(vu), a.base)) return true;
     }
-    // A frame of its own in a web page, loading what it uses.
+    // A frame of its own in a web page, loading what it uses. WebKit sends
+    // no Referer from this scheme, but a CORS load carries the Origin of
+    // the page that made it, which other pages cannot fake.
     if (c.webkit_uri_scheme_request_get_http_headers(req)) |h| {
-        if (c.soup_message_headers_get_one(h, "Referer")) |ref| if (std.mem.startsWith(u8, std.mem.span(ref), a.base)) return true;
+        if (c.soup_message_headers_get_one(h, "Origin")) |o| if (std.mem.eql(u8, std.mem.span(o), std.mem.trimEnd(u8, a.base, "/"))) return true;
     }
     return false;
+}
+
+/// `html` with `crossorigin` added to each <script> and <link> tag that
+/// lacks it, so what they load is asked for in CORS mode.
+fn corsTags(a: Allocator, html: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, html, i, '<')) |lt| {
+        const name_end = for (html[lt + 1 ..], lt + 1..) |ch, j| {
+            if (!std.ascii.isAlphanumeric(ch)) break j;
+        } else html.len;
+        const name = html[lt + 1 .. name_end];
+        // The tag's end, past '>' in quoted values.
+        var end = name_end;
+        var quote: u8 = 0;
+        while (end < html.len) : (end += 1) {
+            const ch = html[end];
+            if (quote != 0) {
+                if (ch == quote) quote = 0;
+            } else if (ch == '"' or ch == '\'') quote = ch else if (ch == '>') break;
+        }
+        try out.appendSlice(a, html[i..name_end]);
+        if ((std.ascii.eqlIgnoreCase(name, "script") or std.ascii.eqlIgnoreCase(name, "link")) and
+            std.ascii.findIgnoreCase(html[name_end..end], "crossorigin") == null)
+            try out.appendSlice(a, " crossorigin");
+        i = name_end;
+    }
+    try out.appendSlice(a, html[i..]);
+    return out.toOwnedSlice(a);
+}
+
+test corsTags {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "<LINK rel=stylesheet href=a.css><Script src=a.js></Script>", "<LINK crossorigin rel=stylesheet href=a.css><Script crossorigin src=a.js></Script>" },
+        .{ "<link href=f.woff2 crossorigin><script type=module src=m.js></script>", "<link href=f.woff2 crossorigin><script crossorigin type=module src=m.js></script>" },
+        .{ "<script data-x=\"a>b\" src=a.js crossorigin>", "<script data-x=\"a>b\" src=a.js crossorigin>" },
+        .{ "<scripts><linked><p>x < y</p><link>", "<scripts><linked><p>x < y</p><link crossorigin>" },
+    };
+    for (cases) |cs| {
+        const got = try corsTags(ta, cs[0]);
+        defer ta.free(got);
+        try std.testing.expectEqualStrings(cs[1], got);
+    }
 }
 
 /// The page for a background given as scripts: each in order.
