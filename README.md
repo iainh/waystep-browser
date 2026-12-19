@@ -148,13 +148,23 @@ The browser runs Firefox add-ons (WebExtensions), Manifest V2 and the
 parts of V3 that map onto it: `action`, `host_permissions`, and a
 background `service_worker`, which runs as a background page's only
 script (as an ES module when `background.type` is `module`), so
-worker-only APIs such as `importScripts` are missing. `waystep-browser --install-addon FILE`
-installs one from an `.xpi`, as does the Add-ons page, which
-Ctrl+Shift+A or the settings page's Manage Add-ons opens: it lists
-each add-on with its icon, version and description, and turns it on
-or off, opens its options page in a tab, or removes it. Installing an
-add-on with the id of one installed replaces it and keeps its
-storage. Add-ons live in `$XDG_DATA_HOME/waystep-browser/extensions`
+worker-only APIs such as `importScripts` are missing.
+
+The Add-ons page, which Ctrl+Shift+A or the settings page's Manage
+Add-ons opens, lists each add-on with its icon, version and
+description, and turns it on or off, opens its options page in a tab,
+or removes it. It installs an `.xpi` from a path or an address typed
+in its field, and a link to an `.xpi` (such as addons.mozilla.org's
+Download file) installs it too instead of saving it. Either way the
+page first names the add-on and what it may use, and installs it on
+Add. Check for Updates looks for each add-on's newer version where its
+manifest's `update_url` lists them, else on addons.mozilla.org; each
+one found gets an Update button, and Update All updates every one. An
+update that asks for nothing new is installed at once; one that asks
+for more says what and waits for Update. An update or reinstall keeps
+the add-on's storage, and one that is off stays off.
+`waystep-browser --install-addon FILE` installs an `.xpi` without
+asking. Add-ons live in `$XDG_DATA_HOME/waystep-browser/extensions`
 and keep their storage in `extension-data`. Private windows run none.
 
 An add-on's background page runs hidden for as long as it is on. Its

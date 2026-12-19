@@ -1,7 +1,10 @@
 //! The Add-ons page, drawn over the web page as the settings page is:
 //! each installed add-on with its icon, name, version and description,
 //! a switch that turns it on or off, Options when it has an options
-//! page, and Remove; and a field that installs one from a path.
+//! page, Remove, and Update when a newer version was found; a field
+//! that installs one from a path or address; Check for Updates and
+//! Update All; and, over them, the question whether to install an add-on
+//! downloaded or read, with what it asks for.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,7 +13,7 @@ const ui = toolkit.ui;
 const Id = ui.Id;
 const Rect = ui.Rect;
 const addons = @import("addons.zig");
-const icons = @import("icons.zig");
+const addon_updates = @import("addon_updates.zig");
 
 pub const path_id = Id.of("addons-path", 0);
 
@@ -21,6 +24,8 @@ pub const Page = struct {
     note_len: usize = 0,
     /// The rows' scroll position.
     top: usize = 0,
+    /// Check for Updates was pressed: the note says what it found.
+    checked: bool = false,
 
     pub fn init(gpa: Allocator, u: *const ui.Context) !Page {
         _ = gpa;
@@ -52,10 +57,10 @@ pub const Page = struct {
         p.path.setText(std.heap.c_allocator, "") catch {};
     }
 
-    pub const Outcome = union(enum) { none, close, install, toggle: usize, options: usize, remove: usize };
+    pub const Outcome = union(enum) { none, close, install, confirm, cancel, check, update_all, toggle: usize, options: usize, remove: usize, update: usize };
 
     /// Draws and handles the page in `r`, taking the pass's event.
-    pub fn pass(p: *Page, u: *ui.Context, r: Rect, e: *addons.Engine, _: *icons.Icons) !Outcome {
+    pub fn pass(p: *Page, u: *ui.Context, r: Rect, e: *addons.Engine, updates: ?*addon_updates.Updates, pending: ?*addons.Staged) !Outcome {
         const pal = &u.theme.palette;
         const f = u.theme.fonts.normal;
         const m = u.theme.metrics;
@@ -65,20 +70,60 @@ pub const Page = struct {
         var out: Outcome = .none;
         u.text(u.theme.fonts.bold, r.x + 12, r.y + 12 + @divTrunc(bh - m.line_height, 2), pal.black, "Add-ons");
         const close_w = u.buttonWidth("Close", 70);
-        if (u.button(Id.of("addons-close", 0), .{ .x = r.x + r.w - 12 - close_w, .y = r.y + 12, .w = close_w, .h = bh }, "Close", .{})) out = .close;
+        var hx = r.x + r.w - 12 - close_w;
+        if (u.button(Id.of("addons-close", 0), .{ .x = hx, .y = r.y + 12, .w = close_w, .h = bh }, "Close", .{})) out = .close;
+        if (updates) |up| {
+            const busy = up.checking();
+            const check = if (busy) "Checking…" else "Check for Updates";
+            const cw = u.buttonWidth(check, 70);
+            hx -= cw + 8;
+            if (u.button(Id.of("addons-check", 0), .{ .x = hx, .y = r.y + 12, .w = cw, .h = bh }, check, .{ .enabled = !busy and e.addons.items.len > 0 })) out = .check;
+            const n = up.available();
+            if (n > 1) {
+                const aw = u.buttonWidth("Update All", 70);
+                hx -= aw + 8;
+                if (u.button(Id.of("addons-update-all", 0), .{ .x = hx, .y = r.y + 12, .w = aw, .h = bh }, "Update All", .{})) out = .update_all;
+            }
+        }
         var y = r.y + 12 + bh + 12;
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 12;
         const x = r.x + 24;
         const inner = @min(r.w - 48, 760);
-        // Install from a path.
+        if (pending) |st| {
+            // What it is and asks for, and whether to install it.
+            var qbuf: [400]u8 = undefined;
+            const q = if (st.replaces) |old|
+                std.fmt.bufPrint(&qbuf, "Update {s} from {s} to {s}?", .{ clip(st.name, 160), clip(old, 40), clip(st.manifest.version, 40) }) catch ""
+            else
+                std.fmt.bufPrint(&qbuf, "Add {s} {s}?", .{ clip(st.name, 200), clip(st.manifest.version, 40) }) catch "";
+            var dbuf: [1200]u8 = undefined;
+            const d = if (st.replaces != null)
+                (if (st.new_permissions.len > 0) std.fmt.bufPrint(&dbuf, "It now also asks for: {s}", .{clip(st.new_permissions, 1100)}) catch "" else "It asks for nothing new.")
+            else
+                std.fmt.bufPrint(&dbuf, "It may use: {s}", .{if (st.permissions.len > 0) clip(st.permissions, 1100) else "nothing beyond its own pages"}) catch "";
+            const dh = u.wrapHeight(f, inner - 16, d);
+            const box: Rect = .{ .x = x - 8, .y = y, .w = inner + 16, .h = 8 + m.line_height + 4 + dh + 8 + bh + 10 };
+            u.fill(box, pal.white);
+            if (u.painting()) u.canvas().outline(box, pal.outline);
+            u.text(u.theme.fonts.bold, x, y + 8, pal.black, q);
+            u.label(.{ .x = x - 4, .y = y + 8 + m.line_height + 4, .w = inner - 8, .h = dh }, d, .{ .wrap = true });
+            const by = box.y + box.h - bh - 10;
+            const ok = if (st.replaces != null) "Update" else "Add";
+            const ow = u.buttonWidth(ok, 70);
+            if (u.button(Id.of("addons-confirm", 0), .{ .x = x, .y = by, .w = ow, .h = bh }, ok, .{})) out = .confirm;
+            const cw = u.buttonWidth("Cancel", 70);
+            if (u.button(Id.of("addons-cancel", 0), .{ .x = x + ow + 8, .y = by, .w = cw, .h = bh }, "Cancel", .{})) out = .cancel;
+            y += box.h + 12;
+        }
+        // Install from a path or address.
         const ty = @divTrunc(bh - @as(i32, @intCast(f.height)), 2);
-        const lbl = "Install from file";
+        const lbl = "Install from file or address";
         u.text(f, x, y + ty, pal.black, lbl);
         const lw = ui.textWidth(f, lbl) + 12;
         const iw = u.buttonWidth("Install", 70);
         const fw = @max(80, inner - lw - iw - 8);
-        if (try u.textField(path_id, &p.path, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "/path/to/add-on.xpi" }) == .submitted) out = .install;
+        if (try u.textField(path_id, &p.path, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "/path/to/add-on.xpi or https://…" }) == .submitted) out = .install;
         if (u.button(Id.of("addons-install", 0), .{ .x = x + lw + fw + 8, .y = y, .w = iw, .h = bh }, "Install", .{})) out = .install;
         y += bh + 8;
         if (p.note_len > 0) {
@@ -124,11 +169,38 @@ pub const Page = struct {
             }
             const rw = u.buttonWidth("Remove", 70);
             if (u.button(Id.of("addon-remove", i), .{ .x = bx, .y = by, .w = rw, .h = bh }, "Remove", .{})) out = .{ .remove = i };
+            bx += rw + 12;
+            // What the last check for updates found.
+            if (updates) |up| if (up.status(a.id)) |st| {
+                var sbuf: [200]u8 = undefined;
+                switch (st) {
+                    .available => |o| {
+                        const l = std.fmt.bufPrint(&sbuf, "Update to {s}", .{clip(o.version, 40)}) catch "Update";
+                        const uw = u.buttonWidth(l, 70);
+                        if (u.button(Id.of("addon-update", i), .{ .x = bx, .y = by, .w = uw, .h = bh }, l, .{})) out = .{ .update = i };
+                    },
+                    else => {
+                        const l = switch (st) {
+                            .checking => "Checking for updates…",
+                            .downloading => "Downloading the update…",
+                            .current => "Up to date",
+                            .failed => |why| std.fmt.bufPrint(&sbuf, "Not checked: {s}", .{clip(why, 160)}) catch "Not checked",
+                            .available => unreachable,
+                        };
+                        u.text(f, bx, by + ty, pal.dark_gray, ui.fit(f, l, @max(0, x + inner - bx), &buf));
+                    },
+                }
+            };
             y += row_h;
         }
-        if (u.event == .key and u.event.key.key == .escape) out = .close;
+        if (u.event == .key and u.event.key.key == .escape) out = if (pending != null) .cancel else .close;
         // Nothing under the page sees its input.
         if (u.event != .motion) u.event = .none;
         return out;
     }
 };
+
+/// `s`, cut to at most `n` bytes.
+fn clip(s: []const u8, n: usize) []const u8 {
+    return s[0..@min(s.len, n)];
+}

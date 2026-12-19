@@ -203,6 +203,11 @@ fn keyOf(buf: *[32]u8, id: []const u8) []const u8 {
 }
 
 /// Whether `id` is a sensible add-on id: it names a directory.
+fn containsStr(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
+    return false;
+}
+
 fn validId(id: []const u8) bool {
     if (id.len == 0 or id.len > 200 or id[0] == '.') return false;
     for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "@._-{}+", ch) == null) return false;
@@ -232,6 +237,35 @@ test idFromFile {
 }
 
 // ---- the engine ----
+
+/// An add-on unpacked and read, waiting to be installed (`commit`) or
+/// dropped (`discard`).
+pub const Staged = struct {
+    e: *Engine,
+    arena: std.heap.ArenaAllocator,
+    /// Its directory's name among the add-ons'.
+    tmp: []const u8,
+    id: []const u8,
+    /// Localised.
+    name: []const u8,
+    manifest: Manifest,
+    /// The version of the add-on it would replace, if one is installed.
+    replaces: ?[]const u8 = null,
+    /// What it asks for, and what of that the one it replaces did not.
+    permissions: []const u8 = "",
+    new_permissions: []const u8 = "",
+
+    /// Deletes its files, unless `commit` took them, and frees it.
+    pub fn discard(st: *Staged) void {
+        if (std.Io.Dir.cwd().openDir(st.e.io, st.e.dir, .{})) |d| {
+            var dir = d;
+            defer dir.close(st.e.io);
+            dir.deleteTree(st.e.io, st.tmp) catch {};
+        } else |_| {}
+        st.arena.deinit();
+        gpa.destroy(st);
+    }
+};
 
 pub const Engine = struct {
     app: *App,
@@ -553,9 +587,17 @@ pub const Engine = struct {
     /// Installs the .xpi at `path`, replacing an add-on with the same
     /// id, and runs it. Returns it.
     pub fn install(e: *Engine, path: []const u8) !*AddOn {
+        // commit discards what stage unpacked, whether it succeeds or not.
+        return e.commit(try e.stage(path));
+    }
+
+    /// Unpacks the .xpi at `path` beside the add-ons and reads what it
+    /// is, for the Add-ons page to ask before `commit` installs it.
+    pub fn stage(e: *Engine, path: []const u8) !*Staged {
         const io = e.io;
+        e.serial +%= 1;
         var tmp_buf: [64]u8 = undefined;
-        const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".install-{d}", .{c.getpid()});
+        const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".install-{d}-{d}", .{ c.getpid(), e.serial });
         var root = try std.Io.Dir.cwd().openDir(io, e.dir, .{});
         defer root.close(io);
         root.deleteTree(io, tmp_name) catch {};
@@ -576,20 +618,67 @@ pub const Engine = struct {
                 return error.BadArchive;
             };
         }
+        const st = try gpa.create(Staged);
+        errdefer gpa.destroy(st);
+        st.* = .{ .e = e, .arena = .init(gpa), .tmp = undefined, .id = undefined, .name = undefined, .manifest = undefined };
+        errdefer st.arena.deinit();
+        const ar = st.arena.allocator();
+        st.tmp = try ar.dupe(u8, tmp_name);
+        const dir = try std.fmt.allocPrint(ar, "{s}/{s}", .{ e.dir, tmp_name });
+        const mpath = try std.fmt.allocPrintSentinel(ar, "{s}/manifest.json", .{dir}, 0);
+        const text = history.readFile(ar, mpath) orelse return error.NoManifest;
+        st.manifest = try Manifest.parse(ar, text);
+        st.id = st.manifest.gecko_id orelse try idFromFile(ar, path);
+        if (!validId(st.id)) return error.BadId;
+        // Its name as the add-on shows it, in the UI's language.
+        var messages: Messages = .{};
+        var chain_buf: [3][]const u8 = undefined;
+        for (manifest_mod.localeChain(&chain_buf, st.manifest.default_locale, e.lang)) |l| {
+            const p = try std.fmt.allocPrintSentinel(ar, "{s}/_locales/{s}/messages.json", .{ dir, l }, 0);
+            const mt = history.readFile(ar, p) orelse continue;
+            messages.add(ar, mt) catch {};
+        }
+        st.name = messages.resolve(ar, st.manifest.name) catch st.manifest.name;
+        if (st.name.len == 0) st.name = st.id;
+        // What it asks for that the add-on it would replace did not.
+        var all: std.ArrayList(u8) = .empty;
+        var added: std.ArrayList(u8) = .empty;
+        const old = e.find(st.id);
+        st.replaces = if (old) |o| try ar.dupe(u8, o.manifest.version) else null;
+        for ([_][]const []const u8{ st.manifest.permissions, st.manifest.host_strings }, 0..) |list, k| for (list) |p| {
+            if (all.items.len > 0) try all.appendSlice(ar, ", ");
+            try all.appendSlice(ar, p);
+            if (old) |o| {
+                const had = if (k == 0) o.manifest.permissions else o.manifest.host_strings;
+                if (containsStr(had, p)) continue;
+                if (added.items.len > 0) try added.appendSlice(ar, ", ");
+                try added.appendSlice(ar, p);
+            }
+        };
+        st.permissions = all.items;
+        st.new_permissions = added.items;
+        return st;
+    }
+
+    /// Installs what `stage` unpacked, replacing an add-on with the same
+    /// id and keeping its storage, and runs it. Returns it.
+    pub fn commit(e: *Engine, st: *Staged) !*AddOn {
+        defer st.discard();
+        const io = e.io;
+        var root = try std.Io.Dir.cwd().openDir(io, e.dir, .{});
+        defer root.close(io);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const ar = arena.allocator();
-        const mpath = try std.fmt.allocPrintSentinel(ar, "{s}/{s}/manifest.json", .{ e.dir, tmp_name }, 0);
-        const text = history.readFile(ar, mpath) orelse return error.NoManifest;
-        const m = try Manifest.parse(ar, text);
-        const id = m.gecko_id orelse try idFromFile(ar, path);
-        if (!validId(id)) return error.BadId;
-        // An update replaces the add-on and keeps its storage.
+        const id = st.id;
         var reason: []const u8 = "install";
         var previous: ?[]u8 = null;
         defer if (previous) |p| gpa.free(p);
+        // An update of an add-on turned off stays off.
+        var on = true;
         if (e.find(id)) |old| {
             reason = "update";
+            on = old.enabled;
             previous = try gpa.dupe(u8, old.manifest.version);
             e.disable(old);
             for (e.addons.items, 0..) |x, i| if (x == old) {
@@ -599,15 +688,16 @@ pub const Engine = struct {
             e.free(old);
         }
         root.deleteTree(io, id) catch {};
-        try root.rename(tmp_name, root, id, io);
+        try root.rename(st.tmp, root, id, io);
         const a = try e.load(id);
         a.install_reason = reason;
         if (previous) |p| a.previous_version = try a.allocator().dupe(u8, p);
         try e.addons.append(gpa, a);
-        e.enable(a, false);
+        a.enabled = on;
+        if (on) e.enable(a, false) else e.loadIcons(a);
         e.saveList();
         refill(e);
-        log("installed {s} {s} ({s}), asking for: {s}", .{ a.name, a.manifest.version, a.id, e.permissionSummary(ar, a) catch "" });
+        log("{s} {s} {s} ({s}), asking for: {s}", .{ if (previous == null) "installed" else "updated", a.name, a.manifest.version, a.id, e.permissionSummary(ar, a) catch "" });
         return a;
     }
 

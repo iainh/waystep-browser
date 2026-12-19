@@ -43,6 +43,8 @@ pub const Manifest = struct {
     description: []const u8 = "",
     default_locale: []const u8 = "",
     gecko_id: ?[]const u8 = null,
+    /// Where it says its updates are listed, when not on addons.mozilla.org.
+    update_url: ?[]const u8 = null,
     icons: []const Icon = &.{},
     /// API permissions, such as "tabs" and "storage".
     permissions: []const []const u8 = &.{},
@@ -84,6 +86,7 @@ pub const Manifest = struct {
             const bss = obj(o, k) orelse continue;
             const g = obj(bss, "gecko") orelse continue;
             m.gecko_id = str(g, "id");
+            m.update_url = str(g, "update_url");
         }
         m.icons = try icons(a, o.get("icons"));
         var perms: std.ArrayList([]const u8) = .empty;
@@ -406,7 +409,7 @@ test "V3 spellings" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const m = try Manifest.parse(arena.allocator(),
-        \\{ "manifest_version": 3, "browser_specific_settings": { "gecko": { "id": "new@example.org" } },
+        \\{ "manifest_version": 3, "browser_specific_settings": { "gecko": { "id": "new@example.org", "update_url": "https://a.org/u.json" } },
         \\  "permissions": ["scripting"], "host_permissions": ["https://a.org/*"],
         \\  "action": { "default_title": "A" },
         \\  "background": { "service_worker": "sw.js", "type": "module" },
@@ -415,6 +418,7 @@ test "V3 spellings" {
     );
     try t.expectEqual(@as(u8, 3), m.manifest_version);
     try t.expectEqualStrings("new@example.org", m.gecko_id.?);
+    try t.expectEqualStrings("https://a.org/u.json", m.update_url.?);
     try t.expect(m.hostAllowed("https://a.org/q") and !m.hostAllowed("https://b.org/"));
     try t.expectEqualStrings("A", m.browser_action.?.title);
     try t.expectEqualStrings("sw.js", m.background_scripts[0]);

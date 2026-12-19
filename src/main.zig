@@ -52,6 +52,7 @@ const session = @import("session.zig");
 const settings = @import("settings.zig");
 const addons = @import("addons.zig");
 const addons_page = @import("addons_page.zig");
+const addon_updates = @import("addon_updates.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -284,6 +285,10 @@ pub const App = struct {
     shown_tab: i32 = 0,
     /// The Add-ons page, while it shows over the page.
     addons_page: ?addons_page.Page = null,
+    /// Finds and fetches add-ons' updates, and add-ons from the web.
+    updates: ?*addon_updates.Updates = null,
+    /// An add-on unpacked that the Add-ons page asks to install.
+    pending_install: ?*addons.Staged = null,
 
     pub fn tab(app: *const App) *Tab {
         return app.tabs.items[app.current];
@@ -614,17 +619,41 @@ pub const App = struct {
                 app.dialog_rect = r;
             };
             const e = app.addons.?;
-            switch (try ap.pass(u, r, e, &app.icons)) {
+            switch (try ap.pass(u, r, e, app.updates, app.pending_install)) {
                 .none => {},
                 .close => app.closeAddons(),
                 .install => {
                     const path = std.mem.trim(u8, ap.path.text.items, " \t");
                     if (path.len == 0) {
-                        ap.setNote("Enter the path of an .xpi file.");
-                    } else if (e.install(path)) |a| {
-                        ap.installed(a, e);
+                        ap.setNote("Enter the path or address of an .xpi file.");
+                    } else if (std.mem.startsWith(u8, path, "https://") or std.mem.startsWith(u8, path, "http://")) {
+                        if (app.updates) |up| if (gpa.dupeSentinel(u8, path, 0)) |z| {
+                            defer gpa.free(z);
+                            up.fetch(z);
+                            ap.setNote("Downloading the add-on…");
+                        } else |_| {};
+                    } else if (e.stage(path)) |st| {
+                        onAddonStaged(app, st, .install);
                     } else |err| ap.setNoteFmt("{s} could not be installed: {t}", .{ path, err });
                 },
+                .confirm => if (app.pending_install) |st| {
+                    app.pending_install = null;
+                    const updating = st.replaces != null;
+                    if (e.commit(st)) |a| {
+                        if (updating) ap.setNoteFmt("{s} was updated to {s}.", .{ a.name, a.manifest.version }) else ap.installed(a, e);
+                    } else |err| ap.setNoteFmt("The add-on could not be installed: {t}", .{err});
+                },
+                .cancel => if (app.pending_install) |st| {
+                    app.pending_install = null;
+                    st.discard();
+                },
+                .check => if (app.updates) |up| {
+                    ap.checked = true;
+                    ap.setNote("Checking for updates…");
+                    up.check();
+                },
+                .update => |i| if (app.updates) |up| up.update(e.addons.items[i].id),
+                .update_all => if (app.updates) |up| for (e.addons.items) |a| up.update(a.id),
                 .toggle => |i| e.setEnabled(e.addons.items[i], !e.addons.items[i].enabled),
                 .options => |i| {
                     app.closeAddons();
@@ -1207,11 +1236,53 @@ pub const App = struct {
     }
 
     fn closeAddons(app: *App) void {
+        if (app.pending_install) |st| st.discard();
+        app.pending_install = null;
         var ap = app.addons_page orelse return;
         ap.deinit(gpa);
         app.addons_page = null;
         if (app.ui.focus == addons_page.path_id) app.ui.focus = null;
         app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
+    /// An add-on was downloaded (or read from a file) and unpacked: an
+    /// update that asks for nothing new is installed, and the Add-ons
+    /// page asks about anything else.
+    fn onAddonStaged(ctx: *anyopaque, st: *addons.Staged, kind: addon_updates.Kind) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        const e = app.addons orelse return st.discard();
+        if (kind == .update and st.replaces != null and st.new_permissions.len == 0) {
+            var name_buf: [256]u8 = undefined;
+            const name = name_buf[0..@min(st.name.len, name_buf.len)];
+            @memcpy(name, st.name[0..name.len]);
+            if (e.commit(st)) |a| {
+                if (app.addons_page) |*ap| ap.setNoteFmt("{s} was updated to {s}.", .{ a.name, a.manifest.version });
+            } else |err| if (app.addons_page) |*ap| ap.setNoteFmt("{s} could not be updated: {t}", .{ name, err });
+            app.win.redraw();
+            return;
+        }
+        app.openAddons();
+        if (app.pending_install) |old| old.discard();
+        app.pending_install = st;
+        if (app.addons_page) |*ap| ap.note_len = 0;
+        app.win.redraw();
+    }
+
+    fn onAddonNote(ctx: *anyopaque, msg: []const u8) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.openAddons();
+        if (app.addons_page) |*ap| ap.setNote(msg);
+        app.win.redraw();
+    }
+
+    fn onUpdatesChanged(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        if (app.addons_page) |*ap| if (app.updates) |u| if (ap.checked and !u.checking()) {
+            ap.checked = false;
+            const n = u.available();
+            if (n == 0) ap.setNote("Every add-on is up to date.") else ap.setNoteFmt("{d} add-on{s} can be updated.", .{ n, if (n == 1) "" else "s" });
+        };
         app.win.redraw();
     }
 
@@ -1939,8 +2010,17 @@ pub const App = struct {
         const rd: *c.WebKitResponsePolicyDecision = @ptrCast(d);
         if (c.webkit_response_policy_decision_is_main_frame_main_resource(rd) == 0) return 0;
         if (c.webkit_response_policy_decision_is_mime_type_supported(rd) != 0) return 0;
+        const resp = c.webkit_response_policy_decision_get_response(rd);
         // No Content leaves the page as it is.
-        if (c.webkit_uri_response_get_status_code(c.webkit_response_policy_decision_get_response(rd)) == 204) return 0;
+        if (c.webkit_uri_response_get_status_code(resp) == 204) return 0;
+        // An add-on is offered to install instead of saved.
+        if (t.app.updates) |u| if (isAddon(resp)) {
+            c.webkit_policy_decision_ignore(d);
+            u.fetch(std.mem.span(c.webkit_uri_response_get_uri(resp)));
+            t.app.openAddons();
+            if (t.app.addons_page) |*ap| ap.setNote("Downloading the add-on…");
+            return 1;
+        };
         c.webkit_policy_decision_download(d);
         return 1;
     }
@@ -2046,6 +2126,15 @@ fn hasAudioSink() bool {
 
 fn cText(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
+}
+
+/// Whether `resp` is an add-on: an .xpi, by its type or name.
+fn isAddon(resp: ?*c.WebKitURIResponse) bool {
+    const r = resp orelse return false;
+    if (c.webkit_uri_response_get_mime_type(r)) |m| if (std.mem.eql(u8, std.mem.span(m), "application/x-xpinstall")) return true;
+    const u = std.mem.span(c.webkit_uri_response_get_uri(r) orelse return false);
+    const path = u[0 .. std.mem.indexOfAny(u8, u, "?#") orelse u.len];
+    return std.ascii.endsWithIgnoreCase(path, ".xpi");
 }
 
 pub fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: ?*anyopaque) void {
@@ -2160,6 +2249,7 @@ pub fn main(init: std.process.Init) !void {
         };
         if (app.addons) |e| {
             app.downloads.hook = .{ .ctx = e, .f = addons.onDownload };
+            app.updates = addon_updates.Updates.create(e, app, App.onAddonStaged, App.onAddonNote, App.onUpdatesChanged) catch null;
             for (install_buf.items) |path| {
                 if (e.install(path)) |a| {
                     std.log.info("installed {s}", .{a.name});
@@ -2230,5 +2320,6 @@ test {
     _ = @import("addon_manifest.zig");
     _ = @import("addon_storage.zig");
     _ = @import("addons.zig");
+    _ = @import("addon_updates.zig");
     _ = @import("native_messaging.zig");
 }
