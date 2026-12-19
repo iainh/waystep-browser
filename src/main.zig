@@ -636,6 +636,10 @@ pub const App = struct {
         // The bookmarks toolbar, when there are bookmarks.
         var top = y + bh + 4;
         if (app.bookmarks.items.items.len > 0) {
+            // An etched line under the toolbar, as between a menu's groups.
+            u.fill(.{ .x = area.x, .y = top - 2, .w = area.w, .h = 1 }, pal.shade);
+            u.fill(.{ .x = area.x, .y = top - 1, .w = area.w, .h = 1 }, pal.white);
+            top += 1;
             app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = bh });
             top += bh + 4;
         }
