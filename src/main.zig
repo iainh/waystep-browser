@@ -274,6 +274,8 @@ pub const App = struct {
     web_settings: *c.WebKitSettings = undefined,
     /// The bookmark being dragged along the bookmarks toolbar.
     bar_drag: ?usize = null,
+    /// The flat button under the pointer (see `flatButton`).
+    flat_hover: ?Id = null,
     completion: Completion = .{},
     home: ?[]const u8,
     find: Find,
@@ -741,6 +743,60 @@ pub const App = struct {
         return clicked;
     }
 
+    /// A button without a face, as the bookmarks bar's: only `img` (if
+    /// any) and `label` on what is under it, outlined while the pointer
+    /// is over it and pushed in while pressed. Returns true when it is
+    /// clicked.
+    fn flatButton(app: *App, id: Id, r: Rect, image: ?*toolkit.raster.Image, label: []const u8) bool {
+        const u = &app.ui;
+        const pal = &u.theme.palette;
+        var clicked = false;
+        if (u.event == .press and u.event.press.button == c.BTN_LEFT and u.hovers(id, r)) {
+            u.event = .none;
+            u.active = id;
+            u.press = u.pointer;
+            u.changed = true;
+        } else if (u.event == .release and u.active == id) {
+            u.event = .none;
+            u.active = null;
+            u.changed = true;
+            clicked = r.contains(u.pointer);
+        }
+        // The pass that moves the pointer on or off it draws it again.
+        const hovered = u.hovers(id, r);
+        if (hovered != (app.flat_hover == id)) {
+            app.flat_hover = if (hovered) id else null;
+            u.changed = true;
+        }
+        if (!u.painting()) return clicked;
+        const pressed = u.active == id and r.contains(u.pointer);
+        if (pressed) {
+            ui.look.buttonFace(u.canvas(), pal, r, .pushed);
+        } else if (hovered) {
+            // An outline with its corners left out, as rounded as a button's.
+            u.fill(.{ .x = r.x + 1, .y = r.y, .w = r.w - 2, .h = 1 }, pal.outline);
+            u.fill(.{ .x = r.x + 1, .y = r.y + r.h - 1, .w = r.w - 2, .h = 1 }, pal.outline);
+            u.fill(.{ .x = r.x, .y = r.y + 1, .w = 1, .h = r.h - 2 }, pal.outline);
+            u.fill(.{ .x = r.x + r.w - 1, .y = r.y + 1, .w = 1, .h = r.h - 2 }, pal.outline);
+        }
+        // Pushed in a pixel while pressed, as a button's face is.
+        const d: i32 = @intFromBool(pressed);
+        const f = u.theme.fonts.normal;
+        const ty = r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2) + d;
+        var buf: [256]u8 = undefined;
+        const img = image orelse {
+            const s = ui.fit(f, label, r.w - 8, &buf);
+            u.text(f, r.x + @divTrunc(r.w - ui.textWidth(f, s), 2) + d, ty, pal.black, s);
+            return clicked;
+        };
+        const n: i32 = @intCast(app.icons.px);
+        const ix = r.x + @divTrunc(r.h - n, 2) + d;
+        u.image(img, .{ .x = ix, .y = r.y + @divTrunc(r.h - n, 2) + d, .w = n, .h = n });
+        const tx = ix + n + 5;
+        u.text(f, tx, ty, pal.black, ui.fit(f, label, r.x + r.w - 6 - tx, &buf));
+        return clicked;
+    }
+
     /// The width of an icon button that shows `label` after its icon.
     fn labelledWidth(app: *const App, label: []const u8) i32 {
         const u = &app.ui;
@@ -1010,7 +1066,7 @@ pub const App = struct {
             }
             // While dragged, the button is not pressed: it is not let go
             // on itself.
-            if (app.imageButton(Id.of("bookmark", i), br, app.favicons.get(b.uri), s, true) and app.bar_drag == null) app.openBookmark(i);
+            if (app.flatButton(Id.of("bookmark", i), br, app.favicons.get(b.uri), s) and app.bar_drag == null) app.openBookmark(i);
         }
         if (shown < list.len) {
             const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
@@ -1018,7 +1074,7 @@ pub const App = struct {
                 u.event = .none;
                 app.openBookmarkList(mr, shown);
             }
-            _ = u.button(Id.of("bookmarks-more", 0), mr, "»", .{});
+            _ = app.flatButton(Id.of("bookmarks-more", 0), mr, null, "»");
         }
     }
 
@@ -1755,6 +1811,12 @@ pub const App = struct {
         const to_page = u.menu == null and u.active == null and (!app.pageBlocked() or (ev == .release and page_held));
         if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
+            // The pointer went from a flat button straight to the page.
+            if (app.flat_hover != null) {
+                if (ev == .motion) u.pointer = .{ .x = ev.motion.x, .y = ev.motion.y };
+                app.flat_hover = null;
+                app.win.redraw();
+            }
             return;
         }
         const had_focus = u.focus;

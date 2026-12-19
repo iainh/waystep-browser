@@ -79,7 +79,8 @@ The Bookmarks menu in the toolbar lists your bookmarks, and its first
 entry bookmarks the page shown, checked when it is bookmarked. The star
 after the address field is lit when the page is bookmarked, and a
 click on it bookmarks the page or removes its bookmark. While there
-are bookmarks, a bar under the toolbar shows a button for each; a
+are bookmarks, a bar under the toolbar shows each as its icon and
+name, outlined while the pointer is over it; a
 click opens one, a middle click opens it in a new tab, and » lists
 those that do not fit. Each shows its page's icon once the browser
 has seen it. Drag one along the bar to move it; a line
