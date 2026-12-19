@@ -17,7 +17,6 @@ const settings = @import("settings.zig");
 const addons_page = @import("addons_page.zig");
 const downloads = @import("downloads.zig");
 const icons = @import("icons.zig");
-const clipboard = @import("clipboard.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -34,8 +33,6 @@ pub const Window = struct {
     section: Section,
     page: settings.Page,
     addons: addons_page.Page,
-    /// The text field a paste is on its way to.
-    paste_into: ?Id = null,
 
     /// Opens it at `section`.
     pub fn open(app: *App, section: Section) !*Window {
@@ -159,60 +156,11 @@ pub const Window = struct {
             c.XKB_KEY_w => return w.app.disp.closeLater(w.win),
             else => {},
         };
-        if (ev == .key) if (clipboard.op(ev.key.sym, ev.key.mods)) |o| if (w.focusedField() != null) return w.clipboardOp(o);
         const e = client.uiEvent(u, ev) orelse return w.win.redraw();
         u.begin(e, null);
         w.pass() catch |err| std.log.err("handling input in the settings: {t}", .{err});
         u.end();
         w.win.redrawAfter(u, e);
-    }
-
-    /// The text field with the keyboard, if any.
-    fn focusedField(w: *Window) ?*ui.TextField {
-        const f = w.ui.focus orelse return null;
-        if (f == settings.home_id) return &w.page.home;
-        if (f == settings.folder_id) return &w.page.folder;
-        if (f == addons_page.path_id) return &w.addons.path;
-        return null;
-    }
-
-    /// Does `o` in the text field with the keyboard. In a private window
-    /// the settings' fields only copy, as they change nothing.
-    fn clipboardOp(w: *Window, o: clipboard.Op) void {
-        const id = w.ui.focus orelse return;
-        const t = w.focusedField() orelse return;
-        if (o != .copy and w.app.private and id != addons_page.path_id) return;
-        switch (o) {
-            .copy, .cut => if (clipboard.copy(w.app.disp, t, o == .cut)) w.edited(id),
-            .paste, .paste_go => {
-                w.paste_into = id;
-                clipboard.read(w.app.disp, w.app, onPaste);
-            },
-        }
-    }
-
-    /// Does what an edit of field `id` does, after a cut or a paste: the
-    /// home page is kept at once; the download folder, as when typed, on
-    /// Return or when it loses the keyboard.
-    fn edited(w: *Window, id: Id) void {
-        if (id == settings.home_id) {
-            w.page.homeEdited(&w.app.settings);
-            w.app.settingsOutcome(&w.page, .changed);
-        }
-        w.win.redraw();
-    }
-
-    /// The window may have closed by the time the text arrives, so this
-    /// finds it again through the browser.
-    fn onPaste(ctx: ?*anyopaque, data: []const u8) void {
-        const app: *App = @ptrCast(@alignCast(ctx.?));
-        const w = app.settings_window orelse return;
-        const id = w.paste_into orelse return;
-        w.paste_into = null;
-        if (data.len == 0 or w.ui.focus != id) return;
-        const t = w.focusedField() orelse return;
-        t.paste(gpa, data) catch return;
-        w.edited(id);
     }
 
     fn close(ctx: *anyopaque) void {

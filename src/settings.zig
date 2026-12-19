@@ -239,11 +239,6 @@ pub const Page = struct {
     /// the level pages opened at before.
     pub const Outcome = union(enum) { none, close, changed, zoom: f64, clear_data };
 
-    /// Keeps the home page field's text in `s`, after an edit of it.
-    pub fn homeEdited(p: *const Page, s: *Settings) void {
-        s.setText(&s.home_page, p.home.text.items);
-    }
-
     /// Draws `section` in `r` and handles the pass's event, changing `s`.
     /// While `locked`, as in a private window, nothing can be changed.
     /// `default_dir` is shown in the folder field when it is empty.
@@ -293,7 +288,7 @@ pub const Page = struct {
                 y += bh + 14;
                 u.text(f, x, y + ty, pal.black, "Home page");
                 if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Start page" }) == .edited) {
-                    p.homeEdited(s);
+                    s.setText(&s.home_page, p.home.text.items);
                     out = .changed;
                 }
                 y += bh + 14;

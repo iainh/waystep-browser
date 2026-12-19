@@ -58,7 +58,6 @@ const settings = @import("settings.zig");
 const addons = @import("addons.zig");
 const blocker_mod = @import("blocker.zig");
 const address_bar = @import("address_bar.zig");
-const clipboard = @import("clipboard.zig");
 const addons_page = @import("addons_page.zig");
 const addon_updates = @import("addon_updates.zig");
 const settings_window = @import("settings_window.zig");
@@ -230,8 +229,6 @@ pub const App = struct {
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
-    /// The text field a paste is on its way to.
-    paste_into: ?Id = null,
     /// Whether the address field had the keyboard in the last pass, to
     /// show the address whole when it gets it.
     address_focused: bool = false,
@@ -531,55 +528,17 @@ pub const App = struct {
         };
     }
 
-    // ---- the text fields' clipboard ----
+    // ---- the address field's clipboard ----
 
-    /// The text field with the keyboard, if any.
-    fn focusedField(app: *App) ?*ui.TextField {
-        const f = app.ui.focus orelse return null;
-        if (f == address_id) return &app.address;
-        if (f == find_id) return &app.find.field;
-        if (app.editor) |*ed| {
-            if (f == bookmark_editor.name_id) return &ed.name;
-            if (f == bookmark_editor.address_id) return &ed.address;
-        }
-        if (f == script_dialog.field_id and app.tabs.items.len > 0) if (app.tab().dialog) |d| return &d.field;
-        return null;
-    }
-
-    /// Does what an edit of field `id` does, after a cut or a paste.
-    fn fieldEdited(app: *App, id: Id) void {
-        if (id == address_id) app.updateCompletion(false) else if (id == find_id) app.search(.fresh);
-        app.win.redraw();
-    }
-
-    /// Does `o` in the text field with the keyboard. Paste & Go is the
-    /// address field's; any other field pastes.
-    fn clipboardOp(app: *App, o: clipboard.Op) void {
-        const id = app.ui.focus orelse return;
-        const t = app.focusedField() orelse return;
-        switch (o) {
-            .copy, .cut => if (clipboard.copy(app.disp, t, o == .cut)) app.fieldEdited(id),
-            .paste, .paste_go => {
-                app.paste_into = id;
-                clipboard.read(app.disp, app, if (o == .paste_go and id == address_id) &onPasteGo else &onPaste);
-            },
-        }
-    }
-
-    fn onPaste(ctx: ?*anyopaque, data: []const u8) void {
-        const app: *App = @ptrCast(@alignCast(ctx.?));
-        const id = app.paste_into orelse return;
-        app.paste_into = null;
-        // Into the field that asked, if it still has the keyboard.
-        if (data.len == 0 or app.ui.focus != id) return;
-        const t = app.focusedField() orelse return;
-        t.paste(gpa, data) catch return;
-        app.fieldEdited(id);
+    /// Loads the clipboard's text as though it were typed in the address
+    /// field and Return pressed.
+    fn pasteAndGo(app: *App) void {
+        const utf8 = "text/plain;charset=utf-8";
+        app.disp.readSelection(if (app.disp.selectionHas(utf8)) utf8 else "text/plain", app, onPasteGo);
     }
 
     fn onPasteGo(ctx: ?*anyopaque, data: []const u8) void {
         const app: *App = @ptrCast(@alignCast(ctx.?));
-        app.paste_into = null;
         if (std.mem.trim(u8, data, " \t\r\n").len == 0 or app.tabs.items.len == 0) return;
         app.load(data) catch {};
     }
@@ -592,7 +551,7 @@ pub const App = struct {
         const a = app.menus.alloc();
         const sel = app.address.selection();
         const some = sel.end > sel.start;
-        const paste = clipboard.hasText(app.disp);
+        const paste = app.disp.ownsSelection() or app.disp.selectionHas("text/plain;charset=utf-8") or app.disp.selectionHas("text/plain");
         const items = a.dupe(menu.Item, &.{
             .{ .label = "Cut", .id = @intFromEnum(AddressAction.cut), .enabled = some },
             .{ .label = "Copy", .id = @intFromEnum(AddressAction.copy), .enabled = some },
@@ -1910,6 +1869,8 @@ pub const App = struct {
                         }
                         return;
                     },
+                    // Ctrl+Shift+V pastes and goes.
+                    c.XKB_KEY_V => if (k.mods.ctrl and k.mods.shift and !k.mods.alt) return app.pasteAndGo(),
                     // Shift+Delete forgets the page visited that is lit;
                     // without one, it cuts, as in other fields.
                     c.XKB_KEY_Delete, c.XKB_KEY_KP_Delete => if (k.mods.shift and !k.mods.ctrl and co.open) if (co.highlighted) |i| if (co.rows[i].kind == .history) {
@@ -1931,9 +1892,6 @@ pub const App = struct {
                     },
                     else => {},
                 };
-                // The clipboard keys, which the toolkit's text field leaves
-                // to the browser.
-                if (clipboard.op(k.sym, k.mods)) |o| if (app.focusedField() != null) return app.clipboardOp(o);
             },
             .focus => |on| {
                 app.platform.focus(on and app.pageHasKeyboard());
@@ -2303,10 +2261,10 @@ pub const App = struct {
                 }
             },
             .address => if (chosen) |i| switch (@as(AddressAction, @enumFromInt(i))) {
-                .cut => app.clipboardOp(.cut),
-                .copy => app.clipboardOp(.copy),
-                .paste => app.clipboardOp(.paste),
-                .paste_go => app.clipboardOp(.paste_go),
+                .cut => if (app.ui.copySelection(&app.address, true)) app.updateCompletion(false),
+                .copy => _ = app.ui.copySelection(&app.address, false),
+                .paste => app.ui.pasteInto(address_id),
+                .paste_go => app.pasteAndGo(),
                 .delete => {
                     app.address.replaceSelection(gpa, "") catch {};
                     app.updateCompletion(false);
@@ -2724,7 +2682,6 @@ test {
     _ = @import("url.zig");
     _ = @import("history.zig");
     _ = @import("address_bar.zig");
-    _ = @import("clipboard.zig");
     _ = @import("script_dialog.zig");
     _ = @import("downloads.zig");
     _ = @import("bookmarks.zig");
