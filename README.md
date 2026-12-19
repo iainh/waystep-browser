@@ -31,9 +31,17 @@ downloads list. Its title says Private. Bookmarks made in it are kept.
 
 The address field takes a URL, a host name such as `example.org`, a
 file path, or words to search for with the search engine the settings
-choose, DuckDuckGo at first. As you type, it
-lists the pages you visited that match; Down and Up choose one, and
-Return or a click opens it. The History submenu of the app menu, which
+choose, DuckDuckGo at first. As you type at the end of it, it fills
+in the rest of a site you visited, selected, so Return goes there,
+typing on replaces it and Backspace takes it away. A list under it
+starts with what Return does (visit the address or search for the
+words), then the pages visited, bookmarked or open in other tabs whose
+address or title has every word typed: addresses that start with the
+text first, then bookmarks (with a star), then the pages visited most
+often and most lately. A page open in another tab offers Switch to Tab
+instead of loading it again. Down and Up choose a row and Return or a
+click takes it; Shift+Delete forgets the page visited that is chosen.
+The History submenu of the app menu, which
 Ctrl+H also opens, lists the pages visited last, latest first, and
 Clear History forgets them all.
 The pages visited are kept in
@@ -66,7 +74,7 @@ The pages visited are kept in
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
 | Ctrl+0 | Zoom back to the level pages open at, 100% at first |
-| Escape | Close the completions, then put the address back |
+| Escape | Close the address list, then put the address back |
 | Ctrl+Q | Quit |
 
 The button at the end of the toolbar, or F10, opens a menu of what

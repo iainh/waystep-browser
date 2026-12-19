@@ -29,6 +29,8 @@ pub const Name = enum {
     @"system-search",
     @"preferences-system-privacy",
     @"package-x-generic",
+    // The address field's list: a page without an icon of its own.
+    @"text-html",
 };
 
 pub const Icons = struct {

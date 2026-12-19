@@ -1,5 +1,4 @@
-//! The pages visited, kept in a file in the data directory, and the
-//! address field's completions from them.
+//! The pages visited, kept in a file in the data directory.
 //!
 //! The file has one line a page: visits, last visit (Unix seconds), URI
 //! and title, separated by tabs.
@@ -133,6 +132,15 @@ pub const History = struct {
         return out[0..n];
     }
 
+    /// Forgets the page at `uri`. The entries after it move down one.
+    pub fn forget(h: *History, uri: []const u8) void {
+        const i = h.find(uri) orelse return;
+        const e = h.entries.orderedRemove(i);
+        h.gpa.free(e.uri);
+        h.gpa.free(e.title);
+        h.save();
+    }
+
     /// Forgets every page visited.
     pub fn clear(h: *History) void {
         for (h.entries.items) |e| {
@@ -151,39 +159,6 @@ pub const History = struct {
         for (h.entries.items) |e| buf.print(h.gpa, "{d}\t{d}\t{s}\t{s}\n", .{ e.visits, e.last, e.uri, e.title }) catch return;
         writeFile(h.gpa, p, buf.items);
     }
-
-    /// The entries matching what was typed, best first, into `out`. Each
-    /// word must be in an entry's URI or title, ignoring case; a URI
-    /// that starts with the text (past its scheme and "www.") ranks
-    /// first, then the pages visited most often and most lately.
-    pub fn complete(h: *const History, typed: []const u8, now: i64, out: []usize) []usize {
-        const q = std.mem.trim(u8, typed, " \t");
-        if (q.len == 0) return out[0..0];
-        var scores: [64]f64 = undefined;
-        const max = @min(out.len, scores.len);
-        var n: usize = 0;
-        entries: for (h.entries.items, 0..) |e, i| {
-            var words = std.mem.tokenizeAny(u8, q, " \t");
-            while (words.next()) |w| {
-                if (std.ascii.findIgnoreCase(e.uri, w) == null and std.ascii.findIgnoreCase(e.title, w) == null) continue :entries;
-            }
-            const prefix = std.ascii.startsWithIgnoreCase(bare(e.uri), q) or std.ascii.startsWithIgnoreCase(e.uri, q);
-            const score = frecency(e, now) + if (prefix) @as(f64, 1e9) else 0;
-            // Insert in order, dropping the worst when full.
-            var at = n;
-            while (at > 0 and scores[at - 1] < score) at -= 1;
-            if (at >= max) continue;
-            if (n < max) n += 1;
-            var k = n - 1;
-            while (k > at) : (k -= 1) {
-                scores[k] = scores[k - 1];
-                out[k] = out[k - 1];
-            }
-            scores[at] = score;
-            out[at] = i;
-        }
-        return out[0..n];
-    }
 };
 
 /// `uri` past its scheme and "www.", as people type it.
@@ -195,7 +170,7 @@ pub fn bare(uri: []const u8) []const u8 {
 }
 
 /// Visits, worth less the longer ago the last one was.
-fn frecency(e: Entry, now: i64) f64 {
+pub fn frecency(e: Entry, now: i64) f64 {
     const days = @divTrunc(now - e.last, 86400);
     const weight: f64 = if (days < 4) 100 else if (days < 14) 70 else if (days < 31) 50 else if (days < 90) 30 else 10;
     return @as(f64, @floatFromInt(e.visits)) * weight;
@@ -251,31 +226,6 @@ fn uris(h: *const History, idx: []const usize, buf: *[8][]const u8) []const []co
     return buf[0..idx.len];
 }
 
-fn expectCompletions(h: *const History, typed: []const u8, want: []const []const u8) !void {
-    var out: [8]usize = undefined;
-    var buf: [8][]const u8 = undefined;
-    const got = uris(h, h.complete(typed, 100 * day, &out), &buf);
-    try std.testing.expectEqual(want.len, got.len);
-    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
-}
-
-test "completion ranks typed prefixes first, then visits weighed by age" {
-    var h: History = .{ .gpa = std.testing.allocator };
-    defer h.deinit();
-    try h.add("https://example.org/git", "Notes on Git", 50, 100 * day);
-    try h.add("https://www.github.com/", "GitHub", 2, 100 * day);
-    try h.add("http://git.example.net/", "", 1, 100 * day);
-    try h.add("https://old.org/git", "", 40, 0);
-    try h.add("https://unrelated.org/", "Something", 90, 100 * day);
-    // Prefixes past the scheme and "www." first; within each group, the
-    // 50 recent visits beat 40 a hundred days old.
-    try expectCompletions(&h, "Git", &.{ "https://www.github.com/", "http://git.example.net/", "https://example.org/git", "https://old.org/git" });
-    // Every word must match, in the URI or the title.
-    try expectCompletions(&h, "notes example", &.{"https://example.org/git"});
-    try expectCompletions(&h, "notes github", &.{});
-    try expectCompletions(&h, "  ", &.{});
-}
-
 test "top sites rank hosts by all their pages' visits, each by its page visited most" {
     var h: History = .{ .gpa = std.testing.allocator };
     defer h.deinit();
@@ -319,17 +269,6 @@ test "recent lists the latest visits first, as many as fit" {
     try std.testing.expectEqualStrings("https://d.org/", got[2]);
     h.clear();
     try std.testing.expectEqual(@as(usize, 0), h.recent(&out).len);
-}
-
-test "completion keeps only the best when there are more than asked for" {
-    var h: History = .{ .gpa = std.testing.allocator };
-    defer h.deinit();
-    try h.add("https://a.org/1", "", 1, 0);
-    try h.add("https://a.org/2", "", 3, 0);
-    try h.add("https://a.org/3", "", 2, 0);
-    var out: [2]usize = undefined;
-    const got = h.complete("a.org", 0, &out);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, got);
 }
 
 test "visits and titles survive a save and a load" {

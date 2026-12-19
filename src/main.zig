@@ -57,6 +57,7 @@ const session = @import("session.zig");
 const settings = @import("settings.zig");
 const addons = @import("addons.zig");
 const blocker_mod = @import("blocker.zig");
+const address_bar = @import("address_bar.zig");
 const addons_page = @import("addons_page.zig");
 const addon_updates = @import("addon_updates.zig");
 const settings_window = @import("settings_window.zig");
@@ -67,7 +68,6 @@ const address_id = Id.of("address", 0);
 /// The tabs over the page, which holds the toolbar and, in a well under
 /// it, the web view.
 const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true };
-const max_completions = 8;
 /// How many closed tabs Ctrl+Shift+T can open again.
 const max_closed = 20;
 /// How many pages the History menu lists.
@@ -214,26 +214,6 @@ pub const Tab = struct {
     }
 };
 
-/// The pages visited that match what is typed, listed under the address
-/// field.
-const Completion = struct {
-    open: bool = false,
-    /// Indices into `History.entries`, best first.
-    items: [max_completions]usize = undefined,
-    n: usize = 0,
-    highlighted: ?usize = null,
-    /// Where the list is, laid out.
-    rect: Rect = .{},
-    row_h: i32 = 0,
-
-    fn rowAt(co: *const Completion, x: i32, y: i32) ?usize {
-        const r = co.rect;
-        if (x < r.x or x >= r.x + r.w or y < r.y + 1 or y >= r.y + r.h - 1) return null;
-        const i: usize = @intCast(@divTrunc(y - r.y - 1, co.row_h));
-        return if (i < co.n) i else null;
-    }
-};
-
 pub const App = struct {
     disp: *client.Display,
     win: *client.Surface,
@@ -283,7 +263,8 @@ pub const App = struct {
     bar_drag: ?usize = null,
     /// The flat button under the pointer (see `flatButton`).
     flat_hover: ?Id = null,
-    completion: Completion = .{},
+    /// What the address field suggests, listed under it.
+    completion: address_bar.List = .{},
     home: ?[]const u8,
     find: Find,
     downloads: Downloads = undefined,
@@ -498,25 +479,60 @@ pub const App = struct {
         app.platform.focus(app.win.focused and app.pageHasKeyboard());
     }
 
-    /// Lists what the field's text completes to.
-    fn updateCompletion(app: *App) void {
+    /// Lists what the field's text completes to. When `may_fill`,
+    /// autofill completes the text, selecting what it adds.
+    fn updateCompletion(app: *App, may_fill: bool) void {
+        var tabs: [64]address_bar.Tab = undefined;
+        var n: usize = 0;
+        for (app.tabs.items, 0..) |t, i| {
+            if (i == app.current or n == tabs.len or t.uri().len == 0) continue;
+            tabs[n] = .{ .uri = t.uri(), .title = t.title(), .index = i };
+            n += 1;
+        }
         const co = &app.completion;
-        co.n = app.history.complete(app.address.text.items, c.time(null), &co.items).len;
-        co.open = co.n > 0;
-        co.highlighted = null;
+        co.update(app.address.text.items, may_fill, .{
+            .history = &app.history,
+            .bookmarks = app.bookmarks.items.items,
+            .tabs = tabs[0..n],
+            .engine = settings.engines[app.settings.engine].name,
+            .search_prefix = app.settings.searchPrefix(),
+            .home = app.home,
+            .now = c.time(null),
+        });
+        if (co.fill) |f| {
+            app.address.setText(gpa, f.text) catch {};
+            app.address.select(co.typed.items.len, f.text.len);
+        }
         app.win.redraw();
+    }
+
+    /// Whether the field's last edit typed at the end of the text as it
+    /// was typed, which autofill may then complete: not a deletion, nor
+    /// an edit within it.
+    fn typedAtEnd(app: *const App) bool {
+        const t = app.address.text.items;
+        const sel = app.address.selection();
+        const typed = app.completion.typed.items;
+        return sel.start == t.len and sel.end == t.len and t.len > typed.len and std.mem.startsWith(u8, t, typed);
     }
 
     fn closeCompletion(app: *App) void {
         if (!app.completion.open) return;
-        app.completion.open = false;
+        app.completion.close();
         app.win.redraw();
     }
 
-    /// Loads completion `i`.
+    /// Takes row `i` of the list: loads its page or search, or shows the
+    /// tab it is open in.
     fn choose(app: *App, i: usize) void {
-        const e = app.history.entries.items[app.completion.items[i]];
-        const z = gpa.dupeSentinel(u8, e.uri, 0) catch return;
+        const r = app.completion.rows[i];
+        if (r.kind == .tab) {
+            app.closeCompletion();
+            app.ui.focus = null;
+            if (r.tab < app.tabs.items.len) app.select(r.tab);
+            return;
+        }
+        const z = gpa.dupeSentinel(u8, r.uri, 0) catch return;
         defer gpa.free(z);
         app.loadUri(z);
     }
@@ -616,10 +632,10 @@ pub const App = struct {
         const had_focus = u.focus == address_id;
         switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
             .submitted => {
-                if (app.completion.open) if (app.completion.highlighted) |i| return app.choose(i);
+                if (app.completion.open) return app.choose(app.completion.highlighted);
                 try app.load(app.address.text.items);
             },
-            .edited => app.updateCompletion(),
+            .edited => app.updateCompletion(app.typedAtEnd()),
             .none => {},
         }
         if (had_focus and u.focus != address_id) app.closeCompletion();
@@ -629,9 +645,7 @@ pub const App = struct {
             const w: i32 = @intFromFloat(@as(f64, @floatFromInt(field.w - 4)) * std.math.clamp(p, 0.05, 1));
             u.fill(.{ .x = field.x + 2, .y = field.y + field.h - 4, .w = w, .h = 2 }, pal.focus);
         }
-        const co = &app.completion;
-        co.row_h = u.theme.metrics.row_height;
-        co.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(co.n)) * co.row_h + 2 };
+        app.completion.place(field, app.bar_h);
         // The web page in a well, then the find bar on its foot.
         // The bookmarks toolbar, when there are bookmarks.
         var top = y + bh + 4;
@@ -1565,29 +1579,20 @@ pub const App = struct {
         const co = &app.completion;
         if (!co.open) return app.linkBubble(p);
         const u = &app.ui;
-        const pal = &u.theme.palette;
-        const f = u.theme.fonts.normal;
-        const cv = p.canvas();
         u.surface = p.surface();
         defer u.surface = null;
-        cv.fill(co.rect, pal.menu);
-        cv.outline(co.rect, pal.outline);
-        for (co.items[0..co.n], 0..) |idx, i| {
-            const e = app.history.entries.items[idx];
-            const row: Rect = .{ .x = co.rect.x + 1, .y = co.rect.y + 1 + @as(i32, @intCast(i)) * co.row_h, .w = co.rect.w - 2, .h = co.row_h };
-            if (co.highlighted == i) cv.fill(row, pal.menu_highlight);
-            const ty = row.y + @divTrunc(row.h - @as(i32, @intCast(f.height)), 2);
-            var buf: [256]u8 = undefined;
-            var tx = row.x + 6;
-            const inner = row.w - 12;
-            if (e.title.len > 0) {
-                const s = ui.fit(f, e.title, @divTrunc(inner * 11, 20), &buf);
-                u.text(f, tx, ty, pal.black, s);
-                tx += ui.textWidth(f, s) + 12;
-            }
-            const s = ui.fit(f, e.uri, row.x + 6 + inner - tx, &buf);
-            u.text(f, tx, ty, if (e.title.len > 0) pal.dark_gray else pal.black, s);
-        }
+        co.draw(u, p.canvas(), settings.engines[app.settings.engine].name, .{
+            .ctx = app,
+            .favicon = struct {
+                fn get(p_app: *anyopaque, uri: []const u8) ?*toolkit.raster.Image {
+                    const a: *App = @ptrCast(@alignCast(p_app));
+                    return a.favicons.get(uri);
+                }
+            }.get,
+            .search = app.icons.get(.@"system-search", true),
+            .star = app.icons.get(.starred, true),
+            .page = app.icons.get(.@"text-html", true),
+        });
         return co.rect;
     }
 
@@ -1740,11 +1745,16 @@ pub const App = struct {
                 }
                 if (u.focus == address_id) switch (k.sym) {
                     c.XKB_KEY_Down, c.XKB_KEY_Up => if (co.open) {
-                        const down = k.sym == c.XKB_KEY_Down;
-                        co.highlighted = if (co.highlighted) |h|
-                            (if (down) @min(h + 1, co.n - 1) else if (h == 0) null else h - 1)
-                        else if (down) 0 else null;
+                        co.step(k.sym == c.XKB_KEY_Down);
                         app.win.redraw();
+                        return;
+                    },
+                    // Shift+Delete forgets the page visited that is lit.
+                    c.XKB_KEY_Delete, c.XKB_KEY_KP_Delete => if (co.open and k.mods.shift and co.rows[co.highlighted].kind == .history) {
+                        app.history.forget(co.rows[co.highlighted].uri);
+                        const filled = co.fill != null;
+                        app.address.setText(gpa, co.typed.items) catch {};
+                        app.updateCompletion(filled);
                         return;
                     },
                     c.XKB_KEY_Escape => {
@@ -1765,11 +1775,10 @@ pub const App = struct {
             },
             .motion => |m| if (co.open and co.rect.contains(.{ .x = m.x, .y = m.y })) {
                 u.pointer = .{ .x = m.x, .y = m.y };
-                const row = co.rowAt(m.x, m.y);
-                if (row != co.highlighted) {
+                if (co.rowAt(m.x, m.y)) |row| if (row != co.highlighted) {
                     co.highlighted = row;
                     app.win.redraw();
-                }
+                };
                 _ = app.platform.input(.leave);
                 app.win.setCursor(.default);
                 return;
@@ -2153,9 +2162,7 @@ pub const App = struct {
     fn chooseHistory(app: *App, i: usize) void {
         if (i == show_downloads) return app.showDownloads();
         if (i == 0) {
-            // The completions point into the history.
-            app.completion.open = false;
-            app.completion.n = 0;
+            app.closeCompletion();
             app.history.clear();
             return;
         }
@@ -2536,6 +2543,7 @@ test {
     _ = @import("platform.zig");
     _ = @import("url.zig");
     _ = @import("history.zig");
+    _ = @import("address_bar.zig");
     _ = @import("script_dialog.zig");
     _ = @import("downloads.zig");
     _ = @import("bookmarks.zig");
