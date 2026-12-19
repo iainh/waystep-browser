@@ -82,7 +82,7 @@ fn isLocal(h: []const u8) bool {
 
 /// Appends `s`, escaping all but unreserved characters and `keep`; a
 /// space is "+" in a query (`keep` empty) and "%20" in a path.
-fn percentEncode(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8, keep: []const u8) Allocator.Error!void {
+pub fn percentEncode(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8, keep: []const u8) Allocator.Error!void {
     for (s) |ch| {
         if (std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "-._~", ch) != null or std.mem.indexOfScalar(u8, keep, ch) != null) {
             try out.append(gpa, ch);

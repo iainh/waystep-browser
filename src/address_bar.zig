@@ -12,6 +12,11 @@
 //! Autofill completes the text, as it is typed at its end, to the site
 //! or the next part of an address visited before, selected, so typing
 //! on replaces it and Backspace takes it away.
+//!
+//! A token as a word of its own at either end of the text keeps the
+//! rows to one kind: "*" bookmarks, "%" open tabs, "^" pages visited,
+//! and "?" a search alone; so do "@bookmarks", "@tabs" and "@history"
+//! first. With nothing typed, the list shows the sites visited most.
 
 const std = @import("std");
 const toolkit = @import("toolkit");
@@ -93,11 +98,11 @@ pub fn autofill(ar: std.mem.Allocator, h: *const History, typed: []const u8, now
         gop.value_ptr.score += f;
         if (f > gop.value_ptr.best) gop.value_ptr.* = .{ .score = gop.value_ptr.score, .best = f, .entry = i, .end = end };
     }
-    var top: ?Best = null;
+    var most: ?Best = null;
     for (groups.values()) |g| {
-        if (top == null or g.score > top.?.score) top = g;
+        if (most == null or g.score > most.?.score) most = g;
     }
-    const g = top orelse return null;
+    const g = most orelse return null;
     const uri = h.entries.items[g.entry].uri;
     const b = history.bare(uri);
     const scheme_len = uri.len - b.len;
@@ -105,6 +110,30 @@ pub fn autofill(ar: std.mem.Allocator, h: *const History, typed: []const u8, now
         .text = try std.mem.concat(ar, u8, &.{ typed, b[typed.len..g.end] }),
         .uri = uri[0 .. scheme_len + g.end],
     };
+}
+
+/// What a token in the text keeps the rows to.
+pub const Restrict = enum { none, bookmarks, tabs, history, search };
+
+const tokens = [_]struct { []const u8, Restrict }{
+    .{ "*", .bookmarks },          .{ "%", .tabs },          .{ "^", .history }, .{ "?", .search },
+    .{ "@bookmarks", .bookmarks }, .{ "@tabs", .tabs },      .{ "@history", .history },
+};
+
+/// The restriction a token in `typed` asks for, and the text without the
+/// token. A token counts as a word of its own first or last; the words
+/// starting with "@" only first.
+pub fn restriction(typed: []const u8) struct { Restrict, []const u8 } {
+    const q = std.mem.trim(u8, typed, " \t");
+    for (tokens) |t| {
+        const word, const r = t;
+        if (std.mem.eql(u8, q, word)) return .{ r, "" };
+        if (std.mem.startsWith(u8, q, word) and std.mem.indexOfScalar(u8, " \t", q[word.len]) != null)
+            return .{ r, std.mem.trim(u8, q[word.len..], " \t") };
+        if (word[0] != '@' and std.mem.endsWith(u8, q, word) and std.mem.indexOfScalar(u8, " \t", q[q.len - word.len - 1]) != null)
+            return .{ r, std.mem.trim(u8, q[0 .. q.len - word.len], " \t") };
+    }
+    return .{ .none, q };
 }
 
 /// Whether every word of `typed` is in `uri` or `title`, ignoring case.
@@ -119,17 +148,26 @@ fn matches(typed: []const u8, uri: []const u8, title: []const u8) bool {
 /// The rows for `typed`, into `out`, their text in `ar`; `fill` is
 /// what autofill completed it to, if anything.
 pub fn suggest(ar: std.mem.Allocator, typed: []const u8, fill: ?Fill, src: Sources, out: *[max_rows]Row) ![]Row {
-    const q = std.mem.trim(u8, typed, " \t");
-    if (q.len == 0) return out[0..0];
-    // The first row.
+    const restrict, const q = restriction(typed);
+    if (q.len == 0 and (restrict == .none or restrict == .search)) return out[0..0];
+    // The first row, which a restriction to one kind leaves out.
+    var n: usize = 0;
     if (fill) |f| {
         out[0] = .{ .kind = .visit, .uri = f.uri, .title = f.text };
-    } else {
+        n = 1;
+    } else if (restrict == .search) {
+        var uri: std.ArrayList(u8) = .empty;
+        try uri.appendSlice(ar, src.search_prefix);
+        try url.percentEncode(ar, &uri, q, "");
+        out[0] = .{ .kind = .search, .uri = uri.items, .title = q };
+        return out[0..1];
+    } else if (restrict == .none) {
         const uri = try url.fromEntry(ar, q, src.home, src.search_prefix) orelse return out[0..0];
         const search = std.mem.startsWith(u8, uri, src.search_prefix) and !std.mem.startsWith(u8, q, src.search_prefix);
         out[0] = .{ .kind = if (search) .search else .visit, .uri = uri, .title = q };
+        n = 1;
     }
-    var n: usize = 1;
+    const first = n;
     var scores: [max_rows]f64 = undefined;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(ar);
@@ -139,9 +177,9 @@ pub fn suggest(ar: std.mem.Allocator, typed: []const u8, fill: ?Fill, src: Sourc
 
     const Cand = struct { uri: []const u8, title: []const u8, visited: f64 };
     const rank = struct {
-        fn place(o: *[max_rows]Row, s: *[max_rows]f64, len: *usize, row: Row, score: f64) void {
+        fn place(o: *[max_rows]Row, s: *[max_rows]f64, len: *usize, from: usize, row: Row, score: f64) void {
             var at = len.*;
-            while (at > 1 and s[at - 1] < score) at -= 1;
+            while (at > from and s[at - 1] < score) at -= 1;
             if (at >= max_rows) return;
             if (len.* < max_rows) len.* += 1;
             var k = len.* - 1;
@@ -178,22 +216,52 @@ pub fn suggest(ar: std.mem.Allocator, typed: []const u8, fill: ?Fill, src: Sourc
             break;
         };
         // The first row loads it already, unless it is open in a tab.
-        if (row.kind != .tab and std.mem.eql(u8, cand.uri, out[0].uri)) continue;
+        if (first > 0 and row.kind != .tab and std.mem.eql(u8, cand.uri, out[0].uri)) continue;
+        switch (restrict) {
+            .bookmarks => if (!bookmarked) continue,
+            .tabs => if (row.kind != .tab) continue,
+            .history => if (i >= src.history.entries.items.len) continue,
+            .none, .search => {},
+        }
         const score = cand.visited + (if (prefix) @as(f64, 1e12) else 0) + (if (bookmarked) @as(f64, 1e9) else 0);
-        rank.place(out, &scores, &n, row, score);
+        rank.place(out, &scores, &n, first, row, score);
     }
     // The text is the history's and the bookmarks', which may change
     // while the rows show.
-    for (out[1..n]) |*r| {
+    for (out[first..n]) |*r| {
         r.uri = try ar.dupe(u8, r.uri);
         r.title = try ar.dupe(u8, r.title);
     }
     return out[0..n];
 }
 
-/// `uri` as a row shows it: without "https://".
-pub fn shown(uri: []const u8) []const u8 {
-    return if (std.mem.startsWith(u8, uri, "https://")) uri["https://".len..] else uri;
+/// The sites visited most, into `out`, as rows of the pages visited,
+/// bookmarked or open in a tab, their text in `ar`.
+pub fn top(ar: std.mem.Allocator, src: Sources, out: *[max_rows]Row) ![]Row {
+    var idx: [max_rows]usize = undefined;
+    const sites = src.history.topSites(&idx);
+    for (sites, out[0..sites.len]) |i, *r| {
+        const e = src.history.entries.items[i];
+        r.* = .{ .kind = .history, .uri = try ar.dupe(u8, e.uri), .title = try ar.dupe(u8, e.title) };
+        for (src.bookmarks) |b| if (std.mem.eql(u8, b.uri, e.uri)) {
+            r.kind = .bookmark;
+        };
+        for (src.tabs) |t| if (std.mem.eql(u8, t.uri, e.uri)) {
+            r.kind = .tab;
+            r.tab = t.index;
+        };
+    }
+    return out[0..sites.len];
+}
+
+/// `uri` as the field shows it while it does not have the keyboard, and
+/// as a row shows it: without "https://", or the "/" of a site's front
+/// page. Any other scheme stays, so a page not sent over TLS says so.
+pub fn trimmed(uri: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, uri, "https://")) return uri;
+    const s = uri["https://".len..];
+    if (std.mem.indexOfScalar(u8, s, '/')) |i| if (i == s.len - 1) return s[0..i];
+    return s;
 }
 
 /// The list under the address field.
@@ -202,8 +270,10 @@ pub const List = struct {
     rows: [max_rows]Row = undefined,
     n: usize = 0,
     /// The row Enter takes: the first unless the keys or the pointer
-    /// moved it.
-    highlighted: usize = 0,
+    /// moved it, and none at first among the sites visited most.
+    highlighted: ?usize = null,
+    /// It lists the sites visited most, not what was typed.
+    top: bool = false,
     /// The text as typed, without what autofill added.
     typed: std.ArrayList(u8) = .empty,
     /// What autofill added, if anything.
@@ -218,26 +288,42 @@ pub const List = struct {
     /// character was typed at the end, autofill may complete it; the
     /// caller then shows `fill`, selecting what it added.
     pub fn update(l: *List, text: []const u8, may_fill: bool, src: Sources) void {
+        if (std.mem.trim(u8, text, " \t").len == 0) return l.showTop(src);
         const gpa = std.heap.c_allocator;
         _ = l.arena.reset(.retain_capacity);
         const ar = l.arena.allocator();
         l.typed.clearRetainingCapacity();
         l.typed.appendSlice(gpa, text) catch {};
-        l.fill = if (may_fill) autofill(ar, src.history, l.typed.items, src.now) catch null else null;
+        l.fill = if (may_fill and restriction(text)[0] == .none) autofill(ar, src.history, l.typed.items, src.now) catch null else null;
         l.n = if (suggest(ar, l.typed.items, l.fill, src, &l.rows)) |rows| rows.len else |_| 0;
         l.open = l.n > 0;
-        l.highlighted = 0;
+        l.top = false;
+        l.highlighted = if (l.n > 0) 0 else null;
+    }
+
+    /// Lists the sites visited most, none lit.
+    pub fn showTop(l: *List, src: Sources) void {
+        _ = l.arena.reset(.retain_capacity);
+        l.typed.clearRetainingCapacity();
+        l.fill = null;
+        l.n = if (top(l.arena.allocator(), src, &l.rows)) |rows| rows.len else |_| 0;
+        l.open = l.n > 0;
+        l.top = true;
+        l.highlighted = null;
     }
 
     pub fn close(l: *List) void {
         l.open = false;
         l.n = 0;
         l.fill = null;
+        l.typed.clearRetainingCapacity();
     }
 
     /// Moves the highlight a row down or up, staying in the list.
     pub fn step(l: *List, down: bool) void {
-        if (down) l.highlighted = @min(l.highlighted + 1, l.n - 1) else l.highlighted -|= 1;
+        if (l.highlighted) |h| {
+            l.highlighted = if (down) @min(h + 1, l.n - 1) else h -| 1;
+        } else if (down) l.highlighted = 0;
     }
 
     /// The list `row_h` a row, under `field` and as wide.
@@ -274,7 +360,7 @@ pub const List = struct {
         const icon: i32 = @max(16, @as(i32, @intCast(f.height)) + 2);
         cv.fill(l.rect, pal.menu);
         cv.outline(l.rect, pal.outline);
-        const typed = std.mem.trim(u8, l.typed.items, " \t");
+        const typed = restriction(l.typed.items)[1];
         for (l.rows[0..l.n], 0..) |r, i| {
             const row: Rect = .{ .x = l.rect.x + 1, .y = l.rect.y + 1 + @as(i32, @intCast(i)) * l.row_h, .w = l.rect.w - 2, .h = l.row_h };
             if (l.highlighted == i) cv.fill(row, pal.menu_highlight);
@@ -298,7 +384,7 @@ pub const List = struct {
             const title, const words = switch (r.kind) {
                 .visit => .{ if (l.fill) |fl| fl.text else r.title, "" },
                 .search => .{ r.title, "" },
-                else => .{ if (r.title.len > 0) r.title else shown(r.uri), typed },
+                else => .{ if (r.title.len > 0) r.title else trimmed(r.uri), typed },
             };
             const tw = @divTrunc((right - x) * 3, 5);
             x += boldMatches(u, f, bold, x, ty, tw, title, words, pal.black, &buf);
@@ -307,7 +393,7 @@ pub const List = struct {
                 .visit => .{ "Visit", pal.dark_gray },
                 .search => .{ std.fmt.bufPrint(&sbuf, "Search with {s}", .{engine}) catch "Search", pal.dark_gray },
                 .tab => .{ "Switch to Tab", pal.focus },
-                .history, .bookmark => .{ if (r.title.len > 0) shown(r.uri) else "", pal.dark_gray },
+                .history, .bookmark => .{ if (r.title.len > 0) trimmed(r.uri) else "", pal.dark_gray },
             };
             if (second.len == 0) continue;
             const dash = " \u{2014} ";
@@ -454,4 +540,56 @@ test "the rows keep only the best when more match" {
     // The most visited first, after the address typed.
     try std.testing.expectEqualStrings("https://a.org/19", got[1].uri);
     try std.testing.expectEqualStrings("https://a.org/12", got[max_rows - 1].uri);
+}
+
+test "a token at either end keeps the rows to one kind" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var h = try testHistory(std.testing.allocator);
+    defer h.deinit();
+    var uri = "https://old.org/git".*;
+    var title = "".*;
+    const marks = [_]Bookmark{.{ .uri = &uri, .title = &title }};
+    const tabs = [_]Tab{.{ .uri = "https://www.github.com/", .title = "GitHub", .index = 2 }};
+    const src: Sources = .{ .history = &h, .bookmarks = &marks, .tabs = &tabs, .search_prefix = "https://s.test/?q=", .now = 100 * day };
+    var out: [max_rows]Row = undefined;
+    // No first row: Enter takes the best of that kind.
+    try expectRows(try suggest(ar, "* git", null, src, &out), &.{.{ .bookmark, "https://old.org/git" }});
+    try expectRows(try suggest(ar, "git %", null, src, &out), &.{.{ .tab, "https://www.github.com/" }});
+    try expectRows(try suggest(ar, "@tabs", null, src, &out), &.{.{ .tab, "https://www.github.com/" }});
+    // Pages visited, open in a tab or not, but not bookmarks never visited.
+    const hist = try suggest(ar, "^ example", null, src, &out);
+    try expectRows(hist, &.{ .{ .history, "https://example.org/git" }, .{ .history, "http://git.example.net/" } });
+    // A search alone, of the words without the token.
+    try expectRows(try suggest(ar, "? github.com", null, src, &out), &.{.{ .search, "https://s.test/?q=github.com" }});
+    // A token within a word, or "@" last, is a word to find.
+    try std.testing.expectEqual(Restrict.none, restriction("a*b")[0]);
+    try std.testing.expectEqual(Restrict.none, restriction("git @tabs")[0]);
+    try std.testing.expectEqualStrings("git hub", restriction("  git hub ^ ")[1]);
+}
+
+test "with nothing typed, the sites visited most, as open tabs and bookmarks" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var h = try testHistory(std.testing.allocator);
+    defer h.deinit();
+    var uri = "https://unrelated.org/".*;
+    var title = "".*;
+    const marks = [_]Bookmark{.{ .uri = &uri, .title = &title }};
+    const tabs = [_]Tab{.{ .uri = "https://github.com/iainh/wstk", .title = "", .index = 1 }};
+    var out: [max_rows]Row = undefined;
+    const got = try top(arena.allocator(), .{ .history = &h, .bookmarks = &marks, .tabs = &tabs }, &out);
+    try std.testing.expectEqual(Kind.bookmark, got[0].kind);
+    try std.testing.expectEqualStrings("https://unrelated.org/", got[0].uri);
+    try std.testing.expectEqual(Kind.tab, got[2].kind);
+    try std.testing.expectEqualStrings("https://github.com/iainh/wstk", got[2].uri);
+}
+
+test "the address loses https:// and a front page's slash, nothing else" {
+    try std.testing.expectEqualStrings("example.org", trimmed("https://example.org/"));
+    try std.testing.expectEqualStrings("example.org/a/", trimmed("https://example.org/a/"));
+    try std.testing.expectEqualStrings("example.org?q=1", trimmed("https://example.org?q=1"));
+    try std.testing.expectEqualStrings("http://example.org/", trimmed("http://example.org/"));
+    try std.testing.expectEqualStrings("file:///tmp/a", trimmed("file:///tmp/a"));
 }

@@ -41,6 +41,15 @@ text first, then bookmarks (with a star), then the pages visited most
 often and most lately. A page open in another tab offers Switch to Tab
 instead of loading it again. Down and Up choose a row and Return or a
 click takes it; Shift+Delete forgets the page visited that is chosen.
+A click into the field selects the whole address and lists the sites
+visited most, as Down does. A token as a word of its own at either end
+keeps the list to one kind: `*` bookmarks, `%` open tabs, `^` pages
+visited and `?` a search alone; so do `@bookmarks`, `@tabs` and
+`@history` first. While the field does not have the keyboard, it shows
+the address without `https://` (or a site's front page's `/`), after
+a padlock, which is open for a page not sent over TLS; it shows it
+whole once it has the keyboard. The clipboard keys work in it, and its
+menu (a right click) adds Paste & Go, which Ctrl+Shift+V also does.
 The History submenu of the app menu, which
 Ctrl+H also opens, lists the pages visited last, latest first, and
 Clear History forgets them all.

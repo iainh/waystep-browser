@@ -31,6 +31,9 @@ pub const Name = enum {
     @"package-x-generic",
     // The address field's list: a page without an icon of its own.
     @"text-html",
+    // The address field's padlock, shut and open.
+    @"channel-secure-symbolic",
+    @"channel-insecure-symbolic",
 };
 
 pub const Icons = struct {

@@ -86,6 +86,7 @@ const app_menu_history = 4;
 const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, quit };
 /// The entries of a bookmark's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete };
+const AddressAction = enum(usize) { cut, copy, paste, paste_go, delete, select_all };
 const find_id = Id.of("find", 0);
 /// The most matches find in page counts.
 const max_matches = 1000;
@@ -228,6 +229,9 @@ pub const App = struct {
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
+    /// Whether the address field had the keyboard in the last pass, to
+    /// show the address whole when it gets it.
+    address_focused: bool = false,
     /// The height of the toolbar's buttons and address field: a third
     /// more than the theme's buttons, as the window is used through them
     /// most.
@@ -283,6 +287,8 @@ pub const App = struct {
         /// The menu at the end of the toolbar: an `AppAction`, or an entry
         /// of its Bookmarks or History submenu.
         app,
+        /// The address field's menu: an `AddressAction`.
+        address,
     } = .none,
     /// While a pass paints: its paint, and a script dialog's rectangle
     /// once the window under it is flushed.
@@ -473,7 +479,10 @@ pub const App = struct {
     pub fn loadUri(app: *App, uri: [:0]const u8) void {
         app.closeDownloads();
         c.webkit_web_view_load_uri(app.tab().web_view, uri.ptr);
-        app.address.setText(gpa, uri) catch {};
+        // As WebKit has it, such as with the "/" of a site's front page,
+        // so the field can shorten it.
+        const now = app.tab().uri();
+        app.address.setText(gpa, if (now.len > 0) now else uri) catch {};
         app.closeCompletion();
         app.ui.focus = null;
         app.platform.focus(app.win.focused and app.pageHasKeyboard());
@@ -483,14 +492,32 @@ pub const App = struct {
     /// autofill completes the text, selecting what it adds.
     fn updateCompletion(app: *App, may_fill: bool) void {
         var tabs: [64]address_bar.Tab = undefined;
+        const co = &app.completion;
+        co.update(app.address.text.items, may_fill, app.suggestionSources(&tabs));
+        if (co.fill) |f| {
+            app.address.setText(gpa, f.text) catch {};
+            app.address.select(co.typed.items.len, f.text.len);
+        }
+        app.win.redraw();
+    }
+
+    /// Lists the sites visited most under the field.
+    fn showTop(app: *App) void {
+        var tabs: [64]address_bar.Tab = undefined;
+        app.completion.showTop(app.suggestionSources(&tabs));
+        app.win.redraw();
+    }
+
+    /// Where the address field's suggestions come from, with the other
+    /// tabs' pages in `tabs`.
+    fn suggestionSources(app: *App, tabs: *[64]address_bar.Tab) address_bar.Sources {
         var n: usize = 0;
         for (app.tabs.items, 0..) |t, i| {
             if (i == app.current or n == tabs.len or t.uri().len == 0) continue;
             tabs[n] = .{ .uri = t.uri(), .title = t.title(), .index = i };
             n += 1;
         }
-        const co = &app.completion;
-        co.update(app.address.text.items, may_fill, .{
+        return .{
             .history = &app.history,
             .bookmarks = app.bookmarks.items.items,
             .tabs = tabs[0..n],
@@ -498,12 +525,71 @@ pub const App = struct {
             .search_prefix = app.settings.searchPrefix(),
             .home = app.home,
             .now = c.time(null),
-        });
-        if (co.fill) |f| {
-            app.address.setText(gpa, f.text) catch {};
-            app.address.select(co.typed.items.len, f.text.len);
-        }
-        app.win.redraw();
+        };
+    }
+
+    // ---- the address field's clipboard ----
+
+    /// Puts the field's selection on the clipboard, and takes it out of
+    /// the field when `cut`.
+    fn copyAddress(app: *App, cut: bool) void {
+        const s = app.address.selectedText();
+        if (s.len == 0) return;
+        app.disp.setSelection(.{ .items = &.{
+            .{ .mime = "text/plain;charset=utf-8", .data = s },
+            .{ .mime = "text/plain", .data = s },
+            .{ .mime = "UTF8_STRING", .data = s },
+        } });
+        if (!cut) return;
+        app.address.replaceSelection(gpa, "") catch {};
+        app.updateCompletion(false);
+    }
+
+    /// Pastes the clipboard's text over the field's selection, or, when
+    /// `go`, loads it as though it were typed and Return pressed.
+    fn pasteAddress(app: *App, go: bool) void {
+        const utf8 = "text/plain;charset=utf-8";
+        const mime: [:0]const u8 = if (app.disp.selectionHas(utf8)) utf8 else "text/plain";
+        app.disp.readSelection(mime, app, if (go) &onPasteGo else &onPaste);
+    }
+
+    fn canPaste(app: *const App) bool {
+        return app.disp.ownsSelection() or app.disp.selectionHas("text/plain;charset=utf-8") or app.disp.selectionHas("text/plain");
+    }
+
+    fn onPaste(ctx: ?*anyopaque, data: []const u8) void {
+        const app: *App = @ptrCast(@alignCast(ctx.?));
+        if (data.len == 0 or app.ui.focus != address_id) return;
+        app.address.paste(gpa, data) catch return;
+        app.updateCompletion(false);
+    }
+
+    fn onPasteGo(ctx: ?*anyopaque, data: []const u8) void {
+        const app: *App = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.trim(u8, data, " \t\r\n").len == 0 or app.tabs.items.len == 0) return;
+        app.load(data) catch {};
+    }
+
+    /// The address field's menu, at `at`: the clipboard's commands,
+    /// Paste & Go and Select All.
+    fn openAddressMenu(app: *App, at: ui.Point) void {
+        app.menus.close();
+        app.closeCompletion();
+        const a = app.menus.alloc();
+        const sel = app.address.selection();
+        const some = sel.end > sel.start;
+        const paste = app.canPaste();
+        const items = a.dupe(menu.Item, &.{
+            .{ .label = "Cut", .id = @intFromEnum(AddressAction.cut), .enabled = some },
+            .{ .label = "Copy", .id = @intFromEnum(AddressAction.copy), .enabled = some },
+            .{ .label = "Paste", .id = @intFromEnum(AddressAction.paste), .enabled = paste },
+            .{ .label = "Paste & Go", .id = @intFromEnum(AddressAction.paste_go), .enabled = paste },
+            .{ .label = "Delete", .id = @intFromEnum(AddressAction.delete), .enabled = some },
+            .{ .separator = true },
+            .{ .label = "Select All", .id = @intFromEnum(AddressAction.select_all), .enabled = app.address.text.items.len > 0 },
+        }) catch return;
+        app.menu_for = .address;
+        app.menus.open(app.win, .{ .anchor = .{ at.x, at.y, 1, 1 } }, items, 0, null, app.menuTarget());
     }
 
     /// Whether the field's last edit typed at the end of the text as it
@@ -629,16 +715,70 @@ pub const App = struct {
         }
         const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = bh };
         app.address_rect = field;
+        if (u.event == .press and field.contains(u.pointer)) {
+            // A click into the field takes all the address, as a right
+            // click does before its menu, and lists the sites visited
+            // most.
+            const p = u.event.press;
+            if (p.button == c.BTN_RIGHT or (p.button == c.BTN_LEFT and u.focus != address_id)) {
+                u.event = .none;
+                if (u.focus != address_id) app.focusAddress();
+                if (p.button == c.BTN_RIGHT) {
+                    app.openAddressMenu(u.pointer);
+                } else app.showTop();
+            }
+        }
+        // The address without "https://" while the field does not have
+        // the keyboard, and whole once it does.
+        const page_uri = app.tab().uri();
+        {
+            const short = address_bar.trimmed(page_uri);
+            const t = app.address.text.items;
+            const focused = u.focus == address_id;
+            if (focused and !app.address_focused and short.len < page_uri.len and std.mem.eql(u8, t, short)) {
+                const sel = app.address.selection();
+                const all = sel.start == 0 and sel.end == t.len;
+                app.address.setText(gpa, page_uri) catch {};
+                if (all) app.address.select(0, page_uri.len);
+            } else if (!focused and short.len < page_uri.len and std.mem.eql(u8, t, page_uri)) {
+                app.address.setText(gpa, short) catch {};
+            }
+            app.address_focused = focused;
+        }
+        // A padlock at the start of the field, open for a page not sent
+        // over TLS. The text field starts a little under it, painting only
+        // past it, so its own left edge and corners never show, not even
+        // on a scaled output, where their curves are drawn after the
+        // fills; the field's well is then drawn around both.
+        const lock: ?icons.Name = if (std.mem.startsWith(u8, page_uri, "https://"))
+            .@"channel-secure-symbolic"
+        else if (std.mem.startsWith(u8, page_uri, "http://")) .@"channel-insecure-symbolic" else null;
+        const lock_w: i32 = if (lock != null) bh - 8 else 0;
+        const corners = if (lock != null and u.painting()) ui.look.Corners.save(u.canvas(), field.x, field.y, field.w, field.h) else null;
         const had_focus = u.focus == address_id;
-        switch (try u.textField(address_id, &app.address, field, .{ .placeholder = "Search or enter address" })) {
+        const under: i32 = if (lock != null) ui.look.Corners.radius + 1 else 0;
+        const held = if (corners != null) u.surface.?.canvas else null;
+        if (held) |cv| u.surface.?.canvas = cv.within(.{ .x = field.x + lock_w, .y = field.y, .w = field.w - lock_w, .h = field.h });
+        const result = try u.textField(address_id, &app.address, .{ .x = field.x + lock_w - under, .y = field.y, .w = field.w - lock_w + under, .h = field.h }, .{ .placeholder = "Search or enter address" });
+        if (held) |cv| u.surface.?.canvas = cv;
+        switch (result) {
             .submitted => {
-                if (app.completion.open) return app.choose(app.completion.highlighted);
+                if (app.completion.open) if (app.completion.highlighted) |i| return app.choose(i);
                 try app.load(app.address.text.items);
             },
             .edited => app.updateCompletion(app.typedAtEnd()),
             .none => {},
         }
         if (had_focus and u.focus != address_id) app.closeCompletion();
+        if (corners) |k| {
+            const cv = u.canvas();
+            const focused = u.focus == address_id;
+            u.fill(.{ .x = field.x, .y = field.y, .w = lock_w, .h = field.h }, pal.white);
+            const n: i32 = @max(16, @divTrunc(bh, 2));
+            if (app.icons.get(lock.?, true)) |img| u.image(img, .{ .x = field.x + @divTrunc(lock_w - n, 2) + 2, .y = field.y + @divTrunc(field.h - n, 2), .w = n, .h = n });
+            ui.look.well(cv, pal, field, focused);
+            k.round(cv, if (focused) pal.focus else pal.outline);
+        }
         // How far the page has loaded, along the foot of the field.
         if (loading and u.painting()) {
             const p = c.webkit_web_view_get_estimated_load_progress(wv);
@@ -1744,19 +1884,39 @@ pub const App = struct {
                     return;
                 }
                 if (u.focus == address_id) switch (k.sym) {
-                    c.XKB_KEY_Down, c.XKB_KEY_Up => if (co.open) {
-                        co.step(k.sym == c.XKB_KEY_Down);
-                        app.win.redraw();
+                    c.XKB_KEY_Down, c.XKB_KEY_Up => {
+                        if (co.open) {
+                            co.step(k.sym == c.XKB_KEY_Down);
+                            app.win.redraw();
+                        } else if (k.sym == c.XKB_KEY_Down) {
+                            // Down opens the list: the sites visited most
+                            // while the field shows the page's address.
+                            const t = app.address.text.items;
+                            if (t.len == 0 or std.mem.eql(u8, t, app.tab().uri())) app.showTop() else app.updateCompletion(false);
+                        }
                         return;
                     },
-                    // Shift+Delete forgets the page visited that is lit.
-                    c.XKB_KEY_Delete, c.XKB_KEY_KP_Delete => if (co.open and k.mods.shift and co.rows[co.highlighted].kind == .history) {
-                        app.history.forget(co.rows[co.highlighted].uri);
-                        const filled = co.fill != null;
-                        app.address.setText(gpa, co.typed.items) catch {};
-                        app.updateCompletion(filled);
-                        return;
+                    c.XKB_KEY_Delete, c.XKB_KEY_KP_Delete => if (k.mods.shift and !k.mods.ctrl) {
+                        // Shift+Delete forgets the page visited that is
+                        // lit, or cuts, as in other fields.
+                        const lit = if (co.open) co.highlighted else null;
+                        if (lit) |i| if (co.rows[i].kind == .history) {
+                            app.history.forget(co.rows[i].uri);
+                            if (co.top) return app.showTop();
+                            const filled = co.fill != null;
+                            app.address.setText(gpa, co.typed.items) catch {};
+                            app.updateCompletion(filled);
+                            return;
+                        };
+                        return app.copyAddress(true);
                     },
+                    // The clipboard, which the toolkit's field leaves to
+                    // the browser; Ctrl+Shift+V pastes and goes.
+                    c.XKB_KEY_c, c.XKB_KEY_x => if (k.mods.ctrl and !k.mods.alt) return app.copyAddress(k.sym == c.XKB_KEY_x),
+                    c.XKB_KEY_v, c.XKB_KEY_V => if (k.mods.ctrl and !k.mods.alt) return app.pasteAddress(k.mods.shift),
+                    c.XKB_KEY_Insert, c.XKB_KEY_KP_Insert => if (k.mods.ctrl and !k.mods.shift) {
+                        return app.copyAddress(false);
+                    } else if (k.mods.shift and !k.mods.ctrl) return app.pasteAddress(false),
                     c.XKB_KEY_Escape => {
                         // Closes the list, then puts the address back.
                         if (co.open) return app.closeCompletion();
@@ -2135,6 +2295,20 @@ pub const App = struct {
                     .source => app.viewSource(),
                     .quit => app.disp.quit(),
                 }
+            },
+            .address => if (chosen) |i| switch (@as(AddressAction, @enumFromInt(i))) {
+                .cut => app.copyAddress(true),
+                .copy => app.copyAddress(false),
+                .paste => app.pasteAddress(false),
+                .paste_go => app.pasteAddress(true),
+                .delete => {
+                    app.address.replaceSelection(gpa, "") catch {};
+                    app.updateCompletion(false);
+                },
+                .select_all => {
+                    app.address.select(0, app.address.text.items.len);
+                    app.win.redraw();
+                },
             },
             .bookmark => |b| if (chosen) |i| switch (@as(BookmarkAction, @enumFromInt(i))) {
                 .open => app.openBookmark(b),
