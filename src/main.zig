@@ -79,6 +79,8 @@ const show_downloads = edit_page + 1;
 /// moved up into ranges of their own, past the app menu's own.
 const app_bookmarks = 1 << 29;
 const app_history = 2 << 29;
+/// The app menu's History entry, whose submenu Ctrl+H opens.
+const app_menu_history = 4;
 /// The app menu's own entries.
 const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, quit };
 /// The entries of a bookmark's menu on the bookmarks toolbar.
@@ -290,9 +292,6 @@ pub const App = struct {
         bookmarks,
         /// The menu of a bookmark on the bookmarks toolbar.
         bookmark: usize,
-        /// The History menu: entry 0 clears it, and 1 + i opens history
-        /// entry i.
-        history,
         /// The menu at the end of the toolbar: an `AppAction`, or an entry
         /// of its Bookmarks or History submenu.
         app,
@@ -876,15 +875,11 @@ pub const App = struct {
         }
     }
 
-    /// Ctrl+H's History menu, below the app menu button: the pages visited
-    /// last, then Clear History.
+    /// Ctrl+H: the app menu with its History submenu open, as Right
+    /// opens it from the keyboard.
     fn openHistory(app: *App) void {
-        app.menus.close();
-        app.closeCompletion();
-        const under = app.app_menu_rect;
-        const items = app.historyItems(app.menus.alloc(), 0) catch return;
-        app.menu_for = .history;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 }, .end = true }, items, 0, null, app.menuTarget());
+        app.openAppMenu(app_menu_history);
+        _ = app.menus.key(c.XKB_KEY_Right);
     }
 
     /// The History menu's entries, in `a`, their ids moved up by `base`.
@@ -2083,7 +2078,6 @@ pub const App = struct {
                 c.g_object_unref(om);
             },
             .bookmarks => if (chosen) |i| app.chooseBookmarks(i),
-            .history => if (chosen) |i| app.chooseHistory(i),
             .app => if (chosen) |i| {
                 if (i >= app_history) return app.chooseHistory(i - app_history);
                 if (i >= app_bookmarks) return app.chooseBookmarks(i - app_bookmarks);

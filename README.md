@@ -33,9 +33,9 @@ The address field takes a URL, a host name such as `example.org`, a
 file path, or words to search for with the search engine the settings
 choose, DuckDuckGo at first. As you type, it
 lists the pages you visited that match; Down and Up choose one, and
-Return or a click opens it. The History submenu of the app menu, or the
-History menu Ctrl+H opens, lists the pages visited last, latest first,
-and Clear History forgets them all.
+Return or a click opens it. The History submenu of the app menu, which
+Ctrl+H also opens, lists the pages visited last, latest first, and
+Clear History forgets them all.
 The pages visited are kept in
 `$XDG_DATA_HOME/waystep-browser/history` (`~/.local/share` when
 `XDG_DATA_HOME` is unset).
@@ -54,7 +54,7 @@ The pages visited are kept in
 | Ctrl+R, F5 | Reload; with Shift, or Ctrl+F5, from the network |
 | Ctrl+L, Ctrl+K, Ctrl+E, Alt+D, F6 | Go to the address field |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
-| Ctrl+H | The History menu |
+| Ctrl+H | The app menu with its History submenu open |
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+, | The Settings window |
 | Ctrl+Shift+A | The Settings window's Add-ons section |
