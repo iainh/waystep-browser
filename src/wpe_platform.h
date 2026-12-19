@@ -25,6 +25,8 @@ typedef struct {
     gboolean (*render_buffer)(void *ctx, WPEView *view, WPEBuffer *buffer, GError **error);
     /* The pointer's look over the page, by its CSS name. */
     void (*set_cursor)(void *ctx, WPEView *view, const char *name);
+    /* A view joined a toplevel or left one. */
+    void (*view_toplevel_changed)(void *ctx, WPEView *view);
 } WaystepWPEHooks;
 
 /* A display calling `hooks`, which must outlive it. */

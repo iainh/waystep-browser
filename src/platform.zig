@@ -2,6 +2,8 @@
 //! wpe_platform.c's classes. A `Platform` serves one toolkit window, and
 //! each tab's WPEView is a `Page` in an embedded surface of it. Only the
 //! page shown is mapped; the window's input over it is passed on to it.
+//! A view WebKit puts in a toplevel itself, as it does the Web
+//! Inspector's, is shown in a toolkit window of its own (`Window`).
 
 const std = @import("std");
 const c = @import("c");
@@ -35,6 +37,8 @@ pub const Platform = struct {
     /// at.
     rect: ui.Rect = .{},
     scale: f64 = 0,
+    /// The windows WebKit opened, such as the Web Inspector's.
+    windows: std.ArrayList(*Window) = .empty,
 
     /// Ties a new platform to `win`; `self` must stay where it is.
     pub fn init(self: *Platform, disp: *client.Display, win: *client.Surface) !void {
@@ -52,10 +56,14 @@ pub const Platform = struct {
                 .keymap = getKeymap,
                 .render_buffer = renderBuffer,
                 .set_cursor = setCursor,
+                .view_toplevel_changed = viewToplevelChanged,
             },
         };
         self.screen = c.waystep_wpe_screen_new(1) orelse return error.NoScreen;
         self.display = c.waystep_wpe_display_new(&self.hooks) orelse return error.NoDisplay;
+        // Views come without a toplevel: a `Page` gives a tab's view its
+        // own, so a view WebKit puts in one itself is a window it opened.
+        _ = c.wpe_settings_set_boolean(c.wpe_display_get_settings(self.display), c.WPE_SETTING_CREATE_VIEWS_WITH_A_TOPLEVEL, 0, c.WPE_SETTINGS_SOURCE_APPLICATION, null);
         var err: ?*c.GError = null;
         if (c.wpe_display_connect(self.display, &err) == 0) {
             if (err) |e| c.g_error_free(e);
@@ -312,13 +320,29 @@ pub const Platform = struct {
         c.wpe_toplevel_state_changed(t, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
     }
 
-    /// Pages may not resize the window.
-    fn toplevelResize(_: ?*anyopaque, _: ?*c.WPEToplevel, _: c_int, _: c_int) callconv(.c) c.gboolean {
-        return 0;
+    /// Pages may not resize the window. A toplevel with no view yet is a
+    /// window WebKit is opening, which takes the size it asks for.
+    fn toplevelResize(_: ?*anyopaque, toplevel: ?*c.WPEToplevel, width: c_int, height: c_int) callconv(.c) c.gboolean {
+        const t = toplevel orelse return 0;
+        if (c.wpe_toplevel_get_n_views(t) > 0) return 0;
+        c.wpe_toplevel_resized(t, width, height);
+        return 1;
     }
 
-    /// The window is named after the tab shown, by the browser.
-    fn toplevelSetTitle(_: ?*anyopaque, _: ?*c.WPEToplevel, _: [*c]const u8) callconv(.c) void {}
+    /// The browser's window is named after the tab shown, by the browser;
+    /// a window WebKit opened takes the title it gives.
+    fn toplevelSetTitle(ctx: ?*anyopaque, toplevel: ?*c.WPEToplevel, title: [*c]const u8) callconv(.c) void {
+        const self = of(ctx);
+        for (self.windows.items) |w| if (w.page.toplevel == toplevel) w.surface.setTitle(std.mem.span(title));
+    }
+
+    /// A view WebKit put in a toplevel, which no page holds, opens a
+    /// window.
+    fn viewToplevelChanged(ctx: ?*anyopaque, view: ?*c.WPEView) callconv(.c) void {
+        const v = view orelse return;
+        if (pageOf(v) != null or c.wpe_view_get_toplevel(v) == null) return;
+        Window.open(of(ctx), v) catch |err| std.log.err("opening a window for WebKit: {t}", .{err});
+    }
 
     fn getScreen(ctx: ?*anyopaque) callconv(.c) ?*c.WPEScreen {
         return of(ctx).screen;
@@ -370,11 +394,11 @@ pub const Platform = struct {
         return k;
     }
 
-    fn setCursor(ctx: ?*anyopaque, view: ?*c.WPEView, name: [*c]const u8) callconv(.c) void {
-        const self = of(ctx);
+    fn setCursor(_: ?*anyopaque, view: ?*c.WPEView, name: [*c]const u8) callconv(.c) void {
         const p = pageOf(view) orelse return;
+        const pl = p.platform;
         p.cursor = cursorNamed(if (name) |n| std.mem.span(n) else "default");
-        if (self.active == p and p.pointer_in) self.win.setCursor(p.cursor);
+        if (pl.active == p and p.pointer_in) pl.win.setCursor(p.cursor);
     }
 
     fn renderBuffer(ctx: ?*anyopaque, view: ?*c.WPEView, buffer: ?*c.WPEBuffer, err: [*c][*c]c.GError) callconv(.c) c.gboolean {
@@ -386,8 +410,15 @@ pub const Platform = struct {
             return 0;
         };
         const p = pageOf(v) orelse return 0;
-        const is_popup = self.popup == p and self.popup_rect.w > 0;
-        if (!is_popup and (self.active != p or self.rect.w <= 0 or self.rect.h <= 0)) {
+        // A window WebKit opened shows its page itself, from its first
+        // frame.
+        const pl = p.platform;
+        if (pl != self and pl.active == null) {
+            pl.show(p);
+            pl.focus(pl.win.focused);
+        }
+        const is_popup = pl.popup == p and pl.popup_rect.w > 0;
+        if (!is_popup and (pl.active != p or pl.rect.w <= 0 or pl.rect.h <= 0)) {
             // Hidden: WebKit may go on.
             c.wpe_view_buffer_rendered(v, b);
             c.wpe_view_buffer_released(v, b);
@@ -532,8 +563,12 @@ pub const Page = struct {
     /// release, and of no other key's.
     keys: std.bit_set.StaticBitSet(768) = .empty,
 
-    /// A page for `view`, hidden until `Platform.show`.
+    /// A page for `view`, hidden until `Platform.show`. A view not in a
+    /// toplevel is put in one of its own.
     pub fn create(platform: *Platform, view: *c.WPEView) !*Page {
+        const own = if (c.wpe_view_get_toplevel(view) == null) c.wpe_display_create_toplevel(platform.display, 1) orelse return error.NoToplevel else null;
+        // The view holds it.
+        defer if (own) |t| c.g_object_unref(t);
         const embed = try platform.win.embed();
         errdefer embed.destroy();
         const p = try gpa.create(Page);
@@ -542,6 +577,11 @@ pub const Page = struct {
         try platform.pages.append(gpa, p);
         embed.frame = .{ .ctx = p, .f = onFrame };
         c.g_object_set_data(@ptrCast(view), page_key, p);
+        // Joining it, once its page is known, as no window WebKit opened.
+        if (own) |t| {
+            c.wpe_view_set_toplevel(view, t);
+            p.toplevel = t;
+        }
         p.resize();
         // A view is mapped as it joins its toplevel.
         c.wpe_view_unmap(view);
@@ -598,6 +638,100 @@ pub const Page = struct {
         if (!p.awaiting_frame) return;
         p.awaiting_frame = false;
         if (p.shown) |b| c.wpe_view_buffer_rendered(p.view, b);
+    }
+};
+
+/// A window WebKit opened itself, such as the Web Inspector's: its view
+/// fills a toolkit window of its own, which has the keyboard and pointer
+/// as a tab's page has its part of the browser's window. It closes when
+/// WebKit lets the view go; closing it tells WebKit to.
+const Window = struct {
+    owner: *Platform,
+    surface: *client.Surface,
+    /// The window's own, sharing the owner's WebKit display.
+    platform: Platform,
+    page: *Page,
+
+    fn open(owner: *Platform, view: *c.WPEView) !void {
+        var width: c_int = 0;
+        var height: c_int = 0;
+        c.wpe_toplevel_get_size(c.wpe_view_get_toplevel(view), &width, &height);
+        const w = try gpa.create(Window);
+        errdefer gpa.destroy(w);
+        w.* = .{ .owner = owner, .surface = undefined, .platform = undefined, .page = undefined };
+        // Named by WebKit once it is open.
+        w.surface = try owner.disp.window(.{
+            .ctx = w,
+            .paint = paint,
+            .input = input,
+            .precise = precise,
+            .close = close,
+        }, "Web Inspector", "waystep-browser", if (width > 0) width else 800, if (height > 0) height else 600);
+        errdefer w.surface.destroy();
+        w.surface.setMinSize(320, 240);
+        w.platform = .{ .disp = owner.disp, .win = w.surface, .hooks = owner.hooks, .display = owner.display, .screen = owner.screen };
+        w.page = try Page.create(&w.platform, view);
+        errdefer w.page.destroy();
+        try owner.windows.append(gpa, w);
+        c.g_object_weak_ref(@ptrCast(view), viewGone, w);
+        // It renders out of sight until its first frame (see
+        // `renderBuffer`), so the window is not black meanwhile.
+        w.platform.runHidden(w.page);
+    }
+
+    /// WebKit let the view go, as it does closing the inspector.
+    fn viewGone(data: ?*anyopaque, _: ?*c.GObject) callconv(.c) void {
+        of(data.?).destroy();
+    }
+
+    fn destroy(w: *Window) void {
+        const ws = &w.owner.windows;
+        for (ws.items, 0..) |x, i| if (x == w) {
+            _ = ws.swapRemove(i);
+            break;
+        };
+        w.page.destroy();
+        w.platform.pages.deinit(gpa);
+        w.surface.destroy();
+        gpa.destroy(w);
+    }
+
+    fn of(ctx: *anyopaque) *Window {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    /// The page fills the window; until it has drawn, the window is
+    /// white, as the inspector is.
+    fn paint(ctx: *anyopaque, p: *ui.Paint) ?ui.Rect {
+        const w = of(ctx);
+        const r: ui.Rect = .{ .w = w.surface.width, .h = w.surface.height };
+        w.platform.place(r);
+        p.canvas().fill(r, ui.Color.gray(255));
+        return null;
+    }
+
+    fn input(ctx: *anyopaque, ev: client.Input) void {
+        const w = of(ctx);
+        // The keys that toggle the inspector in the browser's window close
+        // it from its own.
+        if (ev == .key and !ev.key.mods.alt and (ev.key.sym == c.XKB_KEY_F12 or (ev.key.mods.ctrl and ev.key.sym == c.XKB_KEY_I)))
+            return close(w);
+        if (w.platform.input(ev)) if (w.platform.cursor()) |cur| w.surface.setCursor(cur);
+    }
+
+    fn precise(ctx: *anyopaque, ev: client.Precise) void {
+        of(ctx).platform.precise(ev);
+    }
+
+    fn close(ctx: *anyopaque) void {
+        const w = of(ctx);
+        const owner = w.owner;
+        c.wpe_view_closed(w.page.view);
+        // WebKit kept the view: the window goes anyway.
+        for (owner.windows.items) |x| if (x == w) {
+            c.g_object_weak_unref(@ptrCast(w.page.view), viewGone, w);
+            return w.destroy();
+        };
     }
 };
 

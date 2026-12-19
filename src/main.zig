@@ -1689,6 +1689,7 @@ pub const App = struct {
                 if (!k.mods.alt) switch (k.sym) {
                     c.XKB_KEY_F5 => return app.reload(k.mods.ctrl or k.mods.shift),
                     c.XKB_KEY_F6 => return app.focusAddress(),
+                    c.XKB_KEY_F12 => return c.webkit_web_view_toggle_inspector(app.tab().web_view),
                     // The app menu, its first entry lit, or closed again.
                     c.XKB_KEY_F10 => if (!k.mods.ctrl and !k.mods.shift) {
                         if (app.menu_for == .app) return app.menus.close();
@@ -1714,6 +1715,7 @@ pub const App = struct {
                     c.XKB_KEY_T => return app.reopenTab(),
                     c.XKB_KEY_N => return app.openPrivate(),
                     c.XKB_KEY_A => return app.openAddons(),
+                    c.XKB_KEY_I => return c.webkit_web_view_toggle_inspector(app.tab().web_view),
                     c.XKB_KEY_1...c.XKB_KEY_8 => {
                         const i: usize = k.sym - c.XKB_KEY_1;
                         if (i < app.tabs.items.len) app.select(i);
@@ -2422,6 +2424,9 @@ pub fn main(init: std.process.Init) !void {
     app.downloads.load();
     app.downloads.folder = app.settings.download_dir;
     app.web_settings = c.webkit_settings_new() orelse return error.NoSettings;
+    // Pages' menus offer Inspect Element, which opens the Web Inspector
+    // in a window of its own (src/platform.zig).
+    c.webkit_settings_set_enable_developer_extras(app.web_settings, 1);
     app.applyWebSettings();
     app.watchSettings();
     no_audio_sink = !hasAudioSink();

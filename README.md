@@ -59,6 +59,7 @@ The pages visited are kept in
 | Ctrl+Shift+A | The Settings window's Add-ons section |
 | F10 | The menu at the end of the toolbar |
 | Ctrl+U | View the page's source |
+| F12, Ctrl+Shift+I | Open or close the Web Inspector |
 | Ctrl+S | Save the page into the download folder |
 | Ctrl+F | Find in the page |
 | F3, Ctrl+G | Next match; with Shift, the one before |
@@ -99,7 +100,10 @@ A right click on a page shows WebKit's menu for what is under the
 pointer, such as a link's Open Link in New Window and Copy Link, and
 Bookmark Link, which bookmarks the link under its text; on the page
 itself it adds View Page Source, which, like Ctrl+U, shows the page's
-HTML as text in a new tab. A
+HTML as text in a new tab. Inspect Element, at the end of every page's
+menu, opens WebKit's Web Inspector at what was clicked, in a window of
+its own; F12 and Ctrl+Shift+I open it at the page, or close it, and
+closing its window closes it too. A
 `<select>` lists its options below it, with option groups and the one
 chosen lit. Both are toolkit menus: Up, Down, Home, End and the page
 keys move through them, Return chooses and Escape closes.

@@ -75,7 +75,7 @@ struct _WaystepWPEView {
 G_DEFINE_FINAL_TYPE(WaystepWPEView, waystep_wpe_view, WPE_TYPE_VIEW)
 
 /* A view put in a toplevel takes its size and shows; one taken out
- * hides. */
+ * hides. The browser is told either way. */
 static void view_toplevel_changed(WPEView *view, GParamSpec *pspec, gpointer data)
 {
     (void)pspec;
@@ -83,13 +83,15 @@ static void view_toplevel_changed(WPEView *view, GParamSpec *pspec, gpointer dat
     WPEToplevel *toplevel = wpe_view_get_toplevel(view);
     if (!toplevel) {
         wpe_view_unmap(view);
-        return;
+    } else {
+        int width = 0, height = 0;
+        wpe_toplevel_get_size(toplevel, &width, &height);
+        if (width && height)
+            wpe_view_resized(view, width, height);
+        wpe_view_map(view);
     }
-    int width = 0, height = 0;
-    wpe_toplevel_get_size(toplevel, &width, &height);
-    if (width && height)
-        wpe_view_resized(view, width, height);
-    wpe_view_map(view);
+    const WaystepWPEHooks *h = hooks_of(wpe_view_get_display(view));
+    h->view_toplevel_changed(h->ctx, view);
 }
 
 static void view_constructed(GObject *object)
