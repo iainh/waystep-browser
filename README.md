@@ -50,8 +50,8 @@ The pages visited are kept in
 | Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+H | The History menu |
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
-| Ctrl+, | The settings page |
-| Ctrl+Shift+A | The Add-ons page |
+| Ctrl+, | The Settings window |
+| Ctrl+Shift+A | The Settings window's Add-ons section |
 | F10 | The menu at the end of the toolbar |
 | Ctrl+U | View the page's source |
 | Ctrl+S | Save the page into the download folder |
@@ -134,22 +134,26 @@ Show in Folder and Remove (Cancel while it runs), and Clear List.
 Escape or Close goes back to the page. The list is kept in
 `$XDG_DATA_HOME/waystep-browser/downloads`.
 
-Ctrl+, or the menu's Settings shows the settings page
-over the page. It sets whether a start with no addresses opens the
-tabs from last time (on at first; while it is off, the tabs are not
-kept at all), the home
-page, which a new window and Ctrl+T open (blank when empty), the
-search engine (DuckDuckGo, Google, Bing, Startpage or Wikipedia), the
-zoom level pages open at and whether zooming makes only the text
-bigger, whether pages may run JavaScript (pages loaded already keep
-what they had until they are reloaded), the download folder, which must be a
-full path, and whether add-ons update by themselves (see Add-ons). A new zoom level also applies to the open tabs, except
-those zoomed by hand. Clear Cookies and Website Data Now signs you
-out of sites at once, emptying their cookies, caches and storage; the
-history and bookmarks stay. Tab goes between the fields; Return or Save keeps the changes,
-and Escape or Close drops them. While there is a home page, a Home
-button after Reload goes to it. Private windows use the same settings.
-They are kept in `$XDG_DATA_HOME/waystep-browser/settings`.
+Ctrl+, or the menu's Settings opens the Settings window beside the
+browser's, at the section it last showed; a list down its left side
+goes between General, Search, Privacy and Add-ons. Each change is kept
+as it is made: there is no Save. General sets whether a start with no
+addresses opens the tabs from last time (on at first; while it is
+off, the tabs are not kept at all), the home page, which a new window
+and Ctrl+T open (blank when empty), the download folder, which must
+be a full path and is kept on Return or when the field loses the
+keyboard, and the zoom level pages open at, which also applies to the
+open tabs except those zoomed by hand, and whether zooming makes only
+the text bigger. Search sets the search engine (DuckDuckGo, Google,
+Bing, Startpage or Wikipedia). Privacy sets whether pages may run
+JavaScript (pages loaded already keep what they had until they are
+reloaded), and its Clear Cookies and Website Data Now signs you out
+of sites at once, emptying their cookies, caches and storage; the
+history and bookmarks stay. Escape or Ctrl+W closes the window. While
+there is a home page, a Home button after Reload goes to it. Private
+windows use the same settings, and their Settings window shows them
+but changes none. They are kept in
+`$XDG_DATA_HOME/waystep-browser/settings`.
 
 ## Add-ons
 
@@ -159,23 +163,22 @@ background `service_worker`, which runs as a background page's only
 script (as an ES module when `background.type` is `module`), so
 worker-only APIs such as `importScripts` are missing.
 
-The Add-ons page, which Ctrl+Shift+A, the menu's Add-ons or the
-settings page's Manage Add-ons opens, lists each add-on with its icon, version and
+The Settings window's Add-ons section, which Ctrl+Shift+A and the
+menu's Add-ons open, lists each add-on with its icon, version and
 description, and turns it on or off, opens its options page in a tab,
 or removes it. It installs an `.xpi` from a path or an address typed
 in its field, and a link to an `.xpi` (such as addons.mozilla.org's
 Download file) installs it too instead of saving it. Either way the
-page first names the add-on and what it may use, and installs it on
+Settings window opens at Add-ons, names the add-on and what it may use, and installs it on
 Add. Check for Updates looks for each add-on's newer version where its
 manifest's `update_url` lists them, else on addons.mozilla.org; each
 one found gets an Update button, and Update All updates every one. An
 update that asks for nothing new is installed at once; one that asks
-for more says what and waits for Update. While the settings page's
+for more says what and waits for Update. While the section's
 Update add-ons automatically is on, as it is at first, the browser
 checks every add-on once a day (a minute after it starts, when a day
 has passed since the last check) and installs the updates that ask for
-nothing new; one that asks for more waits on the Add-ons page's Update
-button. The time of the last check is kept in
+nothing new; one that asks for more waits on its Update button. The time of the last check is kept in
 `$XDG_DATA_HOME/waystep-browser/addon-updates-checked`. An update or reinstall keeps
 the add-on's storage, and one that is off stays off.
 `waystep-browser --install-addon FILE` installs an `.xpi` without

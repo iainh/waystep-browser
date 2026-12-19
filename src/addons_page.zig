@@ -1,5 +1,5 @@
-//! The Add-ons page, drawn over the web page as the settings page is:
-//! each installed add-on with its icon, name, version and description,
+//! The Add-ons section of the Settings window: whether add-ons update
+//! by themselves; each installed add-on with its icon, name, version and description,
 //! a switch that turns it on or off, Options when it has an options
 //! page, Remove, and Update when a newer version was found; a field
 //! that installs one from a path or address; Check for Updates and
@@ -57,10 +57,12 @@ pub const Page = struct {
         p.path.setText(std.heap.c_allocator, "") catch {};
     }
 
-    pub const Outcome = union(enum) { none, close, install, confirm, cancel, check, update_all, toggle: usize, options: usize, remove: usize, update: usize };
+    pub const Outcome = union(enum) { none, close, install, confirm, cancel, check, update_all, auto_update, toggle: usize, options: usize, remove: usize, update: usize };
 
     /// Draws and handles the page in `r`, taking the pass's event.
-    pub fn pass(p: *Page, u: *ui.Context, r: Rect, e: *addons.Engine, updates: ?*addon_updates.Updates, pending: ?*addons.Staged) !Outcome {
+    /// `auto` is the setting that updates add-ons daily; `auto_update`
+    /// says it was changed.
+    pub fn pass(p: *Page, u: *ui.Context, r: Rect, e: *addons.Engine, updates: ?*addon_updates.Updates, pending: ?*addons.Staged, auto: *bool) !Outcome {
         const pal = &u.theme.palette;
         const f = u.theme.fonts.normal;
         const m = u.theme.metrics;
@@ -69,9 +71,7 @@ pub const Page = struct {
         u.fill(r, pal.gray);
         var out: Outcome = .none;
         u.text(u.theme.fonts.bold, r.x + 12, r.y + 12 + @divTrunc(bh - m.line_height, 2), pal.black, "Add-ons");
-        const close_w = u.buttonWidth("Close", 70);
-        var hx = r.x + r.w - 12 - close_w;
-        if (u.button(Id.of("addons-close", 0), .{ .x = hx, .y = r.y + 12, .w = close_w, .h = bh }, "Close", .{})) out = .close;
+        var hx = r.x + r.w - 4;
         if (updates) |up| {
             const busy = up.checking();
             const check = if (busy) "Checking…" else "Check for Updates";
@@ -125,6 +125,9 @@ pub const Page = struct {
         const fw = @max(80, inner - lw - iw - 8);
         if (try u.textField(path_id, &p.path, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "/path/to/add-on.xpi or https://…" }) == .submitted) out = .install;
         if (u.button(Id.of("addons-install", 0), .{ .x = x + lw + fw + 8, .y = y, .w = iw, .h = bh }, "Install", .{})) out = .install;
+        y += bh + 8;
+        const al = "Update add-ons automatically";
+        if (u.checkBox(Id.of("addons-auto", 0), .{ .x = x, .y = y, .w = u.checkWidth(al), .h = bh }, al, auto)) out = .auto_update;
         y += bh + 8;
         if (p.note_len > 0) {
             const nh = u.wrapHeight(f, inner, p.note[0..p.note_len]);

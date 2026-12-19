@@ -17,7 +17,7 @@ This browser is GPL-2.0-or-later and stays that way. GNOME Web (Epiphany) has a 
 
 - Zig 0.17.1, built with `zig build`; tests with `zig build test`. Tests live inside the module they cover, and every module is listed in the `test {}` block at the end of `src/main.zig`.
 - UI is drawn with the wstk toolkit (`zig-pkg/wstk-0.2.3-*`), immediate mode. WPE WebKit 2.54.4 renders pages into a surface below the window through the browser's own WPEPlatform (`src/platform.zig`, `src/wpe_platform.c`).
-- `src/main.zig` owns the window: tabs (`App.newTab`, `App.tabs`, `App.current`), the toolbar, the address field, menus (`src/menu.zig`, used for context menus; `App.menu_for` says what an open menu is for), and pages drawn over the web page (the settings page `src/settings.zig` and the downloads page are the pattern to copy for a full-window page).
+- `src/main.zig` owns the window: tabs (`App.newTab`, `App.tabs`, `App.current`), the toolbar, the address field, menus (`src/menu.zig`, used for context menus; `App.menu_for` says what an open menu is for), pages drawn over the web page (the downloads page is the pattern to copy for a full-window page), and the Settings window (`src/settings_window.zig`), a second window whose sections are `src/settings.zig` and the Add-ons page.
 - Web views are created with the properties `display`, `network-session` (`app.net`) and `settings` (`app.web_settings`). A private window (`--private`) uses an ephemeral network session and writes nothing to disk.
 - Data lives in `$XDG_DATA_HOME/waystep-browser/` (see `dataPath` in `main.zig`).
 - The README documents every feature and shortcut; keep it current.
@@ -116,7 +116,7 @@ Tier 1, the common core:
 - `tabs`: `query` (at least `active`, `currentWindow`, `lastFocusedWindow`, `url` patterns, `windowId`), `get`, `getCurrent`, `create`, `update` (`url`, `active`), `remove`, `reload`, `executeScript`, `insertCSS`, `removeCSS`, `sendMessage`, `connect`, `getZoom`, `setZoom`, and the events `onCreated`, `onUpdated` (with `changeInfo.status`, `url`, `title`), `onActivated`, `onRemoved`. Tab objects give `id`, `index`, `windowId`, `active`, `url` and `title` (only with the `tabs` permission or a matching host permission), `status`, `incognito: false`. Tab ids stay the same for a tab's life.
 - `windows`: one window per process, so `getCurrent`, `getLastFocused`, `getAll`, `get` describe it; `WINDOW_ID_CURRENT` is -2. `create` with a URL may open a tab.
 - `alarms`: all of it, timers on the GLib main loop.
-- `browserAction` (and `action`): a toolbar button per add-on, showing its icon or title; a click opens `default_popup` in a pop-up panel under the button, or fires `onClicked` when there is none. `setIcon`, `setTitle`, `getTitle`, `setPopup`, `setBadgeText`, `setBadgeBackgroundColor`, `getBadgeText`. The pop-up is an extension view drawn over the page like the settings page's overlay, sized to its content up to 800×600, closed by Escape, a click outside, or `window.close()`.
+- `browserAction` (and `action`): a toolbar button per add-on, showing its icon or title; a click opens `default_popup` in a pop-up panel under the button, or fires `onClicked` when there is none. `setIcon`, `setTitle`, `getTitle`, `setPopup`, `setBadgeText`, `setBadgeBackgroundColor`, `getBadgeText`. The pop-up is an extension view drawn over the page, sized to its content up to 800×600, closed by Escape, a click outside, or `window.close()`.
 - `commands`: the manifest's shortcuts (Ctrl, Alt, Shift, letters, digits, `Period`, `Comma`, and so on) fire `onCommand`; `_execute_browser_action` opens the pop-up. Shortcuts the browser already uses keep their browser meaning.
 - `menus` / `contextMenus`: `create`, `update`, `remove`, `removeAll`, `onClicked`, with contexts `page`, `link`, `selection`, `image`, `editable`, `all`, appended to the page's context menu as a submenu named after the add-on when it has more than one item.
 - `notifications`: `create`, `clear`, `getAll`, `onClicked`, `onClosed`, shown through the freedesktop notification service over D-Bus (GIO), or in the window if no service answers.
@@ -135,7 +135,7 @@ Tier 2, what 1Password asks for beyond the core:
 
 ### The Add-ons page
 
-A page drawn over the web page like the settings page, opened by Ctrl+Shift+A and from the settings page: each installed add-on with its icon, name, version and description, a switch to enable or disable it, Options (when it has an options page), and Remove. An install entry takes a file path, since there is no file chooser yet. Show an add-on's requested permissions when it is installed.
+The Add-ons section of the Settings window, opened by Ctrl+Shift+A: each installed add-on with its icon, name, version and description, a switch to enable or disable it, Options (when it has an options page), and Remove. An install entry takes a file path, since there is no file chooser yet. Show an add-on's requested permissions when it is installed.
 
 ## Security requirements
 

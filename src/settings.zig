@@ -1,9 +1,9 @@
 //! The browser's settings: the home page, the search engine, the zoom
 //! level pages open at and whether it zooms text alone, whether pages
 //! run JavaScript, whether the tabs from last time come back, the
-//! download folder, and whether add-ons update by themselves, kept in the data directory as "key=value" lines, and
-//! the page that edits them, drawn over the web page as the downloads
-//! page is.
+//! download folder, and whether add-ons update by themselves, kept in
+//! the data directory as "key=value" lines; and the sections of the
+//! Settings window that change them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -132,7 +132,7 @@ pub const Settings = struct {
         return zoom_steps[s.zoom];
     }
 
-    fn save(s: *const Settings) void {
+    pub fn save(s: *const Settings) void {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
@@ -154,31 +154,27 @@ fn yesNo(on: bool) []const u8 {
     return if (on) "yes" else "no";
 }
 
-/// The settings page while it shows: its fields hold what is typed until
-/// Save.
+/// The sections of the settings the Settings window shows; its Add-ons
+/// section is the Add-ons page.
+pub const Section = enum { general, search, privacy };
+
+/// The settings' sections while the Settings window shows them. Each
+/// change is kept at once: a switch or a choice as it is made, the home
+/// page as it is typed, and the download folder on Return or when the
+/// field loses the keyboard.
 pub const Page = struct {
     home: ui.TextField,
     folder: ui.TextField,
-    engine: usize,
-    zoom: usize,
-    restore: bool,
-    zoom_text_only: bool,
-    javascript: bool,
-    update_addons: bool,
-    /// Why Save did not keep the changes, or what Clear did.
+    /// Why the download folder was not kept, or what Clear did.
     note: ?[]const u8 = null,
+    /// The download folder had the keyboard in the last pass.
+    folder_focused: bool = false,
 
     pub fn init(gpa: Allocator, u: *const ui.Context, s: *const Settings) !Page {
         const fh = u.theme.metrics.field_height;
         var p: Page = .{
             .home = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
             .folder = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
-            .engine = s.engine,
-            .zoom = s.zoom,
-            .restore = s.restore,
-            .zoom_text_only = s.zoom_text_only,
-            .javascript = s.javascript,
-            .update_addons = s.update_addons,
         };
         errdefer p.deinit(gpa);
         try p.home.setText(gpa, s.home_page);
@@ -191,106 +187,109 @@ pub const Page = struct {
         p.folder.deinit(gpa);
     }
 
-    pub const Outcome = enum { none, save, close, clear_data, addons };
+    /// `changed`: `s` was changed, to be saved and applied; `zoom` gives
+    /// the level pages opened at before.
+    pub const Outcome = union(enum) { none, close, changed, zoom: f64, clear_data };
 
-    /// Draws and handles the page in `r`, taking the pass's event.
+    /// Draws `section` in `r` and handles the pass's event, changing `s`.
+    /// While `locked`, as in a private window, nothing can be changed.
     /// `default_dir` is shown in the folder field when it is empty.
-    pub fn pass(p: *Page, u: *ui.Context, r: Rect, default_dir: []const u8) !Outcome {
+    pub fn pass(p: *Page, u: *ui.Context, r: Rect, section: Section, s: *Settings, default_dir: []const u8, locked: bool) !Outcome {
         const pal = &u.theme.palette;
         const f = u.theme.fonts.normal;
         const m = u.theme.metrics;
         const bh = m.button_height;
+        var out: Outcome = .none;
+        if (u.event == .key and u.event.key.key == .escape) {
+            u.event = .none;
+            return .close;
+        }
+        if (locked and u.event != .motion) u.event = .none;
         u.cursor = .default;
         u.fill(r, pal.gray);
         // Tab goes between the fields, before they see it.
-        if (u.event == .key and u.event.key.key == .tab) {
+        if (section == .general and u.event == .key and u.event.key.key == .tab) {
             u.focus = if (u.focus == home_id) folder_id else home_id;
             u.event = .none;
             u.changed = true;
         }
-        var out: Outcome = .none;
-        u.text(u.theme.fonts.bold, r.x + 12, r.y + 12 + @divTrunc(bh - m.line_height, 2), pal.black, "Settings");
-        var right = r.x + r.w - 12;
-        const close_w = u.buttonWidth("Close", 70);
-        if (u.button(Id.of("settings-close", 0), .{ .x = right - close_w, .y = r.y + 12, .w = close_w, .h = bh }, "Close", .{})) out = .close;
-        right -= close_w + 8;
-        const save_w = u.buttonWidth("Save", 70);
-        if (u.button(Id.of("settings-save", 0), .{ .x = right - save_w, .y = r.y + 12, .w = save_w, .h = bh }, "Save", .{})) out = .save;
+        const title = switch (section) {
+            .general => "General",
+            .search => "Search",
+            .privacy => "Privacy",
+        };
+        u.text(u.theme.fonts.bold, r.x + 12, r.y + 12 + @divTrunc(bh - m.line_height, 2), pal.black, title);
         var y = r.y + 12 + bh + 12;
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Search engine", "Page zoom", "Content", "Download folder", "Website data", "Add-ons" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Search engine", "Content", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
-        const fw = @min(r.w - 48 - lw, 520);
-        const row = m.field_height + 14;
+        const fw = @max(120, @min(r.w - 48 - lw, 520));
         const ty = @divTrunc(bh - @as(i32, @intCast(f.height)), 2);
-        u.text(f, x, y + ty, pal.black, "At start-up");
-        const cw = u.checkWidth("Open the tabs from last time");
-        _ = u.checkBox(Id.of("settings-restore", 0), .{ .x = x + lw, .y = y, .w = cw, .h = bh }, "Open the tabs from last time", &p.restore);
-        y += bh + 14;
-        u.text(f, x, y + ty, pal.black, "Home page");
-        if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Blank page" }) == .submitted) out = .save;
-        y += @max(row, bh + 8);
-        u.text(f, x, y + ty, pal.black, "Search engine");
-        const pw = u.popUpWidth(&engine_names, 120);
-        _ = try u.popUp(Id.of("settings-engine", 0), .{ .x = x + lw, .y = y, .w = pw, .h = bh }, &p.engine, .{ .items = &engine_names });
-        y += bh + 14;
-        u.text(f, x, y + ty, pal.black, "Page zoom");
-        const zw = u.popUpWidth(&zoom_names, 80);
-        _ = try u.popUp(Id.of("settings-zoom", 0), .{ .x = x + lw, .y = y, .w = zw, .h = bh }, &p.zoom, .{ .items = &zoom_names });
-        const tw = u.checkWidth("Zoom text only");
-        _ = u.checkBox(Id.of("settings-text-zoom", 0), .{ .x = x + lw + zw + 16, .y = y, .w = tw, .h = bh }, "Zoom text only", &p.zoom_text_only);
-        y += bh + 14;
-        u.text(f, x, y + ty, pal.black, "Content");
-        const jw = u.checkWidth("Enable JavaScript");
-        _ = u.checkBox(Id.of("settings-javascript", 0), .{ .x = x + lw, .y = y, .w = jw, .h = bh }, "Enable JavaScript", &p.javascript);
-        y += bh + 14;
-        u.text(f, x, y + ty, pal.black, "Download folder");
-        if (try u.textField(folder_id, &p.folder, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = default_dir }) == .submitted) out = .save;
-        y += bh + 14;
-        // At once, not on Save, as its words say.
-        u.text(f, x, y + ty, pal.black, "Website data");
-        const clear = "Clear Cookies and Website Data Now";
-        const clw = u.buttonWidth(clear, 120);
-        if (u.button(Id.of("settings-clear-data", 0), .{ .x = x + lw, .y = y, .w = clw, .h = bh }, clear, .{})) out = .clear_data;
-        y += bh + 14;
-        u.text(f, x, y + ty, pal.black, "Add-ons");
-        const manage = "Manage Add-ons…";
-        const mw = u.buttonWidth(manage, 120);
-        if (u.button(Id.of("settings-addons", 0), .{ .x = x + lw, .y = y, .w = mw, .h = bh }, manage, .{})) out = .addons;
-        const auto = "Update add-ons automatically";
-        _ = u.checkBox(Id.of("settings-update-addons", 0), .{ .x = x + lw + mw + 16, .y = y, .w = u.checkWidth(auto), .h = bh }, auto, &p.update_addons);
-        y += bh + 14;
+        if (locked) {
+            u.text(f, x, y + ty, pal.dark_gray, "Settings can't be changed in a private window.");
+            y += bh + 14;
+        }
+        switch (section) {
+            .general => {
+                u.text(f, x, y + ty, pal.black, "At start-up");
+                const rl = "Open the tabs from last time";
+                if (u.checkBox(Id.of("settings-restore", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(rl), .h = bh }, rl, &s.restore)) out = .changed;
+                y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Home page");
+                if (try u.textField(home_id, &p.home, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "Blank page" }) == .edited) {
+                    s.setText(&s.home_page, p.home.text.items);
+                    out = .changed;
+                }
+                y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Download folder");
+                const submitted = try u.textField(folder_id, &p.folder, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = default_dir }) == .submitted;
+                // Kept on Return, or when the field loses the keyboard.
+                const focused = u.focus == folder_id;
+                if (submitted or (p.folder_focused and !focused)) {
+                    const dir = std.mem.trim(u8, p.folder.text.items, " \t");
+                    if (dir.len > 0 and dir[0] != '/') {
+                        p.note = "The download folder must be a full path, such as /home/me/Downloads.";
+                    } else if (!std.mem.eql(u8, dir, s.download_dir)) {
+                        s.setText(&s.download_dir, dir);
+                        p.note = null;
+                        out = .changed;
+                    } else p.note = null;
+                }
+                p.folder_focused = focused;
+                y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Page zoom");
+                const zw = u.popUpWidth(&zoom_names, 80);
+                const old = s.zoomLevel();
+                if (try u.popUp(Id.of("settings-zoom", 0), .{ .x = x + lw, .y = y, .w = zw, .h = bh }, &s.zoom, .{ .items = &zoom_names })) out = .{ .zoom = old };
+                const tz = "Zoom text only";
+                if (u.checkBox(Id.of("settings-text-zoom", 0), .{ .x = x + lw + zw + 16, .y = y, .w = u.checkWidth(tz), .h = bh }, tz, &s.zoom_text_only)) out = .changed;
+                y += bh + 14;
+            },
+            .search => {
+                u.text(f, x, y + ty, pal.black, "Search engine");
+                const pw = u.popUpWidth(&engine_names, 120);
+                if (try u.popUp(Id.of("settings-engine", 0), .{ .x = x + lw, .y = y, .w = pw, .h = bh }, &s.engine, .{ .items = &engine_names })) out = .changed;
+                y += bh + 14;
+            },
+            .privacy => {
+                u.text(f, x, y + ty, pal.black, "Content");
+                const jl = "Enable JavaScript";
+                if (u.checkBox(Id.of("settings-javascript", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(jl), .h = bh }, jl, &s.javascript)) out = .changed;
+                y += bh + 14;
+                // At once, as its words say.
+                u.text(f, x, y + ty, pal.black, "Website data");
+                const clear = "Clear Cookies and Website Data Now";
+                if (u.button(Id.of("settings-clear-data", 0), .{ .x = x + lw, .y = y, .w = u.buttonWidth(clear, 120), .h = bh }, clear, .{ .enabled = !locked })) out = .clear_data;
+                y += bh + 14;
+            },
+        }
         if (p.note) |msg| u.text(f, x + lw, y, pal.black, msg);
-        if (u.event == .key and u.event.key.key == .escape) out = .close;
-        // Return saves from anywhere, as it does in the fields.
-        if (u.event == .key and u.event.key.key == .enter and u.focus == null) out = .save;
         // Nothing under the page sees its input.
         if (u.event != .motion) u.event = .none;
         return out;
-    }
-
-    /// Writes what the page holds to `s`, or says why it cannot: a
-    /// folder must be an absolute path, made if missing.
-    pub fn apply(p: *Page, s: *Settings) bool {
-        const dir = std.mem.trim(u8, p.folder.text.items, " \t");
-        if (dir.len > 0 and dir[0] != '/') {
-            p.note = "The download folder must be a full path, such as /home/me/Downloads.";
-            return false;
-        }
-        s.setText(&s.home_page, p.home.text.items);
-        s.setText(&s.download_dir, dir);
-        s.engine = p.engine;
-        s.zoom = p.zoom;
-        s.restore = p.restore;
-        s.zoom_text_only = p.zoom_text_only;
-        s.javascript = p.javascript;
-        s.update_addons = p.update_addons;
-        s.save();
-        p.note = null;
-        return true;
     }
 };
 

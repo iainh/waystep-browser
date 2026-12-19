@@ -11,9 +11,10 @@
 //! dialog that edits a bookmark (src/bookmark_editor.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
-//! The settings page (src/settings.zig) sets session restore, the home
-//! page, the search engine, the zoom level pages open at, text-only
-//! zoom, JavaScript and the download folder.
+//! The Settings window (src/settings_window.zig) sets session restore,
+//! the home page, the search engine, the zoom level pages open at,
+//! text-only zoom, JavaScript and the download folder (src/settings.zig),
+//! and manages the add-ons (src/addons_page.zig).
 //!
 //!   waystep-browser [URL...]
 //!
@@ -23,7 +24,7 @@
 //! place. Alt+Left and Alt+Right go back and forward, Ctrl+R and F5
 //! reload. Ctrl+L goes to the address field, Ctrl+D bookmarks the page (the
 //! Bookmarks menu lists them, src/bookmarks.zig), Ctrl+F finds in it, Ctrl+=,
-//! Ctrl+- and Ctrl+0 zoom, Ctrl+, shows the settings, and Ctrl+Q or
+//! Ctrl+- and Ctrl+0 zoom, Ctrl+, opens the Settings window, and Ctrl+Q or
 //! closing the window quits.
 
 const std = @import("std");
@@ -54,6 +55,7 @@ const settings = @import("settings.zig");
 const addons = @import("addons.zig");
 const addons_page = @import("addons_page.zig");
 const addon_updates = @import("addon_updates.zig");
+const settings_window = @import("settings_window.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -259,8 +261,6 @@ pub const App = struct {
     /// What every page is allowed to do, from the settings; shared by
     /// all the tabs.
     web_settings: *c.WebKitSettings = undefined,
-    /// The settings page, while it shows over the page.
-    settings_page: ?settings.Page = null,
     /// The bookmark being dragged along the bookmarks toolbar.
     bar_drag: ?usize = null,
     completion: Completion = .{},
@@ -295,8 +295,12 @@ pub const App = struct {
     next_tab_id: i32 = 1,
     /// The id of the tab shown, for tabs.onActivated.
     shown_tab: i32 = 0,
-    /// The Add-ons page, while it shows over the page.
-    addons_page: ?addons_page.Page = null,
+    /// The Settings window, while it is open, and the section it last
+    /// showed.
+    settings_window: ?*settings_window.Window = null,
+    settings_section: settings_window.Section = .general,
+    /// The fonts, for the Settings window's.
+    font_cfg: ui.FontConfig = .{},
     /// Finds and fetches add-ons' updates, and add-ons from the web.
     updates: ?*addon_updates.Updates = null,
     /// An add-on unpacked that the Add-ons page asks to install.
@@ -366,8 +370,6 @@ pub const App = struct {
     /// Shows tab `i`.
     pub fn select(app: *App, i: usize) void {
         app.downloads_page = false;
-        app.closeSettings();
-        app.closeAddons();
         app.setHoverLink("");
         app.current = i;
         const t = app.tab();
@@ -506,7 +508,7 @@ pub const App = struct {
     /// Whether the page shown is kept from input: by its own dialog or
     /// crash, or by the bookmark editor over it.
     fn pageBlocked(app: *const App) bool {
-        return app.editor != null or app.downloads_page or app.settings_page != null or app.addons_page != null or app.tab().blocked();
+        return app.editor != null or app.downloads_page or app.tab().blocked();
     }
 
     // ---- laying out ----
@@ -632,95 +634,6 @@ pub const App = struct {
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
-        if (app.addons_page) |*ap| {
-            const r = app.platform.rect;
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
-            const e = app.addons.?;
-            switch (try ap.pass(u, r, e, app.updates, app.pending_install)) {
-                .none => {},
-                .close => app.closeAddons(),
-                .install => {
-                    const path = std.mem.trim(u8, ap.path.text.items, " \t");
-                    if (path.len == 0) {
-                        ap.setNote("Enter the path or address of an .xpi file.");
-                    } else if (std.mem.startsWith(u8, path, "https://") or std.mem.startsWith(u8, path, "http://")) {
-                        if (app.updates) |up| if (gpa.dupeSentinel(u8, path, 0)) |z| {
-                            defer gpa.free(z);
-                            up.fetch(z);
-                            ap.setNote("Downloading the add-on…");
-                        } else |_| {};
-                    } else if (e.stage(path)) |st| {
-                        onAddonStaged(app, st, .install);
-                    } else |err| ap.setNoteFmt("{s} could not be installed: {t}", .{ path, err });
-                },
-                .confirm => if (app.pending_install) |st| {
-                    app.pending_install = null;
-                    const updating = st.replaces != null;
-                    if (e.commit(st)) |a| {
-                        if (updating) ap.setNoteFmt("{s} was updated to {s}.", .{ a.name, a.manifest.version }) else ap.installed(a, e);
-                    } else |err| ap.setNoteFmt("The add-on could not be installed: {t}", .{err});
-                },
-                .cancel => if (app.pending_install) |st| {
-                    app.pending_install = null;
-                    st.discard();
-                },
-                .check => if (app.updates) |up| {
-                    ap.checked = true;
-                    ap.setNote("Checking for updates…");
-                    up.check();
-                },
-                .update => |i| if (app.updates) |up| up.update(e.addons.items[i].id),
-                .update_all => if (app.updates) |up| for (e.addons.items) |a| up.update(a.id),
-                .toggle => |i| e.setEnabled(e.addons.items[i], !e.addons.items[i].enabled),
-                .options => |i| {
-                    app.closeAddons();
-                    _ = addons.openOptions(e, e.addons.items[i]);
-                },
-                .remove => |i| {
-                    ap.setNoteFmt("{s} was removed.", .{e.addons.items[i].name});
-                    e.uninstall(e.addons.items[i]);
-                },
-            }
-            return;
-        }
-        if (app.settings_page) |*sp| {
-            // Over the page, as the downloads page is.
-            const r = app.platform.rect;
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
-            const def = @import("downloads.zig").defaultDir();
-            defer if (def) |d| gpa.free(d);
-            switch (try sp.pass(u, r, def orelse "")) {
-                .none => {},
-                .close => app.closeSettings(),
-                .addons => app.openAddons(),
-                .clear_data => {
-                    // Cookies, caches and the sites' storage; the history
-                    // and the bookmarks' icons stay.
-                    const dm = c.webkit_network_session_get_website_data_manager(app.net);
-                    c.webkit_website_data_manager_clear(dm, c.WEBKIT_WEBSITE_DATA_ALL, 0, null, null, null);
-                    sp.note = "Cookies, caches and the sites' storage were cleared.";
-                },
-                .save => {
-                    const old_zoom = app.settings.zoomLevel();
-                    if (sp.apply(&app.settings)) {
-                        app.downloads.folder = app.settings.download_dir;
-                        app.applyWebSettings();
-                        // Tabs at the old level go to the new one; those
-                        // zoomed by hand stay.
-                        for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old_zoom) < 0.001)
-                            c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
-                        app.closeSettings();
-                    }
-                },
-            }
-            return;
-        }
         if (app.downloads_page) {
             // Over the page, as the crash page is, and over its dialogs.
             const r = app.platform.rect;
@@ -1229,16 +1142,59 @@ pub const App = struct {
         app.win.redraw();
     }
 
-    /// Ctrl+,: the settings page, over the page shown.
-    fn openSettings(app: *App) void {
-        if (app.settings_page != null) return;
-        app.downloads_page = false;
-        app.settings_page = settings.Page.init(gpa, &app.ui, &app.settings) catch return;
+    /// Ctrl+, and the toolbar's button: the Settings window, at the
+    /// section it last showed.
+    pub fn openSettings(app: *App) void {
+        app.openSettingsAt(app.settings_section);
+    }
+
+    /// Opens the Settings window at `section`, or brings it forward.
+    fn openSettingsAt(app: *App, section: settings_window.Section) void {
         app.menus.close();
         app.closeCompletion();
-        _ = app.platform.input(.leave);
-        app.ui.focus = settings.home_id;
-        app.platform.focus(false);
+        if (app.settings_window) |w| return w.raise(section);
+        app.settings_section = section;
+        app.settings_window = settings_window.Window.open(app, section) catch |err| {
+            std.log.err("the settings could not be opened: {t}", .{err});
+            return;
+        };
+    }
+
+    /// The Settings window's Add-ons section, while the window is open.
+    fn addonsPage(app: *App) ?*addons_page.Page {
+        const w = app.settings_window orelse return null;
+        return &w.addons;
+    }
+
+    /// Redraws the browser's window and the Settings window.
+    pub fn redraw(app: *App) void {
+        app.win.redraw();
+        if (app.settings_window) |w| w.redraw();
+    }
+
+    /// Keeps and applies what the Settings window changed.
+    pub fn settingsOutcome(app: *App, p: *settings.Page, out: settings.Page.Outcome) void {
+        switch (out) {
+            .none, .close => return,
+            .clear_data => {
+                // Cookies, caches and the sites' storage; the history
+                // and the bookmarks' icons stay.
+                const dm = c.webkit_network_session_get_website_data_manager(app.net);
+                c.webkit_website_data_manager_clear(dm, c.WEBKIT_WEBSITE_DATA_ALL, 0, null, null, null);
+                p.note = "Cookies, caches and the sites' storage were cleared.";
+                return;
+            },
+            .changed => {},
+            .zoom => |old| {
+                // Tabs at the old level go to the new one; those zoomed
+                // by hand stay.
+                for (app.tabs.items) |t| if (@abs(c.webkit_web_view_get_zoom_level(t.web_view) - old) < 0.001)
+                    c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
+            },
+        }
+        app.downloads.folder = app.settings.download_dir;
+        app.applyWebSettings();
+        app.settings.save();
         app.win.redraw();
     }
 
@@ -1285,31 +1241,64 @@ pub const App = struct {
         return w;
     }
 
-    /// Ctrl+Shift+A: the Add-ons page, over the page shown.
-    fn openAddons(app: *App) void {
+    /// Ctrl+Shift+A: the Settings window's Add-ons section; nothing in a
+    /// private window, which runs no add-ons.
+    pub fn openAddons(app: *App) void {
         const e = app.addons orelse return;
-        if (app.addons_page != null) return;
-        app.closeSettings();
-        app.downloads_page = false;
         addons.closePopup(e);
-        app.addons_page = addons_page.Page.init(gpa, &app.ui) catch return;
-        app.menus.close();
-        app.closeCompletion();
-        _ = app.platform.input(.leave);
-        app.ui.focus = null;
-        app.platform.focus(false);
-        app.win.redraw();
+        app.openSettingsAt(.addons);
     }
 
-    fn closeAddons(app: *App) void {
-        if (app.pending_install) |st| st.discard();
-        app.pending_install = null;
-        var ap = app.addons_page orelse return;
-        ap.deinit(gpa);
-        app.addons_page = null;
-        if (app.ui.focus == addons_page.path_id) app.ui.focus = null;
-        app.platform.focus(app.win.focused and app.pageHasKeyboard());
-        app.win.redraw();
+    /// Does what the Add-ons section asked.
+    pub fn addonsOutcome(app: *App, ap: *addons_page.Page, out: addons_page.Page.Outcome) void {
+        const e = app.addons orelse return;
+        switch (out) {
+            .none, .close => {},
+            .auto_update => app.settings.save(),
+            .install => {
+                const path = std.mem.trim(u8, ap.path.text.items, " \t");
+                if (path.len == 0) {
+                    ap.setNote("Enter the path or address of an .xpi file.");
+                } else if (std.mem.startsWith(u8, path, "https://") or std.mem.startsWith(u8, path, "http://")) {
+                    if (app.updates) |up| if (gpa.dupeSentinel(u8, path, 0)) |z| {
+                        defer gpa.free(z);
+                        up.fetch(z);
+                        ap.setNote("Downloading the add-on…");
+                    } else |_| {};
+                } else if (e.stage(path)) |st| {
+                    onAddonStaged(app, st, .install);
+                } else |err| ap.setNoteFmt("{s} could not be installed: {t}", .{ path, err });
+            },
+            .confirm => if (app.pending_install) |st| {
+                app.pending_install = null;
+                const updating = st.replaces != null;
+                if (e.commit(st)) |a| {
+                    if (updating) ap.setNoteFmt("{s} was updated to {s}.", .{ a.name, a.manifest.version }) else ap.installed(a, e);
+                } else |err| ap.setNoteFmt("The add-on could not be installed: {t}", .{err});
+            },
+            .cancel => if (app.pending_install) |st| {
+                app.pending_install = null;
+                st.discard();
+            },
+            .check => if (app.updates) |up| {
+                ap.checked = true;
+                ap.setNote("Checking for updates…");
+                up.check();
+            },
+            .update => |i| if (app.updates) |up| up.update(e.addons.items[i].id),
+            .update_all => if (app.updates) |up| for (e.addons.items) |a| up.update(a.id),
+            .toggle => |i| e.setEnabled(e.addons.items[i], !e.addons.items[i].enabled),
+            .options => |i| {
+                // In a tab of the browser's window, brought forward.
+                _ = addons.openOptions(e, e.addons.items[i]);
+                app.disp.activate(app.win);
+            },
+            .remove => |i| {
+                ap.setNoteFmt("{s} was removed.", .{e.addons.items[i].name});
+                e.uninstall(e.addons.items[i]);
+            },
+        }
+        app.redraw();
     }
 
     /// An add-on was downloaded (or read from a file) and unpacked: an
@@ -1324,9 +1313,9 @@ pub const App = struct {
             const name = name_buf[0..@min(st.name.len, name_buf.len)];
             @memcpy(name, st.name[0..name.len]);
             if (e.commit(st)) |a| {
-                if (app.addons_page) |*ap| ap.setNoteFmt("{s} was updated to {s}.", .{ a.name, a.manifest.version });
-            } else |err| if (app.addons_page) |*ap| ap.setNoteFmt("{s} could not be updated: {t}", .{ name, err });
-            app.win.redraw();
+                if (app.addonsPage()) |ap| ap.setNoteFmt("{s} was updated to {s}.", .{ a.name, a.manifest.version });
+            } else |err| if (app.addonsPage()) |ap| ap.setNoteFmt("{s} could not be updated: {t}", .{ name, err });
+            app.redraw();
             return;
         }
         if (kind == .auto_update) {
@@ -1336,40 +1325,31 @@ pub const App = struct {
         app.openAddons();
         if (app.pending_install) |old| old.discard();
         app.pending_install = st;
-        if (app.addons_page) |*ap| ap.note_len = 0;
-        app.win.redraw();
+        if (app.addonsPage()) |ap| ap.note_len = 0;
+        app.redraw();
     }
 
     fn onAddonNote(ctx: *anyopaque, msg: []const u8) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.openAddons();
-        if (app.addons_page) |*ap| ap.setNote(msg);
-        app.win.redraw();
+        if (app.addonsPage()) |ap| ap.setNote(msg);
+        app.redraw();
     }
 
     fn onUpdatesChanged(ctx: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(ctx));
-        if (app.addons_page) |*ap| if (app.updates) |u| if (ap.checked and !u.checking()) {
+        if (app.addonsPage()) |ap| if (app.updates) |u| if (ap.checked and !u.checking()) {
             ap.checked = false;
             const n = u.available();
             if (n == 0) ap.setNote("Every add-on is up to date.") else ap.setNoteFmt("{d} add-on{s} can be updated.", .{ n, if (n == 1) "" else "s" });
         };
-        app.win.redraw();
+        app.redraw();
     }
 
     /// Gives the pages what the settings allow them.
     fn applyWebSettings(app: *App) void {
         c.webkit_settings_set_enable_javascript(app.web_settings, @intFromBool(app.settings.javascript));
         c.webkit_settings_set_zoom_text_only(app.web_settings, @intFromBool(app.settings.zoom_text_only));
-    }
-
-    fn closeSettings(app: *App) void {
-        var sp = app.settings_page orelse return;
-        sp.deinit(gpa);
-        app.settings_page = null;
-        if (app.ui.focus == settings.home_id or app.ui.focus == settings.folder_id) app.ui.focus = null;
-        app.platform.focus(app.win.focused and app.pageHasKeyboard());
-        app.win.redraw();
     }
 
     /// Alt+Home and the Home button: the home page the settings name.
@@ -1380,7 +1360,6 @@ pub const App = struct {
 
     /// Ctrl+Shift+Y: the downloads page, over the page shown.
     fn showDownloads(app: *App) void {
-        app.closeSettings();
         app.downloads_page = true;
         app.menus.close();
         app.closeCompletion();
@@ -2118,7 +2097,7 @@ pub const App = struct {
             c.webkit_policy_decision_ignore(d);
             u.fetch(std.mem.span(c.webkit_uri_response_get_uri(resp)));
             t.app.openAddons();
-            if (t.app.addons_page) |*ap| ap.setNote("Downloading the add-on…");
+            if (t.app.addonsPage()) |ap| ap.setNote("Downloading the add-on…");
             return 1;
         };
         c.webkit_policy_decision_download(d);
@@ -2302,6 +2281,7 @@ pub fn main(init: std.process.Init) !void {
         .settings = settings.Settings.load(gpa, dataPath(init.environ_map, "settings")),
         .find = .{ .field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height }) },
         .menus = undefined,
+        .font_cfg = cfg,
     };
     // A private window completes from the history but adds nothing to it.
     if (private) app.history.path = null;

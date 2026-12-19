@@ -573,7 +573,7 @@ pub const Engine = struct {
         a.alarms.clearRetainingCapacity();
         for (a.menus.items) |*m| freeMenu(m);
         a.menus.clearRetainingCapacity();
-        e.app.win.redraw();
+        e.app.redraw();
     }
 
     /// Turns `a` on or off, from the Add-ons page.
@@ -2786,7 +2786,7 @@ fn tabsSetZoom(cl: *Call) !Answer {
     const z = floatOf(cl.arg(1)) orelse return cl.fail("zoomFactor must be a number", .{});
     const level = if (z == 0) cl.e.app.settings.zoomLevel() else std.math.clamp(z, 0.3, 5);
     c.webkit_web_view_set_zoom_level(t.web_view, level);
-    cl.e.app.win.redraw();
+    cl.e.app.redraw();
     return .now;
 }
 
@@ -3424,7 +3424,7 @@ fn baSetTitle(cl: *Call) !Answer {
     const d = try cl.obj(0);
     const title = fieldStr(d, "title") orelse try cl.addon.messages.resolve(cl.a, cl.addon.manifest.browser_action.?.title);
     try setText(&ba.title, title);
-    cl.e.app.win.redraw();
+    cl.e.app.redraw();
     return .now;
 }
 
@@ -3455,7 +3455,7 @@ fn baSetBadgeText(cl: *Call) !Answer {
     const ba = try actionOf(cl);
     const d = try cl.obj(0);
     try setText(&ba.badge, fieldStr(d, "text") orelse "");
-    cl.e.app.win.redraw();
+    cl.e.app.redraw();
     return .now;
 }
 
@@ -3510,7 +3510,7 @@ fn baSetBadgeColor(cl: *Call) !Answer {
     const d = try cl.obj(0);
     const v = field(d, "color");
     ba.badge_color = if (v == .null) .{ 0xd9, 0, 0, 0xff } else parseColor(v) orelse return cl.fail("Invalid badge colour", .{});
-    cl.e.app.win.redraw();
+    cl.e.app.redraw();
     return .now;
 }
 
@@ -3550,13 +3550,13 @@ fn baSetIcon(cl: *Call) !Answer {
     const img = loadImage(cl.addon, rel) orelse return cl.fail("Could not load icon {s}", .{p});
     if (ba.icon) |old| old.release();
     ba.icon = img;
-    cl.e.app.win.redraw();
+    cl.e.app.redraw();
     return .now;
 }
 
 fn baEnable(cl: *Call) !Answer {
     (try actionOf(cl)).enabled = std.mem.eql(u8, cl.name, "browserAction.enable");
-    cl.e.app.win.redraw();
+    cl.e.app.redraw();
     return .now;
 }
 
@@ -4035,7 +4035,7 @@ fn onNotified(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callco
     e.toast = text;
     if (e.toast_timer != 0) _ = c.g_source_remove(e.toast_timer);
     e.toast_timer = c.g_timeout_add_seconds(6, &onToastTimeout, e);
-    e.app.win.redraw();
+    e.app.redraw();
     log("notification: {s}", .{text});
 }
 
@@ -4053,7 +4053,7 @@ fn onToastTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
     e.toast_timer = 0;
     if (e.toast) |t| gpa.free(t);
     e.toast = null;
-    e.app.win.redraw();
+    e.app.redraw();
     return 0;
 }
 
@@ -5219,7 +5219,7 @@ fn showPopup(e: *Engine, a: *AddOn, v: *View) void {
     e.popup_size = .{ 1, 1 };
     // It is sized to its content as that changes.
     e.popup_timer = c.g_timeout_add(400, &onPopupTimer, e);
-    e.app.win.redraw();
+    e.app.redraw();
 }
 
 pub fn closePopup(e: *Engine) void {
@@ -5232,7 +5232,7 @@ pub fn closePopup(e: *Engine) void {
     e.app.platform.hidePopup();
     v.destroy();
     e.app.platform.focus(e.app.win.focused and e.app.pageHasKeyboard());
-    e.app.win.redraw();
+    e.app.redraw();
 }
 
 fn onPopupTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
@@ -5271,7 +5271,7 @@ fn onMeasured(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callco
     const h = std.math.clamp(c.jsc_value_to_int32(hv), 20, popup_max[1]);
     if (w == e.popup_size[0] and h == e.popup_size[1]) return;
     e.popup_size = .{ w, h };
-    e.app.win.redraw();
+    e.app.redraw();
 }
 
 /// Where the pop-up goes: under `button`, kept in the window.
