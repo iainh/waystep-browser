@@ -157,9 +157,9 @@ pub const Platform = struct {
         c.wpe_view_map(page.view);
     }
 
-    /// Shows `page` instead of the page shown; the one hidden is unmapped,
-    /// so WebKit stops drawing it.
-    pub fn show(self: *Platform, page: *Page) void {
+    /// Shows `page` instead of the page shown, or no page when null; the
+    /// one hidden is unmapped, so WebKit stops drawing it.
+    pub fn show(self: *Platform, page: ?*Page) void {
         if (self.active == page) return;
         if (self.active) |old| {
             old.leave();
@@ -173,12 +173,13 @@ pub const Platform = struct {
             old.keys = .empty;
         }
         self.active = page;
-        page.embed.place(self.rect);
+        const p = page orelse return;
+        p.embed.place(self.rect);
         // Its last frame, until WebKit draws another.
-        if (page.shown) |b| if (c.wpe_buffer_get_user_data(b)) |data| {
-            if (self.rect.w > 0 and self.rect.h > 0) page.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
+        if (p.shown) |b| if (c.wpe_buffer_get_user_data(b)) |data| {
+            if (self.rect.w > 0 and self.rect.h > 0) p.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
         };
-        c.wpe_view_map(page.view);
+        c.wpe_view_map(p.view);
     }
 
     /// The page shown gains or loses the keyboard.

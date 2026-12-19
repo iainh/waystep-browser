@@ -622,36 +622,30 @@ pub const App = struct {
         const find_h = if (app.find.open) bh + 8 else 0;
         const well: Rect = .{ .x = area.x, .y = top, .w = area.w, .h = @max(2, area.y + area.h - top - find_h) };
         if (u.painting()) u.canvas().outline(well, pal.outline);
+        // The downloads, crash and start pages are the window's own, drawn
+        // where the page would be, which is hidden: an add-on's pop-up
+        // shows over them.
+        const start = app.tab().showsStart() and app.tab().dialog == null and app.editor == null;
+        const covered = app.downloads_page or app.tab().crashed != null or start;
+        const shown: ?*platform_mod.Page = if (covered) null else app.tab().page;
+        if (app.platform.active != shown) {
+            app.platform.show(shown);
+            app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        }
         app.platform.place(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
         if (app.downloads_page) {
-            // Over the page, as the crash page is, and over its dialogs.
-            const r = app.platform.rect;
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
-            if (app.downloads.page(u, r)) app.closeDownloads();
+            // Instead of the page and its dialogs.
+            if (app.downloads.page(u, app.platform.rect)) app.closeDownloads();
             return;
         }
         if (app.tab().crashed) |k| {
-            // Over the page, which is flushed first as under a dialog.
-            const r = app.platform.rect;
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
-            if (crash_page.pass(u, r, k.reason, k.uri)) c.webkit_web_view_reload(app.tab().web_view);
+            if (crash_page.pass(u, app.platform.rect, k.reason, k.uri)) c.webkit_web_view_reload(app.tab().web_view);
         }
-        if (app.tab().showsStart() and app.tab().dialog == null and app.editor == null) {
-            // Over the blank page, as the crash page is.
+        if (start) {
             const r = app.platform.rect;
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
             if (start_page.pass(u, r, &app.history, &app.favicons, 2 * @as(i32, @intCast(app.icons.px)))) |site| {
                 const z = try gpa.dupeSentinel(u8, site, 0);
                 defer gpa.free(z);
