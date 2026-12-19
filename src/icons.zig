@@ -17,10 +17,8 @@ pub const Name = enum {
     @"go-next",
     @"view-refresh",
     @"process-stop",
-    @"user-bookmarks",
     starred,
     @"non-starred",
-    @"document-open-recent",
     @"go-home",
     @"open-menu",
 };

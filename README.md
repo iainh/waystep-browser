@@ -33,8 +33,9 @@ The address field takes a URL, a host name such as `example.org`, a
 file path, or words to search for with the search engine the settings
 choose, DuckDuckGo at first. As you type, it
 lists the pages you visited that match; Down and Up choose one, and
-Return or a click opens it. The History menu in the toolbar lists the
-pages visited last, latest first, and Clear History forgets them all.
+Return or a click opens it. The History submenu of the app menu, or the
+History menu Ctrl+H opens, lists the pages visited last, latest first,
+and Clear History forgets them all.
 The pages visited are kept in
 `$XDG_DATA_HOME/waystep-browser/history` (`~/.local/share` when
 `XDG_DATA_HOME` is unset).
@@ -70,13 +71,13 @@ The pages visited are kept in
 
 The button at the end of the toolbar, or F10, opens a menu of what
 most of these keys do, with each key on the right: New Tab and New
-Private Window; Bookmarks and History, the toolbar's menus as
-submenus, and Downloads, Add-ons and Settings; Zoom In, Zoom Out and
-Reset Zoom, which shows the page's zoom level; Save Page, Find in Page
-and View Page Source; and Quit. F10 opens it with its first entry lit,
+Private Window; Bookmarks and History as submenus, and Downloads,
+Add-ons and Settings; Zoom In, Zoom Out and Reset Zoom, which shows
+the page's zoom level; Save Page, Find in Page and View Page Source;
+and Quit. F10 opens it with its first entry lit,
 and closes it again.
 
-The Bookmarks menu in the toolbar lists your bookmarks, and its first
+The app menu's Bookmarks submenu lists your bookmarks, and its first
 entry bookmarks the page shown, checked when it is bookmarked. The star
 after the address field is lit when the page is bookmarked, and a
 click on it bookmarks the page or removes its bookmark. While there

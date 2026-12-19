@@ -1,7 +1,7 @@
 //! waystep-browser: web pages in tabs in a WayStep toolkit window. A row
 //! of tabs and a toolbar with Back, Forward, Reload (Stop while a page
-//! loads), Bookmarks, History, an address field, a bookmark star and the
-//! app menu, which F10 also opens, with icons
+//! loads), an address field, a bookmark star and the app menu, which
+//! F10 also opens and which holds Bookmarks and History, with icons
 //! from the icon theme (src/icons.zig),
 //! sit over the page shown, which WebKit renders into a surface below
 //! the window (src/platform.zig). The address field completes from the
@@ -25,7 +25,7 @@
 //! Ctrl+Page Up to the one before, and Ctrl+1 to Ctrl+9 to one by its
 //! place. Alt+Left and Alt+Right go back and forward, Ctrl+R and F5
 //! reload. Ctrl+L goes to the address field, Ctrl+D bookmarks the page (the
-//! Bookmarks menu lists them, src/bookmarks.zig), Ctrl+F finds in it, Ctrl+=,
+//! app menu's Bookmarks lists them, src/bookmarks.zig), Ctrl+F finds in it, Ctrl+=,
 //! Ctrl+- and Ctrl+0 zoom, Ctrl+, opens the Settings window, and Ctrl+Q or
 //! closing the window quits.
 
@@ -245,9 +245,7 @@ pub const App = struct {
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
-    /// Where the History button is, for Ctrl+H's menu.
-    history_rect: Rect = .{},
-    /// Where the menu button is, for F10's menu.
+    /// Where the menu button is, for F10's and Ctrl+H's menus.
     app_menu_rect: Rect = .{},
     history: History,
     bookmarks: Bookmarks,
@@ -559,29 +557,6 @@ pub const App = struct {
             x += bh + 2;
         }
         x += 2;
-        // Bookmarks, a menu that opens on the press, as menus do.
-        {
-            const bw = app.labelledWidth("Bookmarks");
-            const r: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
-            if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
-                u.event = .none;
-                app.openBookmarks(r);
-            }
-            _ = app.iconButton(Id.of("bookmarks", 0), r, .@"user-bookmarks", "Bookmarks", true);
-            x += bw + 4;
-        }
-        // History, a menu of the pages visited last.
-        {
-            const bw = app.labelledWidth("History");
-            const r: Rect = .{ .x = x, .y = y, .w = bw, .h = bh };
-            app.history_rect = r;
-            if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
-                u.event = .none;
-                app.openHistory();
-            }
-            _ = app.iconButton(Id.of("history", 0), r, .@"document-open-recent", "History", true);
-            x += bw + 4;
-        }
         // The zoom level, when it is not the one pages open at; a click
         // puts it back.
         const level = c.webkit_web_view_get_zoom_level(wv);
@@ -901,15 +876,15 @@ pub const App = struct {
         }
     }
 
-    /// The History menu, below its button: the pages visited last, then
-    /// Clear History.
+    /// Ctrl+H's History menu, below the app menu button: the pages visited
+    /// last, then Clear History.
     fn openHistory(app: *App) void {
         app.menus.close();
         app.closeCompletion();
-        const under = app.history_rect;
+        const under = app.app_menu_rect;
         const items = app.historyItems(app.menus.alloc(), 0) catch return;
         app.menu_for = .history;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 }, .end = true }, items, 0, null, app.menuTarget());
     }
 
     /// The History menu's entries, in `a`, their ids moved up by `base`.
@@ -929,15 +904,6 @@ pub const App = struct {
         items[items.len - 2] = .{ .separator = true };
         items[items.len - 1] = .{ .label = "Downloads", .id = base + show_downloads };
         return items;
-    }
-
-    /// The Bookmarks menu, below `under`: an entry that bookmarks the page
-    /// shown, checked when it is, then the bookmarks.
-    fn openBookmarks(app: *App, under: Rect) void {
-        app.menus.close();
-        const items = app.bookmarksItems(app.menus.alloc(), 0) catch return;
-        app.menu_for = .bookmarks;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
     }
 
     /// The Bookmarks menu's entries, in `a`, their ids moved up by `base`.
