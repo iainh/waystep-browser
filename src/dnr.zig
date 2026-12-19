@@ -35,7 +35,7 @@ pub const max_rules = 150000;
 
 /// Changes when the translation does, so lists compiled by an older one
 /// are compiled again.
-pub const version: u64 = 1;
+pub const version: u64 = 2;
 
 pub const Stats = struct {
     /// DNR rules read, and those left out as unsupported.
@@ -241,7 +241,16 @@ fn readSet(comptime Set: type, all: []const []const u8, c: std.json.ObjectMap, i
 /// host or a label of it, `|` to the start or end of the URL, `^`
 /// matches a separator or the end, `*` anything. Null for a filter with
 /// characters a URL cannot hold.
-fn urlFilterRegex(ar: Allocator, f: []const u8) !?[]const u8 {
+pub fn urlFilterRegex(ar: Allocator, f: []const u8) !?[]const u8 {
+    // A host and the end of its name: what follows a host in an address
+    // is a port or a path, and this form compiles far faster than the
+    // general one.
+    if (f.len > 3 and std.mem.startsWith(u8, f, "||") and f[f.len - 1] == '^') {
+        const host = f[2 .. f.len - 1];
+        for (host) |ch| {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_')) break;
+        } else return try domainRegex(ar, host);
+    }
     var out: std.ArrayList(u8) = .empty;
     var s = f;
     if (std.mem.startsWith(u8, s, "||")) {
@@ -274,11 +283,11 @@ fn urlFilterRegex(ar: Allocator, f: []const u8) !?[]const u8 {
     return out.items;
 }
 
-const host_start = "^[^:]+://+([^:/]+\\.)?";
-const separator = "[^a-zA-Z0-9_.%-]";
+pub const host_start = "^[^:]+://+([^:/]+\\.)?";
+pub const separator = "[^a-zA-Z0-9_.%-]";
 
 /// The regex for host `d` or a name under it.
-fn domainRegex(ar: Allocator, d: []const u8) ![]const u8 {
+pub fn domainRegex(ar: Allocator, d: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(ar, host_start);
     for (d) |ch| {
@@ -475,7 +484,7 @@ test "urlFilter syntax becomes WebKit regexes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expectEqualStrings("^[^:]+://+([^:/]+\\.)?ads\\.example\\.com([^a-zA-Z0-9_.%-].*)?$", (try urlFilterRegex(a, "||ads.example.com^")).?);
+    try t.expectEqualStrings("^[^:]+://+([^:/]+\\.)?ads\\.example\\.com[:/]", (try urlFilterRegex(a, "||ads.example.com^")).?);
     try t.expectEqualStrings("^https://a\\.org/x\\?y=1$", (try urlFilterRegex(a, "|https://a.org/x?y=1|")).?);
     try t.expectEqualStrings("/ad[^a-zA-Z0-9_.%-]banner.*\\.gif", (try urlFilterRegex(a, "/ad^banner*.gif")).?);
     try t.expectEqualStrings(".*", (try urlFilterRegex(a, "")).?);

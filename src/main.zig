@@ -2504,6 +2504,7 @@ test {
     _ = @import("match_pattern.zig");
     _ = @import("addon_manifest.zig");
     _ = @import("dnr.zig");
+    _ = @import("filters.zig");
     _ = @import("addon_storage.zig");
     _ = @import("addons.zig");
     _ = @import("addon_updates.zig");
