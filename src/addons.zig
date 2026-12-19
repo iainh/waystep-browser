@@ -5421,6 +5421,9 @@ fn onFilterLoaded(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) ca
 }
 
 fn finishFilters(j: *FilterJob) void {
+    // A translation holds tens of megabytes it gives back on the way
+    // out, which malloc otherwise keeps.
+    defer _ = c.malloc_trim(0);
     defer j.destroy();
     const a = jobAddOn(j) orelse return;
     if (j.failed) return;

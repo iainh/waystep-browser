@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/random.h>
 #include <pthread.h>
+#include <malloc.h>
 #include <xf86drm.h>
 #include <gst/gst.h>
 #include "linux-dmabuf-v1-client-protocol.h"
