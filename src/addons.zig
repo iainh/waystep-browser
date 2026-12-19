@@ -5270,8 +5270,9 @@ fn showPopup(e: *Engine, a: *AddOn, v: *View) void {
     e.popup = v;
     e.popup_addon = a;
     e.popup_size = .{ 1, 1 };
-    // It is sized to its content as that changes.
-    e.popup_timer = c.g_timeout_add(400, &onPopupTimer, e);
+    // It is sized to its content as that changes, soon enough that it
+    // seems to open at its size.
+    e.popup_timer = c.g_timeout_add(100, &onPopupTimer, e);
     e.app.redraw();
 }
 
@@ -5299,9 +5300,9 @@ const measure_js =
     \\(() => { const d = document.documentElement, b = document.body; if (!d) return [0, 0];
     \\ const old = d.style.width; d.style.width = "max-content";
     \\ let w = Math.ceil(Math.max(d.getBoundingClientRect().width, b ? b.scrollWidth : 0));
-    \\ d.style.width = old;
     \\ let h = 0; if (b) { const cs = getComputedStyle(b); h = Math.ceil(b.getBoundingClientRect().height + parseFloat(cs.marginTop) + parseFloat(cs.marginBottom)); }
     \\ if (!h) h = d.scrollHeight;
+    \\ d.style.width = old;
     \\ return [w, h]; })()
 ;
 
