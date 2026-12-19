@@ -322,7 +322,11 @@ let polling = 0;
 function poll(gen) {
     post("poll", []).then((raw) => {
         if (gen !== polling || typeof raw !== "string") return;
-        const list = JSONparse(raw).r || [];
+        const r = JSONparse(raw);
+        // The browser forgot the frame, as it does when the page hides:
+        // polling stops, and starts again if the page shows.
+        if ("e" in r) return;
+        const list = r.r || [];
         queue = queue.then(() => { for (const e of list) dispatch(e); });
         poll(gen);
     }, () => {});
