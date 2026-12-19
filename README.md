@@ -52,6 +52,7 @@ The pages visited are kept in
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+, | The settings page |
 | Ctrl+Shift+A | The Add-ons page |
+| F10 | The menu at the end of the toolbar |
 | Ctrl+U | View the page's source |
 | Ctrl+S | Save the page into the download folder |
 | Ctrl+F | Find in the page |
@@ -60,6 +61,14 @@ The pages visited are kept in
 | Ctrl+0 | Zoom back to the level pages open at, 100% at first |
 | Escape | Close the completions, then put the address back |
 | Ctrl+Q | Quit |
+
+The button at the end of the toolbar, or F10, opens a menu of what
+most of these keys do, with each key on the right: New Tab and New
+Private Window; Bookmarks and History, the toolbar's menus as
+submenus, and Downloads, Add-ons and Settings; Zoom In, Zoom Out and
+Reset Zoom, which shows the page's zoom level; Save Page, Find in Page
+and View Page Source; and Quit. F10 opens it with its first entry lit,
+and closes it again.
 
 The Bookmarks menu in the toolbar lists your bookmarks, and its first
 entry bookmarks the page shown, checked when it is bookmarked. The star
@@ -125,7 +134,7 @@ Show in Folder and Remove (Cancel while it runs), and Clear List.
 Escape or Close goes back to the page. The list is kept in
 `$XDG_DATA_HOME/waystep-browser/downloads`.
 
-Ctrl+, or the button at the end of the toolbar shows the settings page
+Ctrl+, or the menu's Settings shows the settings page
 over the page. It sets whether a start with no addresses opens the
 tabs from last time (on at first; while it is off, the tabs are not
 kept at all), the home
@@ -150,8 +159,8 @@ background `service_worker`, which runs as a background page's only
 script (as an ES module when `background.type` is `module`), so
 worker-only APIs such as `importScripts` are missing.
 
-The Add-ons page, which Ctrl+Shift+A or the settings page's Manage
-Add-ons opens, lists each add-on with its icon, version and
+The Add-ons page, which Ctrl+Shift+A, the menu's Add-ons or the
+settings page's Manage Add-ons opens, lists each add-on with its icon, version and
 description, and turns it on or off, opens its options page in a tab,
 or removes it. It installs an `.xpi` from a path or an address typed
 in its field, and a link to an `.xpi` (such as addons.mozilla.org's

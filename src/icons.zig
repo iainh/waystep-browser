@@ -22,7 +22,7 @@ pub const Name = enum {
     @"non-starred",
     @"document-open-recent",
     @"go-home",
-    @"preferences-system",
+    @"open-menu",
 };
 
 pub const Icons = struct {

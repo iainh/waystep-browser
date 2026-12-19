@@ -1,6 +1,7 @@
 //! waystep-browser: web pages in tabs in a WayStep toolkit window. A row
 //! of tabs and a toolbar with Back, Forward, Reload (Stop while a page
-//! loads), Bookmarks, an address field and a bookmark star, with icons
+//! loads), Bookmarks, History, an address field, a bookmark star and the
+//! app menu, which F10 also opens, with icons
 //! from the icon theme (src/icons.zig),
 //! sit over the page shown, which WebKit renders into a surface below
 //! the window (src/platform.zig). The address field completes from the
@@ -65,10 +66,16 @@ const max_completions = 8;
 const max_closed = 20;
 /// How many pages the History menu lists.
 const max_history_menu = 15;
-/// The Bookmarks menu's Edit This Bookmark entry.
-const edit_page = std.math.maxInt(usize);
+/// The Bookmarks menu's Edit This Bookmark entry, past any 1 + i.
+const edit_page = 1 << 28;
 /// The History menu's Downloads entry.
-const show_downloads = std.math.maxInt(usize) - 1;
+const show_downloads = edit_page + 1;
+/// The app menu's Bookmarks and History submenus: their menus' entries,
+/// moved up into ranges of their own, past the app menu's own.
+const app_bookmarks = 1 << 29;
+const app_history = 2 << 29;
+/// The app menu's own entries.
+const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, quit };
 /// The entries of a bookmark's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete };
 const find_id = Id.of("find", 0);
@@ -227,6 +234,8 @@ pub const App = struct {
     address_rect: Rect = .{},
     /// Where the History button is, for Ctrl+H's menu.
     history_rect: Rect = .{},
+    /// Where the menu button is, for F10's menu.
+    app_menu_rect: Rect = .{},
     history: History,
     bookmarks: Bookmarks,
     icons: icons.Icons,
@@ -273,6 +282,9 @@ pub const App = struct {
         /// The History menu: entry 0 clears it, and 1 + i opens history
         /// entry i.
         history,
+        /// The menu at the end of the toolbar: an `AppAction`, or an entry
+        /// of its Bookmarks or History submenu.
+        app,
     } = .none,
     /// While a pass paints: its paint, and a script dialog's rectangle
     /// once the window under it is flushed.
@@ -574,8 +586,16 @@ pub const App = struct {
             const r: Rect = .{ .x = area.x + area.w - 2 * bh - 2, .y = y, .w = bh, .h = bh };
             if (app.iconButton(Id.of("star", 0), r, if (marked) .starred else .@"non-starred", if (marked) "★" else "☆", uri.len > 0)) app.toggleBookmark();
         }
-        // Settings, at the end.
-        if (app.iconButton(Id.of("settings", 0), .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh }, .@"preferences-system", "Settings", true)) app.openSettings();
+        // The app menu, at the end, opening on the press as menus do.
+        {
+            const r: Rect = .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh };
+            app.app_menu_rect = r;
+            if (u.event == .press and u.event.press.button == c.BTN_LEFT and r.contains(u.pointer)) {
+                u.event = .none;
+                app.openAppMenu(null);
+            }
+            _ = app.iconButton(Id.of("app-menu", 0), r, .@"open-menu", "≡", true);
+        }
         const fh = u.theme.metrics.field_height;
         const field: Rect = .{ .x = x, .y = y + @divTrunc(bh - fh, 2), .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = fh };
         app.address_rect = field;
@@ -889,46 +909,92 @@ pub const App = struct {
         app.menus.close();
         app.closeCompletion();
         const under = app.history_rect;
-        const a = app.menus.alloc();
+        const items = app.historyItems(app.menus.alloc(), 0) catch return;
+        app.menu_for = .history;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// The History menu's entries, in `a`, their ids moved up by `base`.
+    fn historyItems(app: *App, a: std.mem.Allocator, base: usize) ![]menu.Item {
         var idx: [max_history_menu]usize = undefined;
         const list = app.history.recent(&idx);
-        const items = a.alloc(menu.Item, @max(list.len, 1) + 4) catch return;
+        const items = try a.alloc(menu.Item, @max(list.len, 1) + 4);
         if (list.len == 0) items[0] = .{ .label = "No pages visited", .enabled = false };
         const f = app.ui.theme.fonts.normal;
         for (list, 0..) |i, k| {
             const e = app.history.entries.items[i];
-            const buf = a.create([256]u8) catch return;
-            items[k] = .{ .label = ui.fit(f, if (e.title.len > 0) e.title else e.uri, 360, buf), .id = 1 + i };
+            const buf = try a.create([256]u8);
+            items[k] = .{ .label = ui.fit(f, if (e.title.len > 0) e.title else e.uri, 360, buf), .id = base + 1 + i };
         }
         items[items.len - 4] = .{ .separator = true };
-        items[items.len - 3] = .{ .label = "Clear History", .id = 0, .enabled = list.len > 0 };
+        items[items.len - 3] = .{ .label = "Clear History", .id = base, .enabled = list.len > 0 };
         items[items.len - 2] = .{ .separator = true };
-        items[items.len - 1] = .{ .label = "Downloads", .id = show_downloads };
-        app.menu_for = .history;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+        items[items.len - 1] = .{ .label = "Downloads", .id = base + show_downloads };
+        return items;
     }
 
     /// The Bookmarks menu, below `under`: an entry that bookmarks the page
     /// shown, checked when it is, then the bookmarks.
     fn openBookmarks(app: *App, under: Rect) void {
         app.menus.close();
-        const a = app.menus.alloc();
+        const items = app.bookmarksItems(app.menus.alloc(), 0) catch return;
+        app.menu_for = .bookmarks;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// The Bookmarks menu's entries, in `a`, their ids moved up by `base`.
+    fn bookmarksItems(app: *App, a: std.mem.Allocator, base: usize) ![]menu.Item {
         const list = app.bookmarks.items.items;
-        const items = a.alloc(menu.Item, 3 + @max(list.len, 1)) catch return;
+        const items = try a.alloc(menu.Item, 3 + @max(list.len, 1));
         const uri = app.tab().uri();
         const marked = app.bookmarks.find(uri) != null;
-        items[0] = .{ .label = "Bookmark This Page", .id = 0, .enabled = uri.len > 0, .check = marked };
-        items[1] = .{ .label = "Edit This Bookmark…", .id = edit_page, .enabled = marked };
+        items[0] = .{ .label = "Bookmark This Page", .id = base, .enabled = uri.len > 0, .check = marked };
+        items[1] = .{ .label = "Edit This Bookmark…", .id = base + edit_page, .enabled = marked };
         items[2] = .{ .separator = true };
         if (list.len == 0) items[3] = .{ .label = "No bookmarks", .enabled = false };
         const f = app.ui.theme.fonts.normal;
         for (list, 0..) |b, i| {
             // Long titles fit a menu of a sensible width.
-            const buf = a.create([256]u8) catch return;
-            items[3 + i] = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = 1 + i };
+            const buf = try a.create([256]u8);
+            items[3 + i] = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i };
         }
-        app.menu_for = .bookmarks;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+        return items;
+    }
+
+    /// The app menu, below its button, with entry `highlighted` lit: what
+    /// the shortcuts do, in Firefox's groups.
+    fn openAppMenu(app: *App, highlighted: ?usize) void {
+        app.menus.close();
+        app.closeCompletion();
+        const under = app.app_menu_rect;
+        const a = app.menus.alloc();
+        const t = app.tab();
+        const has_page = t.uri().len > 0 and t.crashed == null;
+        var zb: [32]u8 = undefined;
+        const level = c.webkit_web_view_get_zoom_level(t.web_view);
+        const reset = std.fmt.bufPrint(&zb, "Reset Zoom ({d}%)", .{@as(i64, @intFromFloat(@round(level * 100)))}) catch "Reset Zoom";
+        const items = a.dupe(menu.Item, &.{
+            .{ .label = "New Tab", .id = @intFromEnum(AppAction.new_tab), .key = "Ctrl+T" },
+            .{ .label = "New Private Window", .id = @intFromEnum(AppAction.private_window), .key = "Ctrl+Shift+N" },
+            .{ .separator = true },
+            .{ .label = "Bookmarks", .sub = app.bookmarksItems(a, app_bookmarks) catch return },
+            .{ .label = "History", .sub = app.historyItems(a, app_history) catch return },
+            .{ .label = "Downloads", .id = @intFromEnum(AppAction.downloads), .key = "Ctrl+J" },
+            .{ .label = "Add-ons", .id = @intFromEnum(AppAction.addons), .key = "Ctrl+Shift+A", .enabled = app.addons != null },
+            .{ .label = "Settings", .id = @intFromEnum(AppAction.settings), .key = "Ctrl+," },
+            .{ .separator = true },
+            .{ .label = "Zoom In", .id = @intFromEnum(AppAction.zoom_in), .key = "Ctrl+=" },
+            .{ .label = "Zoom Out", .id = @intFromEnum(AppAction.zoom_out), .key = "Ctrl+-" },
+            .{ .label = a.dupe(u8, reset) catch return, .id = @intFromEnum(AppAction.zoom_reset), .key = "Ctrl+0" },
+            .{ .separator = true },
+            .{ .label = "Save Page", .id = @intFromEnum(AppAction.save), .key = "Ctrl+S", .enabled = has_page },
+            .{ .label = "Find in Page…", .id = @intFromEnum(AppAction.find), .key = "Ctrl+F" },
+            .{ .label = "View Page Source", .id = @intFromEnum(AppAction.source), .key = "Ctrl+U", .enabled = has_page },
+            .{ .separator = true },
+            .{ .label = "Quit", .id = @intFromEnum(AppAction.quit), .key = "Ctrl+Q" },
+        }) catch return;
+        app.menu_for = .app;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 }, .end = true }, items, 0, highlighted, app.menuTarget());
     }
 
     /// The bookmarks toolbar in `r`: a button for each bookmark that fits,
@@ -1533,6 +1599,11 @@ pub const App = struct {
                 if (!k.mods.alt) switch (k.sym) {
                     c.XKB_KEY_F5 => return app.reload(k.mods.ctrl or k.mods.shift),
                     c.XKB_KEY_F6 => return app.focusAddress(),
+                    // The app menu, its first entry lit, or closed again.
+                    c.XKB_KEY_F10 => if (!k.mods.ctrl and !k.mods.shift) {
+                        if (app.menu_for == .app) return app.menus.close();
+                        return app.openAppMenu(0);
+                    },
                     c.XKB_KEY_XF86Back => return app.goBack(),
                     c.XKB_KEY_XF86Forward => return app.goForward(),
                     c.XKB_KEY_XF86Reload => return app.reload(false),
@@ -1945,23 +2016,25 @@ pub const App = struct {
                 c.webkit_option_menu_close(om);
                 c.g_object_unref(om);
             },
-            .bookmarks => if (chosen) |i| {
-                if (i == 0) return app.toggleBookmark();
-                if (i == edit_page) return app.editBookmark(app.bookmarks.find(app.tab().uri()) orelse return);
-                app.openBookmark(i - 1);
-            },
-            .history => if (chosen) |i| {
-                if (i == show_downloads) return app.showDownloads();
-                if (i == 0) {
-                    // The completions point into the history.
-                    app.completion.open = false;
-                    app.completion.n = 0;
-                    app.history.clear();
-                    return;
+            .bookmarks => if (chosen) |i| app.chooseBookmarks(i),
+            .history => if (chosen) |i| app.chooseHistory(i),
+            .app => if (chosen) |i| {
+                if (i >= app_history) return app.chooseHistory(i - app_history);
+                if (i >= app_bookmarks) return app.chooseBookmarks(i - app_bookmarks);
+                switch (@as(AppAction, @enumFromInt(i))) {
+                    .new_tab => app.openBlank(),
+                    .private_window => app.openPrivate(),
+                    .downloads => app.showDownloads(),
+                    .addons => app.openAddons(),
+                    .settings => app.openSettings(),
+                    .zoom_in => app.zoom(.in),
+                    .zoom_out => app.zoom(.out),
+                    .zoom_reset => app.zoom(.reset),
+                    .save => app.savePage(),
+                    .find => app.openFind(),
+                    .source => app.viewSource(),
+                    .quit => app.disp.quit(),
                 }
-                const z = gpa.dupeSentinel(u8, app.history.entries.items[i - 1].uri, 0) catch return;
-                defer gpa.free(z);
-                app.loadUri(z);
             },
             .bookmark => |b| if (chosen) |i| switch (@as(BookmarkAction, @enumFromInt(i))) {
                 .open => app.openBookmark(b),
@@ -1976,6 +2049,28 @@ pub const App = struct {
                 },
             },
         }
+    }
+
+    /// Entry `i` of the Bookmarks menu.
+    fn chooseBookmarks(app: *App, i: usize) void {
+        if (i == 0) return app.toggleBookmark();
+        if (i == edit_page) return app.editBookmark(app.bookmarks.find(app.tab().uri()) orelse return);
+        app.openBookmark(i - 1);
+    }
+
+    /// Entry `i` of the History menu.
+    fn chooseHistory(app: *App, i: usize) void {
+        if (i == show_downloads) return app.showDownloads();
+        if (i == 0) {
+            // The completions point into the history.
+            app.completion.open = false;
+            app.completion.n = 0;
+            app.history.clear();
+            return;
+        }
+        const z = gpa.dupeSentinel(u8, app.history.entries.items[i - 1].uri, 0) catch return;
+        defer gpa.free(z);
+        app.loadUri(z);
     }
 
     /// The page's alert(), confirm() or prompt(), or its question before
