@@ -45,6 +45,13 @@ pub fn build(b: *std.Build) void {
     mod.addCSourceFile(.{ .file = b.path("src/wpe_platform.c"), .flags = &.{ "-Wall", "-Wextra" } });
     const exe = b.addExecutable(.{ .name = "waystep-browser", .root_module = mod });
     b.installArtifact(exe);
+    // The web process extension (src/web_extension.c), where the browser
+    // looks for it: lib/waystep-browser/web-extensions beside bin.
+    const ext_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    ext_mod.addCSourceFile(.{ .file = b.path("src/web_extension.c"), .flags = &.{ "-Wall", "-Wextra" } });
+    ext_mod.linkSystemLibrary("wpe-web-process-extension-2.0", .{});
+    const ext = b.addLibrary(.{ .name = "waystep-web-extension", .linkage = .dynamic, .root_module = ext_mod });
+    b.getInstallStep().dependOn(&b.addInstallArtifact(ext, .{ .dest_dir = .{ .override = .{ .custom = "lib/waystep-browser/web-extensions" } } }).step);
     // The desktop file, so menus list the browser and it can be made the
     // default for web pages.
     const datadir = b.option([]const u8, "datadir", "Data directory, relative to the prefix (default: share)") orelse "share";

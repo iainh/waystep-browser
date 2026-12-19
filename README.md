@@ -158,7 +158,11 @@ open tabs except those zoomed by hand, and whether zooming makes only
 the text bigger. Search sets the search engine (DuckDuckGo, Google,
 Bing, Startpage or Wikipedia). Privacy sets whether pages may run
 JavaScript (pages loaded already keep what they had until they are
-reloaded), and its Clear Cookies and Website Data Now signs you out
+reloaded), whether to tell websites not to track you or sell your data
+(off at first; when on, every request carries `DNT: 1` and `Sec-GPC: 1`
+and pages see `navigator.doNotTrack` and
+`navigator.globalPrivacyControl` set, from their next load), and its
+Clear Cookies and Website Data Now signs you out
 of sites at once, emptying their cookies, caches and storage; the
 history and bookmarks stay. Escape or Ctrl+W closes the window. While
 there is a home page, a Home button after Reload goes to it. Private
@@ -274,7 +278,10 @@ from the extras overlay provides it.
 zig build -Doptimize=ReleaseSafe --prefix /usr/local install
 ```
 
-This installs `waystep-browser.desktop` in `share/applications` too
+This installs the browser's web process extension, which WebKit loads
+into each page's process, in `lib/waystep-browser/web-extensions`, where
+the browser looks for it beside its `bin` directory, and
+`waystep-browser.desktop` in `share/applications` too
 (`-Ddatadir` changes `share`), so menus list the browser, and its
 icon, drawn in the style of WayStep's own icons, in `share/icons/hicolor`
 at 64, 128 and 256 pixels. To make it

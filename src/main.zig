@@ -1416,6 +1416,14 @@ pub const App = struct {
     fn applyWebSettings(app: *App) void {
         c.webkit_settings_set_enable_javascript(app.web_settings, @intFromBool(app.settings.javascript));
         c.webkit_settings_set_zoom_text_only(app.web_settings, @intFromBool(app.settings.zoom_text_only));
+        // The web processes running; those to come ask (onInitExtensions).
+        c.webkit_web_context_send_message_to_all_extensions(c.webkit_web_context_get_default(), c.webkit_user_message_new("privacy-signals", c.g_variant_new_boolean(@intFromBool(app.settings.privacy_signals))));
+    }
+
+    /// A web process starts: its extension (src/web_extension.c) is told
+    /// whether to send DNT and Sec-GPC.
+    fn onInitExtensions(ctx: *c.WebKitWebContext, app: *App) callconv(.c) void {
+        c.webkit_web_context_set_web_process_extensions_initialization_user_data(ctx, c.g_variant_new_boolean(@intFromBool(app.settings.privacy_signals)));
     }
 
     /// Alt+Home and the Home button: the home page the settings name.
@@ -2381,6 +2389,18 @@ pub fn main(init: std.process.Init) !void {
     // Pages' menus offer Inspect Element, which opens the Web Inspector
     // in a window of its own (src/platform.zig).
     c.webkit_settings_set_enable_developer_extras(app.web_settings, 1);
+    // The web process extension, installed in lib/waystep-browser/
+    // web-extensions beside the browser's bin directory.
+    const ctx = c.webkit_web_context_get_default();
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
+    if (exe_len > 0) if (std.fs.path.dirname(exe_buf[0..@intCast(exe_len)])) |bin| {
+        var dir_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&dir_buf, "{s}/../lib/waystep-browser/web-extensions", .{bin}, 0)) |dir| {
+            c.webkit_web_context_set_web_process_extensions_directory(ctx, dir.ptr);
+        } else |_| {}
+    };
+    connect(ctx, "initialize-web-process-extensions", &App.onInitExtensions, app);
     app.applyWebSettings();
     app.watchSettings();
     no_audio_sink = !hasAudioSink();
