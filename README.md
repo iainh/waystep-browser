@@ -173,7 +173,7 @@ be a full path and is kept on Return or when the field loses the
 keyboard, and the zoom level pages open at, which also applies to the
 open tabs except those zoomed by hand, and whether zooming makes only
 the text bigger. Search sets the search engine (DuckDuckGo, Google,
-Bing, Startpage or Wikipedia). Privacy sets whether pages may run
+Bing, Startpage, Kagi or Wikipedia). Privacy sets whether pages may run
 JavaScript (pages loaded already keep what they had until they are
 reloaded), whether to tell websites not to track you or sell your data
 (off at first; when on, every request carries `DNT: 1` and `Sec-GPC: 1`
@@ -187,6 +187,34 @@ windows use the same settings, and their Settings window shows them
 but changes none. They are kept in
 `$XDG_DATA_HOME/waystep-browser/settings`, and a change saved by one
 browser running reaches the others, private windows too, at once.
+
+## Kagi
+
+With Kagi as the search engine, words typed in the address field
+search Kagi, so its bangs (`!w zig`, `!sum URL`), Quick Answer
+(words ending in `?`) and lenses work as they do on kagi.com. The
+address list shows Kagi's suggestions after the search row while the
+text is words rather than an address; Search in Settings turns them
+off, and private windows never ask for them, so what is typed there
+stays there. They come from `kagisuggest.com`, which is sent only the
+words, without cookies.
+
+Search in Settings also takes your Session Link, from
+[kagi.com/settings/user_details](https://kagi.com/settings/user_details),
+whole or just its token, kept on Return or when the field loses the
+keyboard. The browser then signs every window into Kagi, private
+windows too, by setting kagi.com's own `kagi_session` cookie, so the
+token never shows in an address, the history or the session, and
+Clear Cookies and Website Data Now signs Kagi in again. Signing out on
+kagi.com ends the session the link belongs to; emptying the field
+leaves the cookie as it is. The token is kept in the settings file,
+which only you can read.
+
+The app menu adds Summarize Page with Kagi and Translate Page with
+Kagi, which open Kagi's Summarizer and Translate in a new tab, and so
+does the menu of a page. A link's menu adds Summarize Link with Kagi,
+and the menu of the words selected adds Search Kagi for Selection and
+Translate Selection with Kagi.
 
 ## Blocking ads and trackers
 

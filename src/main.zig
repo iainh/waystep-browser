@@ -15,7 +15,10 @@
 //! The Settings window (src/settings_window.zig) sets session restore,
 //! the home page, the search engine, the zoom level pages open at,
 //! text-only zoom, JavaScript and the download folder (src/settings.zig),
-//! and manages the add-ons (src/addons_page.zig). What another browser
+//! and manages the add-ons (src/addons_page.zig). With Kagi as the
+//! search engine, a Session Link signs pages into it, the address field
+//! lists its suggestions, and the menus summarize and translate pages,
+//! links and the words selected with it (src/kagi.zig). What another browser
 //! running saves to the settings reaches this one too.
 //!
 //!   waystep-browser [URL...]
@@ -61,6 +64,7 @@ const address_bar = @import("address_bar.zig");
 const addons_page = @import("addons_page.zig");
 const addon_updates = @import("addon_updates.zig");
 const settings_window = @import("settings_window.zig");
+const kagi = @import("kagi.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -83,7 +87,7 @@ const app_history = 2 << 29;
 /// The app menu's History entry, whose submenu Ctrl+H opens.
 const app_menu_history = 4;
 /// The app menu's own entries.
-const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, quit };
+const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit };
 /// The entries of a bookmark's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete };
 const AddressAction = enum(usize) { cut, copy, paste, paste_go, delete, select_all };
@@ -311,6 +315,9 @@ pub const App = struct {
     updates: ?*addon_updates.Updates = null,
     /// An add-on unpacked that the Add-ons page asks to install.
     pending_install: ?*addons.Staged = null,
+    /// Asks the search engine what to suggest in the address field; none
+    /// in a private window, whose typing stays in it.
+    suggester: ?*kagi.Suggester = null,
 
     pub fn tab(app: *const App) *Tab {
         return app.tabs.items[app.current];
@@ -498,6 +505,22 @@ pub const App = struct {
             app.address.setText(gpa, f.text) catch {};
             app.address.select(co.typed.items.len, f.text.len);
         }
+        // Words to search for, not an address, are asked about.
+        if (app.suggester) |sg| {
+            if (co.top) {
+                sg.clear();
+            } else if (app.settings.suggestPrefix()) |prefix| if (co.n > 0 and co.rows[0].kind == .search) {
+                sg.request(prefix, co.rows[0].title);
+            };
+        }
+        app.win.redraw();
+    }
+
+    /// The search engine's suggestions came: the list shows them.
+    fn onSuggestions(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        var tabs: [64]address_bar.Tab = undefined;
+        app.completion.refresh(app.suggestionSources(&tabs));
         app.win.redraw();
     }
 
@@ -523,6 +546,7 @@ pub const App = struct {
             .tabs = tabs[0..n],
             .engine = settings.engines[app.settings.engine].name,
             .search_prefix = app.settings.searchPrefix(),
+            .suggestions = if (app.suggester) |sg| (if (app.settings.suggestPrefix() != null) sg.list else &.{}) else &.{},
             .home = app.home,
             .now = c.time(null),
         };
@@ -576,6 +600,7 @@ pub const App = struct {
     }
 
     fn closeCompletion(app: *App) void {
+        if (app.suggester) |sg| sg.clear();
         if (!app.completion.open) return;
         app.completion.close();
         app.win.redraw();
@@ -1076,7 +1101,7 @@ pub const App = struct {
         var zb: [32]u8 = undefined;
         const level = c.webkit_web_view_get_zoom_level(t.web_view);
         const reset = std.fmt.bufPrint(&zb, "Reset Zoom ({d}%)", .{@as(i64, @intFromFloat(@round(level * 100)))}) catch "Reset Zoom";
-        const items = a.dupe(menu.Item, &.{
+        const head = [_]menu.Item{
             .{ .label = "New Tab", .id = @intFromEnum(AppAction.new_tab), .key = "Ctrl+T" },
             .{ .label = "New Private Window", .id = @intFromEnum(AppAction.private_window), .key = "Ctrl+Shift+N" },
             .{ .separator = true },
@@ -1093,9 +1118,18 @@ pub const App = struct {
             .{ .label = "Save Page", .id = @intFromEnum(AppAction.save), .key = "Ctrl+S", .enabled = has_page },
             .{ .label = "Find in Page…", .id = @intFromEnum(AppAction.find), .key = "Ctrl+F" },
             .{ .label = "View Page Source", .id = @intFromEnum(AppAction.source), .key = "Ctrl+U", .enabled = has_page },
+        };
+        // What Kagi does with the page, while it is the search engine.
+        const with_kagi = [_]menu.Item{
+            .{ .separator = true },
+            .{ .label = "Summarize Page with Kagi", .id = @intFromEnum(AppAction.kagi_summarize), .enabled = has_page },
+            .{ .label = "Translate Page with Kagi", .id = @intFromEnum(AppAction.kagi_translate), .enabled = has_page },
+        };
+        const tail = [_]menu.Item{
             .{ .separator = true },
             .{ .label = "Quit", .id = @intFromEnum(AppAction.quit), .key = "Ctrl+Q" },
-        }) catch return;
+        };
+        const items = std.mem.concat(a, menu.Item, &.{ &head, if (app.settings.usesKagi()) &with_kagi else &.{}, &tail }) catch return;
         app.menu_for = .app;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 }, .end = true }, items, 0, highlighted, app.menuTarget());
     }
@@ -1326,6 +1360,21 @@ pub const App = struct {
         _ = app.newTab(z, null) catch {};
     }
 
+    /// Kagi's Summarizer or Translate for the page at `page`, in a tab of
+    /// its own, shown.
+    fn withKagi(app: *App, action: kagi.Action, page: []const u8) void {
+        if (page.len == 0) return;
+        const z = kagi.pageUri(gpa, action, page) catch return;
+        defer gpa.free(z);
+        app.showInTab(z);
+    }
+
+    /// Opens `uri` in a new tab, at the end, and shows it.
+    fn showInTab(app: *App, uri: [:0]const u8) void {
+        const t = app.newTab(uri, null) catch return;
+        app.select(app.indexOf(t).?);
+    }
+
     /// Ctrl+D: bookmarks the page shown, or removes its bookmark.
     fn toggleBookmark(app: *App) void {
         const t = app.tab();
@@ -1373,7 +1422,7 @@ pub const App = struct {
                 // Cookies, caches and the sites' storage; the history
                 // and the bookmarks' icons stay.
                 const dm = c.webkit_network_session_get_website_data_manager(app.net);
-                c.webkit_website_data_manager_clear(dm, c.WEBKIT_WEBSITE_DATA_ALL, 0, null, null, null);
+                c.webkit_website_data_manager_clear(dm, c.WEBKIT_WEBSITE_DATA_ALL, 0, null, @ptrCast(&onDataCleared), app);
                 p.note = "Cookies, caches and the sites' storage were cleared.";
                 return;
             },
@@ -1381,6 +1430,18 @@ pub const App = struct {
             .zoom => |old| app.applySettings(old),
         }
         app.settings.save();
+    }
+
+    /// The sites' data was cleared: a Session Link signs Kagi in again.
+    fn onDataCleared(src: ?*c.GObject, res: ?*c.GAsyncResult, app: *App) callconv(.c) void {
+        _ = c.webkit_website_data_manager_clear_finish(@ptrCast(src), res, null);
+        app.signInToKagi();
+    }
+
+    /// Signs the pages into Kagi with the Session Link in the settings,
+    /// if there is one.
+    fn signInToKagi(app: *App) void {
+        if (app.settings.kagi_token.len > 0) kagi.signIn(app.net, app.settings.kagi_token);
     }
 
     /// Puts the settings to use. Tabs at `old_zoom`, the level pages
@@ -1393,6 +1454,7 @@ pub const App = struct {
         }
         app.downloads.folder = app.settings.download_dir;
         app.applyWebSettings();
+        app.signInToKagi();
         app.redraw();
     }
 
@@ -2092,6 +2154,7 @@ pub const App = struct {
             c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
             c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), "View Page Source", null));
         }
+        if (app.settings.usesKagi()) app.addKagiItems(cm, hit, t);
         if (app.addons) |e| addons.contextMenu(e, cm, hit, t);
         var held: std.ArrayList(*c.WebKitContextMenuItem) = .empty;
         const items = contextItems(app.menus.alloc(), cm, &held) catch {
@@ -2133,6 +2196,87 @@ pub const App = struct {
         connect(action, "activate", &onBookmarkLink, app);
         c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
         c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), "Bookmark Link", null));
+    }
+
+    /// What Kagi does with what the menu is for: it summarizes a link;
+    /// searches for or translates the words selected; and summarizes or
+    /// translates the page.
+    fn addKagiItems(app: *App, cm: *c.WebKitContextMenu, hit: *c.WebKitHitTestResult, t: *Tab) void {
+        const Item = struct { name: [*:0]const u8, label: [*:0]const u8, f: *const fn (*c.GSimpleAction, ?*c.GVariant, *App) callconv(.c) void };
+        var items: [4]Item = undefined;
+        var n: usize = 0;
+        if (c.webkit_hit_test_result_context_is_link(hit) != 0 and app.context_link != null) {
+            items[n] = .{ .name = "kagi-summarize-link", .label = "Summarize Link with Kagi", .f = &onKagiSummarizeLink };
+            n += 1;
+        }
+        if (c.webkit_hit_test_result_context_is_selection(hit) != 0) {
+            items[n] = .{ .name = "kagi-search-selection", .label = "Search Kagi for Selection", .f = &onKagiSearchSelection };
+            items[n + 1] = .{ .name = "kagi-translate-selection", .label = "Translate Selection with Kagi", .f = &onKagiTranslateSelection };
+            n += 2;
+        } else if (c.webkit_hit_test_result_get_context(hit) == c.WEBKIT_HIT_TEST_RESULT_CONTEXT_DOCUMENT and t.uri().len > 0) {
+            items[n] = .{ .name = "kagi-summarize-page", .label = "Summarize Page with Kagi", .f = &onKagiSummarizePage };
+            items[n + 1] = .{ .name = "kagi-translate-page", .label = "Translate Page with Kagi", .f = &onKagiTranslatePage };
+            n += 2;
+        }
+        if (n == 0) return;
+        c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_separator());
+        for (items[0..n]) |it| {
+            const action = c.g_simple_action_new(it.name, null);
+            defer c.g_object_unref(action);
+            connect(action, "activate", it.f, app);
+            c.webkit_context_menu_append(cm, c.webkit_context_menu_item_new_from_gaction(@ptrCast(action), it.label, null));
+        }
+    }
+
+    fn onKagiSummarizeLink(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        if (app.context_link) |l| app.withKagi(.summarize, l.uri);
+    }
+
+    fn onKagiSummarizePage(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        app.withKagi(.summarize, app.tab().uri());
+    }
+
+    fn onKagiTranslatePage(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        app.withKagi(.translate, app.tab().uri());
+    }
+
+    fn onKagiSearchSelection(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        app.withSelection(&onSelectionSearch);
+    }
+
+    fn onKagiTranslateSelection(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
+        app.withSelection(&onSelectionTranslate);
+    }
+
+    /// Asks the page shown for the words selected, which go to `done`.
+    fn withSelection(app: *App, done: *const fn (?*c.GObject, ?*c.GAsyncResult, *App) callconv(.c) void) void {
+        c.webkit_web_view_evaluate_javascript(app.tab().web_view, "String(getSelection())", -1, null, null, null, @ptrCast(done), app);
+    }
+
+    fn onSelectionSearch(src: ?*c.GObject, res: ?*c.GAsyncResult, app: *App) callconv(.c) void {
+        app.selectionTo(src, res, app.settings.searchPrefix());
+    }
+
+    fn onSelectionTranslate(src: ?*c.GObject, res: ?*c.GAsyncResult, app: *App) callconv(.c) void {
+        app.selectionTo(src, res, null);
+    }
+
+    /// The words selected, as the page answered, searched for at
+    /// `prefix`, or translated with Kagi Translate, in a tab shown.
+    fn selectionTo(app: *App, src: ?*c.GObject, res: ?*c.GAsyncResult, prefix: ?[]const u8) void {
+        var err: ?*c.GError = null;
+        const v = c.webkit_web_view_evaluate_javascript_finish(@ptrCast(src), res, &err) orelse {
+            if (err) |e| c.g_error_free(e);
+            return;
+        };
+        defer c.g_object_unref(v);
+        const text = c.jsc_value_to_string(v) orelse return;
+        defer c.g_free(text);
+        const words = std.mem.span(text);
+        if (std.mem.trim(u8, words, " \t\r\n").len == 0) return;
+        const z = kagi.textUri(gpa, prefix, words) catch return;
+        defer gpa.free(z);
+        app.showInTab(z);
     }
 
     fn onViewSource(_: *c.GSimpleAction, _: ?*c.GVariant, app: *App) callconv(.c) void {
@@ -2256,6 +2400,8 @@ pub const App = struct {
                     .save => app.savePage(),
                     .find => app.openFind(),
                     .source => app.viewSource(),
+                    .kagi_summarize => app.withKagi(.summarize, app.tab().uri()),
+                    .kagi_translate => app.withKagi(.translate, app.tab().uri()),
                     .quit => app.disp.quit(),
                 }
             },
@@ -2599,6 +2745,8 @@ pub fn main(init: std.process.Init) !void {
         .changed = App.onFaviconsChanged,
         .ctx = app,
     };
+    app.signInToKagi();
+    if (!private) app.suggester = kagi.Suggester.create(app, App.onSuggestions) catch null;
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
     if (dataPath(init.environ_map, "filter-lists/x")) |p| {
@@ -2690,6 +2838,7 @@ test {
     _ = @import("favicons.zig");
     _ = @import("session.zig");
     _ = @import("settings.zig");
+    _ = @import("kagi.zig");
     _ = @import("match_pattern.zig");
     _ = @import("addon_manifest.zig");
     _ = @import("dnr.zig");

@@ -13,6 +13,9 @@
 //! or the next part of an address visited before, selected, so typing
 //! on replaces it and Backspace takes it away.
 //!
+//! When the search engine suggests searches, the first few it suggests
+//! for words typed (not an address) follow the first row.
+//!
 //! A token as a word of its own at either end of the text keeps the
 //! rows to one kind: "*" bookmarks, "%" open tabs, "^" pages visited,
 //! and "?" a search alone; so do "@bookmarks", "@tabs" and "@history"
@@ -30,12 +33,16 @@ const url = @import("url.zig");
 
 /// The first row and the suggestions after it.
 pub const max_rows = 9;
+/// How many of the search engine's suggestions are listed.
+pub const max_suggestions = 4;
 
 pub const Kind = enum {
     /// The first row: Enter loads the address.
     visit,
     /// The first row: Enter searches for the text.
     search,
+    /// A search the search engine suggests.
+    suggestion,
     history,
     bookmark,
     /// A page open in another tab, `tab`.
@@ -63,6 +70,8 @@ pub const Sources = struct {
     /// The search engine's name and the address its searches start with.
     engine: []const u8 = "DuckDuckGo",
     search_prefix: []const u8 = url.search_prefix,
+    /// What the search engine suggests for the words typed, best first.
+    suggestions: []const []const u8 = &.{},
     home: ?[]const u8 = null,
     now: i64 = 0,
 };
@@ -160,12 +169,13 @@ pub fn suggest(ar: std.mem.Allocator, typed: []const u8, fill: ?Fill, src: Sourc
         try uri.appendSlice(ar, src.search_prefix);
         try url.percentEncode(ar, &uri, q, "");
         out[0] = .{ .kind = .search, .uri = uri.items, .title = q };
-        return out[0..1];
+        return out[0 .. 1 + try suggestions(ar, q, src, out[1..])];
     } else if (restrict == .none) {
         const uri = try url.fromEntry(ar, q, src.home, src.search_prefix) orelse return out[0..0];
         const search = std.mem.startsWith(u8, uri, src.search_prefix) and !std.mem.startsWith(u8, q, src.search_prefix);
         out[0] = .{ .kind = if (search) .search else .visit, .uri = uri, .title = q };
         n = 1;
+        if (search) n += try suggestions(ar, q, src, out[1..]);
     }
     const first = n;
     var scores: [max_rows]f64 = undefined;
@@ -235,6 +245,23 @@ pub fn suggest(ar: std.mem.Allocator, typed: []const u8, fill: ?Fill, src: Sourc
     return out[0..n];
 }
 
+/// The search engine's suggestions for `q` into `out`, but `q` itself;
+/// returns how many.
+fn suggestions(ar: std.mem.Allocator, q: []const u8, src: Sources, out: []Row) !usize {
+    var n: usize = 0;
+    for (src.suggestions) |sug| {
+        if (n == @min(out.len, max_suggestions)) break;
+        const t = std.mem.trim(u8, sug, " \t");
+        if (t.len == 0 or std.ascii.eqlIgnoreCase(t, q)) continue;
+        var uri: std.ArrayList(u8) = .empty;
+        try uri.appendSlice(ar, src.search_prefix);
+        try url.percentEncode(ar, &uri, t, "");
+        out[n] = .{ .kind = .suggestion, .uri = uri.items, .title = try ar.dupe(u8, t) };
+        n += 1;
+    }
+    return n;
+}
+
 /// The sites visited most, into `out`, as rows of the pages visited,
 /// bookmarked or open in a tab, their text in `ar`.
 pub fn top(ar: std.mem.Allocator, src: Sources, out: *[max_rows]Row) ![]Row {
@@ -299,6 +326,21 @@ pub const List = struct {
         l.open = l.n > 0;
         l.top = false;
         l.highlighted = if (l.n > 0) 0 else null;
+    }
+
+    /// Lists the rows again for the same text, as when the search
+    /// engine's suggestions came, keeping the row lit lit.
+    pub fn refresh(l: *List, src: Sources) void {
+        if (!l.open or l.top) return;
+        const ar = l.arena.allocator();
+        const lit: ?[]const u8 = if (l.highlighted) |h| ar.dupe(u8, l.rows[h].uri) catch null else null;
+        l.n = if (suggest(ar, l.typed.items, l.fill, src, &l.rows)) |rows| rows.len else |_| 0;
+        l.open = l.n > 0;
+        l.highlighted = if (l.n > 0) 0 else null;
+        if (lit) |u| for (l.rows[0..l.n], 0..) |r, i| if (std.mem.eql(u8, r.uri, u)) {
+            l.highlighted = i;
+            break;
+        };
     }
 
     /// Lists the sites visited most, none lit.
@@ -367,7 +409,7 @@ pub const List = struct {
             const ty = row.y + @divTrunc(row.h - @as(i32, @intCast(f.height)), 2);
             const pad = @divTrunc(row.h - icon, 2);
             const image = switch (r.kind) {
-                .search => img.search,
+                .search, .suggestion => img.search,
                 else => img.favicon(img.ctx, r.uri) orelse img.page,
             };
             const ix = row.x + pad + 2;
@@ -383,7 +425,7 @@ pub const List = struct {
             // The first row: what was typed, then what Enter does with it.
             const title, const words = switch (r.kind) {
                 .visit => .{ if (l.fill) |fl| fl.text else r.title, "" },
-                .search => .{ r.title, "" },
+                .search, .suggestion => .{ r.title, "" },
                 else => .{ if (r.title.len > 0) r.title else trimmed(r.uri), typed },
             };
             const tw = @divTrunc((right - x) * 3, 5);
@@ -392,6 +434,7 @@ pub const List = struct {
             const second: []const u8, const col = switch (r.kind) {
                 .visit => .{ "Visit", pal.dark_gray },
                 .search => .{ std.fmt.bufPrint(&sbuf, "Search with {s}", .{engine}) catch "Search", pal.dark_gray },
+                .suggestion => .{ "", pal.dark_gray },
                 .tab => .{ "Switch to Tab", pal.focus },
                 .history, .bookmark => .{ if (r.title.len > 0) trimmed(r.uri) else "", pal.dark_gray },
             };
@@ -522,6 +565,34 @@ test "the first row says what Enter does, then prefixes, bookmarks and visits ra
     // An address: Enter visits it.
     try expectRows(try suggest(ar, "zig.news", null, src, &out), &.{.{ .visit, "https://zig.news" }});
     try std.testing.expectEqual(@as(usize, 0), (try suggest(ar, "  ", null, src, &out)).len);
+}
+
+test "the search engine's suggestions follow a search, never an address" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var h = try testHistory(std.testing.allocator);
+    defer h.deinit();
+    const sugs = [_][]const u8{ "git", "github", " GIT ", "gitlab", "git rebase", "git stash", "git log" };
+    const src: Sources = .{ .history = &h, .bookmarks = &.{}, .search_prefix = "https://s.test/?q=", .suggestions = &sugs, .now = 100 * day };
+    var out: [max_rows]Row = undefined;
+    // The first four but the words typed, then the pages visited.
+    const got = try suggest(ar, "git", null, src, &out);
+    try expectRows(got[0..6], &.{
+        .{ .search, "https://s.test/?q=git" },
+        .{ .suggestion, "https://s.test/?q=github" },
+        .{ .suggestion, "https://s.test/?q=gitlab" },
+        .{ .suggestion, "https://s.test/?q=git+rebase" },
+        .{ .suggestion, "https://s.test/?q=git+stash" },
+        .{ .history, "https://github.com/iainh/wstk" },
+    });
+    try std.testing.expectEqualStrings("git rebase", got[3].title);
+    // "?" keeps the list to searches, suggested ones too.
+    try std.testing.expectEqual(@as(usize, 1 + max_suggestions), (try suggest(ar, "git ?", null, src, &out)).len);
+    // An address, typed or autofilled, gets none.
+    try expectRows(try suggest(ar, "zig.news", null, src, &out), &.{.{ .visit, "https://zig.news" }});
+    const f = (try autofill(ar, &h, "unrel", 100 * day)).?;
+    try expectRows(try suggest(ar, "unrel", f, src, &out), &.{.{ .visit, "https://unrelated.org/" }});
 }
 
 test "the rows keep only the best when more match" {

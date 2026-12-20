@@ -3,7 +3,8 @@
 //! run JavaScript, whether the tabs from last time come back, the
 //! download folder, whether add-ons update by themselves, and whether
 //! requests ask sites not to track (DNT and Sec-GPC) and whether ads
-//! and trackers are blocked, kept in
+//! and trackers are blocked, Kagi's Session Link and whether the search
+//! engine suggests searches, kept in
 //! the data directory as "key=value" lines; and the sections of the
 //! Settings window that change them.
 
@@ -15,8 +16,11 @@ const Id = ui.Id;
 const Rect = ui.Rect;
 const history = @import("history.zig");
 const url = @import("url.zig");
+const kagi = @import("kagi.zig");
 
-pub const Engine = struct { name: []const u8, prefix: []const u8 };
+/// `suggest`, where an engine has one, is where its suggestions for the
+/// words typed are asked for.
+pub const Engine = struct { name: []const u8, prefix: []const u8, suggest: ?[]const u8 = null };
 
 /// The search engines offered, DuckDuckGo first as before.
 pub const engines = [_]Engine{
@@ -24,6 +28,7 @@ pub const engines = [_]Engine{
     .{ .name = "Google", .prefix = "https://www.google.com/search?q=" },
     .{ .name = "Bing", .prefix = "https://www.bing.com/search?q=" },
     .{ .name = "Startpage", .prefix = "https://www.startpage.com/do/search?q=" },
+    .{ .name = "Kagi", .prefix = kagi.search_prefix, .suggest = kagi.suggest_prefix },
     .{ .name = "Wikipedia", .prefix = "https://en.wikipedia.org/w/index.php?search=" },
 };
 
@@ -49,6 +54,7 @@ const actual_size = std.mem.indexOfScalar(f64, &zoom_steps, 1).?;
 
 pub const home_id = Id.of("settings-home", 0);
 pub const folder_id = Id.of("settings-folder", 0);
+pub const kagi_id = Id.of("settings-kagi", 0);
 
 pub const Settings = struct {
     gpa: Allocator,
@@ -73,6 +79,12 @@ pub const Settings = struct {
     privacy_signals: bool = false,
     /// Whether ads and trackers are blocked (src/blocker.zig).
     block_ads: bool = true,
+    /// The token of a Kagi Session Link, which signs every window into
+    /// Kagi (src/kagi.zig); empty for none.
+    kagi_token: []u8 = &.{},
+    /// Whether the address field lists what the search engine suggests,
+    /// where it suggests.
+    suggest: bool = true,
     path: ?[:0]const u8 = null,
 
     pub fn load(gpa: Allocator, path: ?[:0]const u8) Settings {
@@ -102,7 +114,8 @@ pub const Settings = struct {
         if (std.mem.eql(u8, n.home_page, s.home_page) and n.engine == s.engine and n.zoom == s.zoom and
             n.restore == s.restore and n.zoom_text_only == s.zoom_text_only and n.javascript == s.javascript and
             std.mem.eql(u8, n.download_dir, s.download_dir) and n.update_addons == s.update_addons and
-            n.privacy_signals == s.privacy_signals and n.block_ads == s.block_ads)
+            n.privacy_signals == s.privacy_signals and n.block_ads == s.block_ads and
+            std.mem.eql(u8, n.kagi_token, s.kagi_token) and n.suggest == s.suggest)
         {
             n.deinit();
             return false;
@@ -138,6 +151,10 @@ pub const Settings = struct {
                 flag(v, &s.privacy_signals);
             } else if (std.mem.eql(u8, k, "block-ads")) {
                 flag(v, &s.block_ads);
+            } else if (std.mem.eql(u8, k, "kagi-token")) {
+                s.setText(&s.kagi_token, v);
+            } else if (std.mem.eql(u8, k, "search-suggestions")) {
+                flag(v, &s.suggest);
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
                     s.engine = i;
@@ -154,6 +171,7 @@ pub const Settings = struct {
     pub fn deinit(s: *Settings) void {
         s.gpa.free(s.home_page);
         s.gpa.free(s.download_dir);
+        s.gpa.free(s.kagi_token);
     }
 
     fn setText(s: *Settings, field: *[]u8, v: []const u8) void {
@@ -167,6 +185,17 @@ pub const Settings = struct {
         return engines[s.engine].prefix;
     }
 
+    /// Whether Kagi is the search engine.
+    pub fn usesKagi(s: *const Settings) bool {
+        return std.mem.eql(u8, engines[s.engine].prefix, kagi.search_prefix);
+    }
+
+    /// Where the search engine's suggestions are asked for, while the
+    /// settings let it suggest.
+    pub fn suggestPrefix(s: *const Settings) ?[]const u8 {
+        return if (s.suggest) engines[s.engine].suggest else null;
+    }
+
     pub fn zoomLevel(s: *const Settings) f64 {
         return zoom_steps[s.zoom];
     }
@@ -175,7 +204,7 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
@@ -186,6 +215,8 @@ pub const Settings = struct {
             yesNo(s.update_addons),
             yesNo(s.privacy_signals),
             yesNo(s.block_ads),
+            s.kagi_token,
+            yesNo(s.suggest),
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
@@ -206,26 +237,35 @@ pub const Section = enum { general, search, privacy };
 pub const Page = struct {
     home: ui.TextField,
     folder: ui.TextField,
-    /// Why the download folder was not kept, or what Clear did.
+    /// Kagi's Session Link, shown masked.
+    kagi: ui.TextField,
+    /// Why the download folder or the Session Link was not kept, or what
+    /// Clear did.
     note: ?[]const u8 = null,
-    /// The download folder had the keyboard in the last pass.
+    /// The download folder, or the Session Link, had the keyboard in the
+    /// last pass.
     folder_focused: bool = false,
+    kagi_focused: bool = false,
 
     pub fn init(gpa: Allocator, u: *const ui.Context, s: *const Settings) !Page {
         const fh = u.theme.metrics.field_height;
         var p: Page = .{
             .home = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
             .folder = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
+            .kagi = ui.TextField.init(u.theme.fonts.normal, .{ .h = fh }),
         };
+        p.kagi.secure = true;
         errdefer p.deinit(gpa);
         try p.home.setText(gpa, s.home_page);
         try p.folder.setText(gpa, s.download_dir);
+        try p.kagi.setText(gpa, s.kagi_token);
         return p;
     }
 
     pub fn deinit(p: *Page, gpa: Allocator) void {
         p.home.deinit(gpa);
         p.folder.deinit(gpa);
+        p.kagi.deinit(gpa);
     }
 
     /// The settings were read again: the fields show them, but for the
@@ -233,6 +273,7 @@ pub const Page = struct {
     pub fn reloaded(p: *Page, gpa: Allocator, focus: ?Id, s: *const Settings) void {
         if (focus != home_id) p.home.setText(gpa, s.home_page) catch {};
         if (focus != folder_id) p.folder.setText(gpa, s.download_dir) catch {};
+        if (focus != kagi_id) p.kagi.setText(gpa, s.kagi_token) catch {};
     }
 
     /// `changed`: `s` was changed, to be saved and applied; `zoom` gives
@@ -271,7 +312,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Search engine", "Content", "Tracking", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @max(120, @min(r.w - 48 - lw, 520));
@@ -321,6 +362,36 @@ pub const Page = struct {
                 const pw = u.popUpWidth(&engine_names, 120);
                 if (try u.popUp(Id.of("settings-engine", 0), .{ .x = x + lw, .y = y, .w = pw, .h = bh }, &s.engine, .{ .items = &engine_names })) out = .changed;
                 y += bh + 14;
+                if (engines[s.engine].suggest != null) {
+                    u.text(f, x, y + ty, pal.black, "Suggestions");
+                    const sl = "Show what the search engine suggests";
+                    if (u.checkBox(Id.of("settings-suggest", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(sl), .h = bh }, sl, &s.suggest)) out = .changed;
+                    y += bh + 14;
+                }
+                if (s.usesKagi()) {
+                    // Kept on Return, or when the field loses the
+                    // keyboard, as the folder is.
+                    u.text(f, x, y + ty, pal.black, "Session Link");
+                    const submitted = try u.textField(kagi_id, &p.kagi, .{ .x = x + lw, .y = y + @divTrunc(bh - m.field_height, 2), .w = fw, .h = m.field_height }, .{ .placeholder = "From kagi.com/settings/user_details" }) == .submitted;
+                    const focused = u.focus == kagi_id;
+                    if (submitted or (p.kagi_focused and !focused)) {
+                        const typed = std.mem.trim(u8, p.kagi.text.items, " \t\r\n");
+                        const tok = if (typed.len == 0) "" else kagi.token(typed);
+                        if (tok) |t| {
+                            p.note = null;
+                            if (!std.mem.eql(u8, t, s.kagi_token)) {
+                                s.setText(&s.kagi_token, t);
+                                out = .changed;
+                            }
+                            // The token alone, as kept.
+                            p.kagi.setText(u.gpa, s.kagi_token) catch {};
+                        } else p.note = "That is not a Kagi Session Link.";
+                    }
+                    p.kagi_focused = focused;
+                    y += bh + 4;
+                    u.text(f, x + lw, y, pal.dark_gray, "Signs every window into Kagi, private windows too.");
+                    y += m.line_height + 14;
+                }
             },
             .privacy => {
                 u.text(f, x, y + ty, pal.black, "Content");
@@ -362,17 +433,24 @@ test "settings are read back, unknown keys and engines ignored" {
     try std.testing.expect(!s.restore and !s.update_addons and s.privacy_signals and !s.block_ads);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
     try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
+    try std.testing.expect(s.suggestPrefix() == null and !s.usesKagi());
+    s.parse("search=Kagi\nkagi-token=abc\n");
+    try std.testing.expect(s.usesKagi());
+    try std.testing.expectEqualStrings("abc", s.kagi_token);
+    try std.testing.expectEqualStrings("https://kagisuggest.com/api/autosuggest?q=", s.suggestPrefix().?);
+    s.parse("search-suggestions=no\n");
+    try std.testing.expect(s.suggestPrefix() == null);
 }
 
 test "settings read again change only when a setting differs" {
     var s: Settings = .{ .gpa = std.testing.allocator };
     defer s.deinit();
-    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\n";
+    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\n";
     try std.testing.expect(s.replace(saved));
     // The same, read back after a save, changes nothing.
     try std.testing.expect(!s.replace(saved));
     // Any one setting another browser changed is taken.
-    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes" }) |line| {
+    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes" }) |line| {
         try std.testing.expect(s.replace(saved ++ line ++ "\n"));
         try std.testing.expect(s.replace(saved));
     }
@@ -382,4 +460,5 @@ test "settings read again change only when a setting differs" {
     try std.testing.expect(s.javascript and s.restore and s.update_addons and !s.privacy_signals and s.block_ads);
     try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
     try std.testing.expectEqualStrings("", s.download_dir);
+    try std.testing.expect(s.suggest and s.kagi_token.len == 0);
 }
