@@ -867,12 +867,7 @@ pub const App = struct {
         }
         if (app.tab().dialog) |d| {
             const r = d.bounds(u, app.platform.rect);
-            // On a scaled output the window's text is drawn when it is
-            // flushed: the window goes first, or it would show through.
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
+            if (u.painting() and app.paint_to != null) app.dialog_rect = r;
             switch (try d.pass(u, r)) {
                 .none => {},
                 .ok => app.answer(true),
@@ -881,10 +876,7 @@ pub const App = struct {
         } else if (app.tab().crashed == null) if (app.editor) |*ed| {
             // Over the page, as a page's dialog is.
             const r = ed.bounds(u, app.platform.rect);
-            if (u.painting()) if (app.paint_to) |p| {
-                p.flush(null);
-                app.dialog_rect = r;
-            };
+            if (u.painting() and app.paint_to != null) app.dialog_rect = r;
             switch (try ed.pass(u, r, &app.bookmarks)) {
                 .none => {},
                 .save => app.saveEdit(),
