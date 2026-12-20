@@ -713,36 +713,7 @@ pub const App = struct {
         }
         const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = bh };
         app.address_rect = field;
-        if (u.event == .press and field.contains(u.pointer)) {
-            // A click into the field takes all the address, as a right
-            // click does before its menu, and lists the sites visited
-            // most.
-            const p = u.event.press;
-            if (p.button == c.BTN_RIGHT or (p.button == c.BTN_LEFT and u.focus != address_id)) {
-                u.event = .none;
-                if (u.focus != address_id) app.focusAddress();
-                if (p.button == c.BTN_RIGHT) {
-                    app.openAddressMenu(u.pointer);
-                } else app.showTop();
-            }
-        }
-        // The address without "https://" while the field does not have
-        // the keyboard, and whole once it does.
         const page_uri = app.tab().uri();
-        {
-            const short = address_bar.trimmed(page_uri);
-            const t = app.address.text.items;
-            const focused = u.focus == address_id;
-            if (focused and !app.address_focused and short.len < page_uri.len and std.mem.eql(u8, t, short)) {
-                const sel = app.address.selection();
-                const all = sel.start == 0 and sel.end == t.len;
-                app.address.setText(gpa, page_uri) catch {};
-                if (all) app.address.select(0, page_uri.len);
-            } else if (!focused and short.len < page_uri.len and std.mem.eql(u8, t, page_uri)) {
-                app.address.setText(gpa, short) catch {};
-            }
-            app.address_focused = focused;
-        }
         // A padlock at the start of the field, open for a page not sent
         // over TLS. The text field starts a little under it, painting only
         // past it, so its own left edge and corners never show, not even
@@ -752,6 +723,71 @@ pub const App = struct {
             .@"channel-secure-symbolic"
         else if (std.mem.startsWith(u8, page_uri, "http://")) .@"channel-insecure-symbolic" else null;
         const lock_w: i32 = if (lock != null) bh - 8 else 0;
+        // A press in the field, which has taken the keyboard from it
+        // already: whether the field had it is asked of the pass before.
+        // As in GTK, a click puts the cursor where it lands, and only
+        // the keys that give the field the keyboard select all of it.
+        const pressed = u.event == .press and field.contains(u.pointer);
+        if (pressed) {
+            const p = u.event.press;
+            const on_text = u.pointer.x >= field.x + lock_w;
+            if (p.button == c.BTN_LEFT and on_text) {
+                // The field takes it; a first click also lists the sites
+                // visited most.
+                if (!app.address_focused) {
+                    app.platform.focus(false);
+                    app.showTop();
+                }
+            } else if (p.button == c.BTN_LEFT or p.button == c.BTN_RIGHT) {
+                // A right click keeps the selection for its menu; a click
+                // on the padlock puts the cursor at the start of the text
+                // shown, as a click at its left edge would.
+                u.event = .none;
+                u.focus = address_id;
+                app.platform.focus(false);
+                if (p.button == c.BTN_RIGHT) {
+                    app.openAddressMenu(u.pointer);
+                } else {
+                    app.address.setCursor(app.address.view_position);
+                    if (!app.address_focused) app.showTop();
+                }
+            }
+        }
+        // The address without "https://" while the field does not have
+        // the keyboard, and whole once it does. Not while a press in it
+        // is under way, which leaves the keyboard with no one until the
+        // field takes it back.
+        if (!(pressed and u.event == .press)) {
+            const short = address_bar.trimmed(page_uri);
+            const t = app.address.text.items;
+            const focused = u.focus == address_id;
+            if (focused and !app.address_focused and short.len < page_uri.len and std.mem.eql(u8, t, short)) {
+                const sel = app.address.selection();
+                const all = sel.start == 0 and sel.end == t.len and t.len > 0;
+                const anchor = app.address.anchor;
+                const cursor = app.address.cursor;
+                const view = app.address.view_position;
+                app.address.setText(gpa, page_uri) catch {};
+                if (all) {
+                    app.address.select(0, page_uri.len);
+                    app.address.view_position = 0;
+                } else {
+                    // The cursor where a click put it, in the whole
+                    // address, scrolled past "https://" so the text stays
+                    // where it was under the pointer. Its end is the
+                    // whole address's, after any "/" shortened away.
+                    const off = std.mem.indexOf(u8, page_uri, short) orelse 0;
+                    app.address.select(
+                        if (anchor == short.len) page_uri.len else anchor + off,
+                        if (cursor == short.len) page_uri.len else cursor + off,
+                    );
+                    app.address.view_position = view + off;
+                }
+            } else if (!focused and short.len < page_uri.len and std.mem.eql(u8, t, page_uri)) {
+                app.address.setText(gpa, short) catch {};
+            }
+            app.address_focused = focused;
+        }
         const corners = if (lock != null and u.painting()) ui.look.Corners.save(u.canvas(), field.x, field.y, field.w, field.h) else null;
         const had_focus = u.focus == address_id;
         const under: i32 = if (lock != null) ui.look.Corners.radius + 1 else 0;
@@ -1787,10 +1823,12 @@ pub const App = struct {
     }
 
     /// Ctrl+L and the like: the address field has the keyboard, its text
-    /// chosen to type over.
+    /// chosen to type over, shown from its start as other browsers show
+    /// it, not scrolled to the cursor at its end.
     fn focusAddress(app: *App) void {
         app.ui.focus = address_id;
         app.address.select(0, app.address.text.items.len);
+        app.address.view_position = 0;
         app.platform.focus(false);
         app.win.redraw();
     }
@@ -2805,7 +2843,13 @@ pub fn main(init: std.process.Init) !void {
         .ui = u,
         .lib = lib,
         // A size up from the system font: 14 pixels at 12.
-        .address = ui.TextField.init(u.theme.fonts.ofSize(@divTrunc(u.theme.fonts.config.default_font_size * 7, 6)) catch u.theme.fonts.normal, .{ .h = bar_h }),
+        .address = blk: {
+            var f = ui.TextField.init(u.theme.fonts.ofSize(@divTrunc(u.theme.fonts.config.default_font_size * 7, 6)) catch u.theme.fonts.normal, .{ .h = bar_h });
+            // Moving and selecting as other browsers' address fields do,
+            // a word at a time through an address's parts.
+            f.editing = .standard;
+            break :blk f;
+        },
         .bar_h = bar_h,
         .history = History.load(gpa, dataPath(init.environ_map, "history")),
         .private = private,

@@ -41,9 +41,14 @@ text first, then bookmarks (with a star), then the pages visited most
 often and most lately. A page open in another tab offers Switch to Tab
 instead of loading it again. Down and Up choose a row and Return or a
 click takes it; Shift+Delete forgets the page visited that is chosen.
-A click into the field selects the whole address and lists the sites
-visited most, as Down does. A token as a word of its own at either end
-keeps the list to one kind: `*` bookmarks, `%` open tabs, `^` pages
+A click into the field puts the cursor where it lands and lists the
+sites visited most, as Down does; Ctrl+L and the other keys that go to
+the field select the whole address. It moves and selects as GTK's
+fields do: Left and Right end a selection at its start or end, Ctrl
+with them moves a word at a time, stopping at an address's dots and
+slashes, a double click selects a word and a triple click all of it,
+and Shift with a click extends the selection. A token as a word of
+its own at either end keeps the list to one kind: `*` bookmarks, `%` open tabs, `^` pages
 visited and `?` a search alone; so do `@bookmarks`, `@tabs` and
 `@history` first. While the field does not have the keyboard, it shows
 the address without `https://` (or a site's front page's `/`), after
