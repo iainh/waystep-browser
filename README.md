@@ -106,7 +106,18 @@ has seen it. Drag one along the bar to move it; a line
 shows where it will go. A right click on one offers to open it, open
 it in a new tab, edit its name and address, move it left or right, or
 delete it; the Bookmarks menu's Edit This Bookmark edits the page's
-own. They
+own.
+
+Folders sort bookmarks, and can hold other folders. New Folder…, in
+the Bookmarks menu and in the menu of a right click on the bar, adds
+one, on the bar or in the folder its dialog chooses. A click on a
+folder lists what it holds, a folder in it as a submenu, and in the
+Bookmarks menu each folder is a submenu. Drop a bookmark or folder on
+the middle of a folder to put it last in it, or choose its folder in
+its Edit dialog. A folder's right click menu offers to open its
+bookmarks in tabs (as a middle click does), edit its name and folder,
+move it, or delete it, which leaves what it held where it was, a
+level up. Bookmarks and folders
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A middle click on a tab closes it, and a link that opens a new window

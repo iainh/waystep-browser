@@ -51,6 +51,7 @@ const script_dialog = @import("script_dialog.zig");
 const ScriptDialog = script_dialog.ScriptDialog;
 const Downloads = @import("downloads.zig").Downloads;
 const Bookmarks = @import("bookmarks.zig").Bookmarks;
+const Bookmark = @import("bookmarks.zig").Bookmark;
 const crash_page = @import("crash_page.zig");
 const start_page = @import("start_page.zig");
 const icons = @import("icons.zig");
@@ -80,6 +81,8 @@ const max_history_menu = 15;
 const edit_page = 1 << 28;
 /// The History menu's Downloads entry.
 const show_downloads = edit_page + 1;
+/// The Bookmarks menu's New Folder entry.
+const new_folder = edit_page + 2;
 /// The app menu's Bookmarks and History submenus: their menus' entries,
 /// moved up into ranges of their own, past the app menu's own.
 const app_bookmarks = 1 << 29;
@@ -88,8 +91,8 @@ const app_history = 2 << 29;
 const app_menu_history = 4;
 /// The app menu's own entries.
 const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit };
-/// The entries of a bookmark's menu on the bookmarks toolbar.
-const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, delete };
+/// The entries of a bookmark's or folder's menu on the bookmarks toolbar.
+const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, new_folder, delete };
 const AddressAction = enum(usize) { cut, copy, paste, paste_go, delete, select_all };
 const find_id = Id.of("find", 0);
 /// The most matches find in page counts.
@@ -284,9 +287,10 @@ pub const App = struct {
         context: std.ArrayList(*c.WebKitContextMenuItem),
         option: *c.WebKitOptionMenu,
         /// The Bookmarks menu: entry 0 bookmarks the page, `edit_page`
-        /// edits its bookmark, and 1 + i opens bookmark i.
+        /// edits its bookmark, `new_folder` adds a folder, and 1 + i
+        /// opens bookmark i.
         bookmarks,
-        /// The menu of a bookmark on the bookmarks toolbar.
+        /// The menu of a bookmark or folder on the bookmarks toolbar.
         bookmark: usize,
         /// The menu at the end of the toolbar: an `AppAction`, or an entry
         /// of its Bookmarks or History submenu.
@@ -845,7 +849,7 @@ pub const App = struct {
                 p.flush(null);
                 app.dialog_rect = r;
             };
-            switch (try ed.pass(u, r)) {
+            switch (try ed.pass(u, r, &app.bookmarks)) {
                 .none => {},
                 .save => app.saveEdit(),
                 .cancel => app.closeEditor(),
@@ -1072,21 +1076,52 @@ pub const App = struct {
 
     /// The Bookmarks menu's entries, in `a`, their ids moved up by `base`.
     fn bookmarksItems(app: *App, a: std.mem.Allocator, base: usize) ![]menu.Item {
-        const list = app.bookmarks.items.items;
-        const items = try a.alloc(menu.Item, 3 + @max(list.len, 1));
         const uri = app.tab().uri();
         const marked = app.bookmarks.find(uri) != null;
-        items[0] = .{ .label = "Bookmark This Page", .id = base, .enabled = uri.len > 0, .check = marked };
-        items[1] = .{ .label = "Edit This Bookmark…", .id = base + edit_page, .enabled = marked };
-        items[2] = .{ .separator = true };
-        if (list.len == 0) items[3] = .{ .label = "No bookmarks", .enabled = false };
-        const f = app.ui.theme.fonts.normal;
-        for (list, 0..) |b, i| {
-            // Long titles fit a menu of a sensible width.
-            const buf = try a.create([256]u8);
-            items[3 + i] = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i };
+        const head = [_]menu.Item{
+            .{ .label = "Bookmark This Page", .id = base, .enabled = uri.len > 0, .check = marked },
+            .{ .label = "Edit This Bookmark…", .id = base + edit_page, .enabled = marked },
+            .{ .label = "New Folder…", .id = base + new_folder },
+            .{ .separator = true },
+        };
+        const none = [_]menu.Item{.{ .label = "No bookmarks", .enabled = false }};
+        const list = try app.bookmarkEntries(a, 0, base);
+        return std.mem.concat(a, menu.Item, &.{ &head, if (list.len == 0) &none else list });
+    }
+
+    /// Menu entries, in `a`, for the bookmarks and folders on the bar
+    /// from entry `from` on, a folder's in its submenu; entry i's id is
+    /// `base` + 1 + i.
+    fn bookmarkEntries(app: *App, a: std.mem.Allocator, from: usize, base: usize) ![]menu.Item {
+        return app.entriesBetween(a, from, app.bookmarks.items.items.len, base);
+    }
+
+    /// The menu entries, in `a`, of what folder `f` holds, ids as
+    /// `bookmarkEntries` gives them.
+    fn folderItems(app: *App, a: std.mem.Allocator, f: usize, base: usize) ![]menu.Item {
+        const stop = app.bookmarks.end(f);
+        if (stop == f + 1) return a.dupe(menu.Item, &.{.{ .label = "Empty", .enabled = false }});
+        return app.entriesBetween(a, f + 1, stop, base);
+    }
+
+    /// The menu entries of the entries side by side from `from` to `stop`.
+    fn entriesBetween(app: *App, a: std.mem.Allocator, from: usize, stop: usize, base: usize) error{OutOfMemory}![]menu.Item {
+        const bm = &app.bookmarks;
+        var items: std.ArrayList(menu.Item) = .empty;
+        var i = from;
+        while (i < stop) : (i = bm.end(i)) {
+            var it = try app.bookmarkItem(a, i, base);
+            if (bm.items.items[i].folder) it.sub = try app.folderItems(a, i, base);
+            try items.append(a, it);
         }
-        return items;
+        return items.items;
+    }
+
+    /// Entry `i`'s menu entry, its name fit to a menu of a sensible width.
+    fn bookmarkItem(app: *App, a: std.mem.Allocator, i: usize, base: usize) !menu.Item {
+        const b = app.bookmarks.items.items[i];
+        const buf = try a.create([256]u8);
+        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i };
     }
 
     /// The app menu, below its button, with entry `highlighted` lit: what
@@ -1134,129 +1169,196 @@ pub const App = struct {
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 }, .end = true }, items, 0, highlighted, app.menuTarget());
     }
 
-    /// The bookmarks toolbar in `r`: a button for each bookmark that fits,
-    /// then » for a menu of the rest. A click opens one; a middle click
-    /// opens it in a new tab.
+    /// The bookmarks toolbar in `r`: a button for each bookmark and
+    /// folder on it that fits, then » for a menu of the rest. A click
+    /// opens a bookmark, or a menu of a folder's bookmarks; a middle
+    /// click opens it, or all of them, in new tabs.
     fn bookmarksBar(app: *App, r: Rect) void {
         const u = &app.ui;
         const f = u.theme.fonts.normal;
-        const list = app.bookmarks.items.items;
+        const bm = &app.bookmarks;
+        const list = bm.items.items;
         const more_w = u.buttonWidth("»", r.h);
-        // Lay out the buttons that fit; the rest go in »'s menu.
+        // Lay out the buttons that fit, `at` holding each one's entry;
+        // the rest, from `rest` on, go in »'s menu.
         var rects: [128]Rect = undefined;
+        var at: [128]usize = undefined;
         var shown: usize = 0;
         var x = r.x;
-        for (list, 0..) |b, i| {
-            if (i == rects.len) break;
+        var rest: usize = 0;
+        while (rest < list.len and shown < rects.len) : (rest = bm.end(rest)) {
             var buf: [256]u8 = undefined;
-            const s = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 160, &buf);
-            const bw = if (app.favicons.get(b.uri) != null) app.labelledWidth(s) else u.buttonWidth(s, 24);
+            const s = ui.fit(f, barLabel(list[rest]), 160, &buf);
+            const bw = if (app.barIcon(list[rest]) != null) app.labelledWidth(s) else u.buttonWidth(s, 24);
             // The last needs no room for » after it.
-            const room = r.x + r.w - x - (if (i + 1 < list.len) more_w + 4 else 0);
+            const room = r.x + r.w - x - (if (bm.end(rest) < list.len) more_w + 4 else 0);
             if (bw > room) break;
-            rects[i] = .{ .x = x, .y = r.y, .w = bw, .h = r.h };
+            rects[shown] = .{ .x = x, .y = r.y, .w = bw, .h = r.h };
+            at[shown] = rest;
             shown += 1;
             x += bw + 4;
         }
-        // A bookmark held and moved is dragged; let go, it moves to
-        // where the marker is instead of opening.
-        if (app.bar_drag == null and u.event == .motion) for (0..shown) |i| {
-            if (u.active == Id.of("bookmark", i) and @abs(u.pointer.x - u.press.x) > 4) {
-                app.bar_drag = i;
+        // An entry held and moved is dragged; let go, it moves to where
+        // the marker is, or into the folder outlined, instead of opening.
+        if (app.bar_drag == null and u.event == .motion) for (at[0..shown]) |e| {
+            if (u.active == Id.of("bookmark", e) and @abs(u.pointer.x - u.press.x) > 4) {
+                app.bar_drag = e;
                 u.changed = true;
             }
         };
+        // The button of the folder a bookmark dragged goes into.
+        var into: ?usize = null;
         if (app.bar_drag) |from| {
             if (u.active != Id.of("bookmark", from)) {
                 app.bar_drag = null;
             } else {
-                // The slot before the first button whose middle is right
-                // of the pointer.
+                // Over the middle half of another folder, into it; otherwise the
+                // slot before the first button whose middle is right of
+                // the pointer.
                 var slot: usize = shown;
-                for (rects[0..shown], 0..) |br, i| if (u.pointer.x < br.x + @divTrunc(br.w, 2)) {
-                    slot = i;
-                    break;
-                };
+                for (rects[0..shown], at[0..shown], 0..) |br, e, k| {
+                    const q = @divTrunc(br.w, 4);
+                    if (list[e].folder and e != from and u.pointer.x >= br.x + q and u.pointer.x < br.x + br.w - q) {
+                        into = k;
+                        break;
+                    }
+                    if (u.pointer.x < br.x + @divTrunc(br.w, 2)) {
+                        slot = k;
+                        break;
+                    }
+                }
                 if (u.event == .release) {
                     u.event = .none;
                     u.active = null;
                     u.changed = true;
                     app.bar_drag = null;
-                    app.moveBookmark(from, if (slot > from) slot - 1 else slot);
+                    app.moveBookmark(from, if (slot < shown) at[slot] else rest, if (into) |k| at[k] else null);
                     return;
                 }
                 if (u.event == .motion) u.changed = true;
-                if (u.painting() and shown > 0) {
+                if (u.painting() and shown > 0 and into == null) {
                     const mx = if (slot < shown) rects[slot].x - 3 else rects[shown - 1].x + rects[shown - 1].w + 1;
                     u.fill(.{ .x = mx, .y = r.y, .w = 2, .h = r.h }, u.theme.palette.focus);
                 }
             }
         }
-        for (list[0..shown], rects[0..shown], 0..) |b, br, i| {
+        for (at[0..shown], rects[0..shown]) |e, br| {
+            const b = list[e];
             var buf: [256]u8 = undefined;
-            const s = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 160, &buf);
+            const s = ui.fit(f, barLabel(b), 160, &buf);
             if (u.event == .press and u.event.press.button == c.BTN_MIDDLE and br.contains(u.pointer)) {
                 u.event = .none;
-                app.openInTab(b.uri);
+                if (b.folder) app.openFolderInTabs(e) else app.openInTab(b.uri);
             }
             if (u.event == .press and u.event.press.button == c.BTN_RIGHT and br.contains(u.pointer)) {
                 u.event = .none;
-                app.openBookmarkMenu(i, u.pointer);
+                app.openBookmarkMenu(e, u.pointer);
             }
             // While dragged, the button is not pressed: it is not let go
             // on itself.
-            if (app.flatButton(Id.of("bookmark", i), br, app.favicons.get(b.uri), s) and app.bar_drag == null) app.openBookmark(i);
+            const id = Id.of("bookmark", e);
+            if (app.flatButton(id, br, app.barIcon(b), s) and app.bar_drag == null) {
+                if (b.folder) {
+                    u.menu_button = id;
+                    app.openFolderMenu(br, e);
+                } else app.openBookmark(e);
+            }
         }
-        if (shown < list.len) {
+        if (into) |k| if (u.painting()) u.canvas().outline(rects[k], u.theme.palette.focus);
+        if (rest < list.len) {
             const mr: Rect = .{ .x = r.x + r.w - more_w, .y = r.y, .w = more_w, .h = r.h };
             if (u.event == .press and u.event.press.button == c.BTN_LEFT and mr.contains(u.pointer)) {
                 u.event = .none;
                 u.menu_button = Id.of("bookmarks-more", 0);
-                app.openBookmarkList(mr, shown);
+                app.openBookmarkList(mr, rest);
             }
             _ = app.flatButton(Id.of("bookmarks-more", 0), mr, null, "»");
         }
+        // A right click on the bar between its buttons adds a folder.
+        if (u.event == .press and u.event.press.button == c.BTN_RIGHT and r.contains(u.pointer)) {
+            u.event = .none;
+            app.menus.close();
+            const items = app.menus.alloc().dupe(menu.Item, &.{.{ .label = "New Folder…", .id = new_folder }}) catch return;
+            app.menu_for = .bookmarks;
+            app.menus.open(app.win, .{ .anchor = .{ u.pointer.x, u.pointer.y, 1, 1 } }, items, 0, null, app.menuTarget());
+        }
     }
 
-    /// A menu, below `under`, of the bookmarks from `from` on.
+    /// What the bookmarks bar shows of entry `b`.
+    fn barLabel(b: Bookmark) []const u8 {
+        return if (b.title.len > 0) b.title else b.uri;
+    }
+
+    /// The icon the bookmarks bar shows for entry `b`: a folder's, or its
+    /// page's once the browser has seen it.
+    fn barIcon(app: *App, b: Bookmark) ?*toolkit.raster.Image {
+        return if (b.folder) app.icons.get(.folder, true) else app.favicons.get(b.uri);
+    }
+
+    /// A menu, below `under`, of the bookmarks and folders on the bar
+    /// from entry `from` on.
     fn openBookmarkList(app: *App, under: Rect, from: usize) void {
         app.menus.close();
-        const a = app.menus.alloc();
-        const list = app.bookmarks.items.items[from..];
-        const items = a.alloc(menu.Item, list.len) catch return;
-        const f = app.ui.theme.fonts.normal;
-        for (list, items, from..) |b, *m, i| {
-            const buf = a.create([256]u8) catch return;
-            m.* = .{ .label = ui.fit(f, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = 1 + i };
-        }
+        const items = app.bookmarkEntries(app.menus.alloc(), from, 0) catch return;
         app.menu_for = .bookmarks;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
     }
 
-    /// The menu of bookmark `i` on the bookmarks toolbar, at `at`.
+    /// A menu, below `under`, of folder `f`'s bookmarks.
+    fn openFolderMenu(app: *App, under: Rect, f: usize) void {
+        app.menus.close();
+        const items = app.folderItems(app.menus.alloc(), f, 0) catch return;
+        app.menu_for = .bookmarks;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// Opens the bookmarks in folder `f`, not in the folders in it, in
+    /// new tabs, behind the one shown.
+    fn openFolderInTabs(app: *App, f: usize) void {
+        const bm = &app.bookmarks;
+        var i = f + 1;
+        while (i < bm.end(f)) : (i = bm.end(i)) if (!bm.items.items[i].folder) app.openInTab(bm.items.items[i].uri);
+    }
+
+    /// The menu of bookmark or folder `i` on the bookmarks toolbar, at
+    /// `at`.
     fn openBookmarkMenu(app: *App, i: usize, at: ui.Point) void {
         app.menus.close();
         const a = app.menus.alloc();
-        const n = app.bookmarks.items.items.len;
-        const items = a.dupe(menu.Item, &.{
+        const bm = &app.bookmarks;
+        const folder = bm.items.items[i].folder;
+        const open = [_]menu.Item{
             .{ .label = "Open", .id = @intFromEnum(BookmarkAction.open) },
             .{ .label = "Open in New Tab", .id = @intFromEnum(BookmarkAction.open_tab) },
+        };
+        const open_all = [_]menu.Item{
+            .{ .label = "Open All in Tabs", .id = @intFromEnum(BookmarkAction.open_tab), .enabled = hasBookmarks(bm, i) },
+        };
+        const items = std.mem.concat(a, menu.Item, &.{ if (folder) &open_all else &open, &.{
             .{ .separator = true },
             .{ .label = "Edit…", .id = @intFromEnum(BookmarkAction.edit) },
             .{ .label = "Move Left", .id = @intFromEnum(BookmarkAction.left), .enabled = i > 0 },
-            .{ .label = "Move Right", .id = @intFromEnum(BookmarkAction.right), .enabled = i + 1 < n },
+            .{ .label = "Move Right", .id = @intFromEnum(BookmarkAction.right), .enabled = bm.end(i) < bm.items.items.len },
+            .{ .label = "New Folder…", .id = @intFromEnum(BookmarkAction.new_folder) },
             .{ .separator = true },
             .{ .label = "Delete", .id = @intFromEnum(BookmarkAction.delete) },
-        }) catch return;
+        } }) catch return;
         app.menu_for = .{ .bookmark = i };
         app.menus.open(app.win, .{ .anchor = .{ at.x, at.y, 1, 1 } }, items, 0, null, app.menuTarget());
     }
 
-    /// Shows the dialog that edits bookmark `i`, over the page.
-    fn editBookmark(app: *App, i: usize) void {
+    /// Whether folder `f` holds a bookmark of its own.
+    fn hasBookmarks(bm: *const Bookmarks, f: usize) bool {
+        var i = f + 1;
+        while (i < bm.end(f)) : (i = bm.end(i)) if (!bm.items.items[i].folder) return true;
+        return false;
+    }
+
+    /// Shows the dialog that edits bookmark or folder `i`, or, when
+    /// null, names a new folder, over the page.
+    fn editBookmark(app: *App, i: ?usize) void {
         app.closeEditor();
-        const b = app.bookmarks.items.items[i];
-        app.editor = bookmark_editor.Editor.init(gpa, &app.ui, i, b.title, b.uri) catch return;
+        app.editor = bookmark_editor.Editor.init(gpa, &app.ui, &app.bookmarks, i) catch return;
         app.menus.close();
         app.closeCompletion();
         _ = app.platform.input(.leave);
@@ -1265,16 +1367,33 @@ pub const App = struct {
         app.win.redraw();
     }
 
-    /// Saves the editor's name and address to its bookmark, or says why
-    /// it cannot.
+    /// Saves the editor's name, address and folder to its bookmark, or
+    /// names its folder, or says why it cannot.
     fn saveEdit(app: *App) void {
         const ed = &(app.editor orelse return);
+        const bm = &app.bookmarks;
+        const name = std.mem.trim(u8, ed.name.text.items, " ");
+        if (ed.folder) {
+            // Where it goes, before a new one is added after all.
+            const into = ed.chosenFolder(bm);
+            const done: error{ OutOfMemory, Duplicate, Empty }!usize = if (ed.index) |i| (if (bm.update(i, "", name)) i else |e| e) else bm.addFolder(name);
+            const i = done catch |e| {
+                ed.problem = switch (e) {
+                    error.Empty => "Enter a name.",
+                    error.Duplicate, error.OutOfMemory => return,
+                };
+                return;
+            };
+            bm.setFolder(i, into);
+            return app.closeEditor();
+        }
+        const i = ed.index.?;
         const uri = url.fromEntry(gpa, std.mem.trim(u8, ed.address.text.items, " "), app.home, app.settings.searchPrefix()) catch return orelse {
             ed.problem = "Enter an address.";
             return;
         };
         defer gpa.free(uri);
-        app.bookmarks.update(ed.index, uri, std.mem.trim(u8, ed.name.text.items, " ")) catch |e| {
+        bm.update(i, uri, name) catch |e| {
             ed.problem = switch (e) {
                 error.Duplicate => "Another bookmark has that address.",
                 error.Empty => "Enter an address.",
@@ -1282,6 +1401,7 @@ pub const App = struct {
             };
             return;
         };
+        bm.setFolder(i, ed.chosenFolder(bm));
         app.closeEditor();
     }
 
@@ -1294,9 +1414,11 @@ pub const App = struct {
         app.win.redraw();
     }
 
-    fn moveBookmark(app: *App, from: usize, to: usize) void {
+    /// Moves entry `from` on the bar to before entry `to`, or, with
+    /// `into`, into that folder.
+    fn moveBookmark(app: *App, from: usize, to: usize, into: ?usize) void {
         app.closeEditor();
-        app.bookmarks.move(from, to);
+        if (into) |f| app.bookmarks.setFolder(from, f) else app.bookmarks.moveTo(from, to, 0);
         app.win.redraw();
     }
 
@@ -2421,10 +2543,17 @@ pub const App = struct {
             },
             .bookmark => |b| if (chosen) |i| switch (@as(BookmarkAction, @enumFromInt(i))) {
                 .open => app.openBookmark(b),
-                .open_tab => app.openInTab(app.bookmarks.items.items[b].uri),
+                .open_tab => if (app.bookmarks.items.items[b].folder) app.openFolderInTabs(b) else app.openInTab(app.bookmarks.items.items[b].uri),
                 .edit => app.editBookmark(b),
-                .left => app.moveBookmark(b, b - 1),
-                .right => app.moveBookmark(b, b + 1),
+                // Before the entry on the bar before it, or after the one
+                // after it.
+                .left => {
+                    var p: usize = 0;
+                    while (app.bookmarks.end(p) < b) p = app.bookmarks.end(p);
+                    app.moveBookmark(b, p, null);
+                },
+                .right => app.moveBookmark(b, app.bookmarks.end(app.bookmarks.end(b)), null),
+                .new_folder => app.editBookmark(null),
                 .delete => {
                     app.closeEditor();
                     app.bookmarks.remove(b);
@@ -2438,6 +2567,7 @@ pub const App = struct {
     fn chooseBookmarks(app: *App, i: usize) void {
         if (i == 0) return app.toggleBookmark();
         if (i == edit_page) return app.editBookmark(app.bookmarks.find(app.tab().uri()) orelse return);
+        if (i == new_folder) return app.editBookmark(null);
         app.openBookmark(i - 1);
     }
 

@@ -22,6 +22,8 @@ pub const Name = enum {
     @"non-starred",
     @"go-home",
     @"open-menu",
+    // A folder on the bookmarks bar.
+    folder,
     // The blocker's switch: on and off for the site.
     @"security-high",
     @"security-low",
