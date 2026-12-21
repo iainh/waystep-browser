@@ -92,20 +92,34 @@ pub const Platform = struct {
 
     /// Shows `page` over the page shown at `r`, laid out, as a pop-up
     /// is: it renders at that size, and the input over it is its own.
+    /// It shows at a new size once it has drawn a frame at that size
+    /// (see `renderBuffer`), so a frame of the old one is never
+    /// stretched to fit.
     pub fn showPopup(self: *Platform, page: *Page, r: ui.Rect) void {
         const first = self.popup != page;
         if (!first and std.meta.eql(r, self.popup_rect)) return;
         self.popup = page;
         self.popup_rect = r;
-        page.embed.place(r);
         if (page.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);
         c.wpe_view_resized(page.view, r.w, r.h);
+        if (page.shown) |b| if (self.fits(b, r)) {
+            page.embed.place(r);
+            if (first) if (c.wpe_buffer_get_user_data(b)) |data| page.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
+        };
         if (first) {
-            if (page.shown) |b| if (c.wpe_buffer_get_user_data(b)) |data| page.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
             c.wpe_view_map(page.view);
             if (self.active) |a| c.wpe_view_focus_out(a.view);
             c.wpe_view_focus_in(page.view);
         }
+    }
+
+    /// Whether buffer `b` is drawn for `r` of the window, at the scale
+    /// pages render at, give or take rounding.
+    fn fits(self: *const Platform, b: *c.WPEBuffer, r: ui.Rect) bool {
+        const s = if (self.scale > 0) self.scale else 1;
+        const dw = @as(f64, @floatFromInt(c.wpe_buffer_get_width(b))) - @as(f64, @floatFromInt(r.w)) * s;
+        const dh = @as(f64, @floatFromInt(c.wpe_buffer_get_height(b))) - @as(f64, @floatFromInt(r.h)) * s;
+        return @abs(dw) < 2 and @abs(dh) < 2;
     }
 
     /// Hides the pop-up; its page is the caller's to destroy.
@@ -421,7 +435,10 @@ pub const Platform = struct {
             pl.focus(pl.win.focused);
         }
         const is_popup = pl.popup == p and pl.popup_rect.w > 0;
-        if (!is_popup and (pl.active != p or pl.rect.w <= 0 or pl.rect.h <= 0)) {
+        // A pop-up's frame drawn for a size it no longer has is passed
+        // over: the one for its new size comes next.
+        const stale = is_popup and !pl.fits(b, pl.popup_rect);
+        if (stale or (!is_popup and (pl.active != p or pl.rect.w <= 0 or pl.rect.h <= 0))) {
             // Hidden: WebKit may go on.
             c.wpe_view_buffer_rendered(v, b);
             c.wpe_view_buffer_released(v, b);
@@ -431,6 +448,7 @@ pub const Platform = struct {
         if (p.shown) |old| c.g_object_unref(old);
         p.shown = b;
         p.awaiting_frame = true;
+        if (is_popup) p.embed.place(pl.popup_rect);
         p.embed.attach(wl);
         return 1;
     }

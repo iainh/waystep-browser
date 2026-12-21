@@ -1654,7 +1654,13 @@ pub const App = struct {
                 u.event = .none;
                 continue;
             }
-            if (app.imageButton(Id.of("addon-action", i), r, a.action.icon, short, .{ .enabled = a.action.enabled })) addons.actionClicked(e, a);
+            // One with a pop-up opens it on the press, as a menu opens,
+            // and shows pushed while it is open.
+            const id = Id.of("addon-action", i);
+            const has_popup = a.action.popup.len > 0;
+            const open = e.popup_addon == a or e.popup_pending == a;
+            if (open) u.menu_button = id else if (u.menu_button == id) u.menu_button = null;
+            if (app.imageButton(id, r, a.action.icon, short, .{ .enabled = a.action.enabled, .menu = has_popup })) addons.actionClicked(e, a);
             if (a.action.badge.len > 0 and u.painting()) {
                 const f = u.theme.fonts.normal;
                 var buf: [256]u8 = undefined;

@@ -72,6 +72,42 @@ if (isPage && cfg.background && topName().startsWith("waystep-view-") && topName
     cfg.name = topName();
 }
 if (isPage && window === window.top && cfg.name) window.name = cfg.name;
+// The browser sizes its pop-up to the page in it. Asked once
+// (measure_js), this answers with the page's size, null while it loads,
+// and from then on tells each change as soon as the page lays out: its
+// natural width, and its height at that width.
+if (isPage && window === window.top) {
+    const measure = () => {
+        const d = document.documentElement, b = document.body;
+        if (!d || document.readyState === "loading") return null;
+        const old = d.style.width;
+        d.style.width = "max-content";
+        const w = Math.ceil(Math.max(d.getBoundingClientRect().width, b ? b.scrollWidth : 0));
+        let h = 0;
+        if (b) {
+            const cs = getComputedStyle(b);
+            h = Math.ceil(b.getBoundingClientRect().height + parseFloat(cs.marginTop) + parseFloat(cs.marginBottom));
+        }
+        if (!h) h = d.scrollHeight;
+        d.style.width = old;
+        return [w, h];
+    };
+    let sizing = null;
+    Object.defineProperty(window, "__waystepSizePopup", { value: () => {
+        if (!sizing) {
+            sizing = new ResizeObserver(() => {
+                const size = measure();
+                if (size) call("popup.size", size).catch(() => {});
+            });
+            const watch = () => {
+                sizing.observe(document.documentElement);
+                if (document.body) sizing.observe(document.body);
+            };
+            if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watch, { once: true }); else watch();
+        }
+        return measure();
+    } });
+}
 let ready = hello();
 if (!isPage) {
     Object.defineProperty(window, "__waystepFrame", { value: frame });

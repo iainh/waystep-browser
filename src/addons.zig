@@ -2851,6 +2851,17 @@ fn callLog(cl: *Call) !Answer {
     return .now;
 }
 
+/// The pop-up's page has a new size (see measure_js).
+fn callPopupSize(cl: *Call) !Answer {
+    const e = cl.e;
+    if (e.popup != cl.frame.view or !cl.frame.top) return .now;
+    // It tells each change itself now.
+    if (e.popup_timer != 0) _ = c.g_source_remove(e.popup_timer);
+    e.popup_timer = 0;
+    setPopupSize(e, @intCast(std.math.clamp(try cl.int(0), 0, popup_max[0])), @intCast(std.math.clamp(try cl.int(1), 0, popup_max[1])));
+    return .now;
+}
+
 fn callMissing(cl: *Call) !Answer {
     cl.addon.logOnce("looks for browser.{s}, which is not there", try cl.str(0));
     return .now;
@@ -5851,6 +5862,7 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "bye", callBye },
     .{ "log", callLog },
     .{ "missing", callMissing },
+    .{ "popup.size", callPopupSize },
     .{ "unsupported", callUnsupported },
     .{ "unsupported-listener", callUnsupportedListener },
     .{ "runtime.sendMessage", rtSendMessage },
@@ -6015,7 +6027,8 @@ fn onExtensionLoad(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, v: *View) cal
             return;
         }
     }
-    if (event == c.WEBKIT_LOAD_FINISHED and v.kind == .popup) measurePopup(v.e);
+    // Its page script reports the pop-up's size once it has one.
+    if ((event == c.WEBKIT_LOAD_COMMITTED or event == c.WEBKIT_LOAD_FINISHED) and v.kind == .popup) measurePopup(v.e);
 }
 
 fn onExtensionPolicy(_: *c.WebKitWebView, d: *c.WebKitPolicyDecision, kind: c.WebKitPolicyDecisionType, v: *View) callconv(.c) c.gboolean {
@@ -6127,8 +6140,8 @@ fn showPopup(e: *Engine, a: *AddOn, v: *View) void {
     e.popup = v;
     e.popup_addon = a;
     e.popup_size = .{ 1, 1 };
-    // It is sized to its content as that changes, soon enough that it
-    // seems to open at its size.
+    // It is sized to its content as that changes, which its page script
+    // tells once it can (see measure_js); until then it is asked.
     e.popup_timer = c.g_timeout_add(100, &onPopupTimer, e);
     e.app.redraw();
 }
@@ -6153,15 +6166,9 @@ fn onPopupTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
     return 1;
 }
 
-const measure_js =
-    \\(() => { const d = document.documentElement, b = document.body; if (!d) return [0, 0];
-    \\ const old = d.style.width; d.style.width = "max-content";
-    \\ let w = Math.ceil(Math.max(d.getBoundingClientRect().width, b ? b.scrollWidth : 0));
-    \\ let h = 0; if (b) { const cs = getComputedStyle(b); h = Math.ceil(b.getBoundingClientRect().height + parseFloat(cs.marginTop) + parseFloat(cs.marginBottom)); }
-    \\ if (!h) h = d.scrollHeight;
-    \\ d.style.width = old;
-    \\ return [w, h]; })()
-;
+/// Asks the pop-up's page script for its page's size, null while it is
+/// loading, and to tell each change from then on ("popup.size").
+const measure_js = "window.__waystepSizePopup ? window.__waystepSizePopup() : null";
 
 fn measurePopup(e: *Engine) void {
     const v = e.popup orelse return;
@@ -6174,12 +6181,17 @@ fn onMeasured(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callco
     defer c.g_object_unref(val);
     const v = e.popup orelse return;
     if (@as(?*anyopaque, @ptrCast(src)) != @as(?*anyopaque, @ptrCast(v.wv))) return;
+    if (c.jsc_value_is_array(val) == 0) return;
     const wv = c.jsc_value_object_get_property_at_index(val, 0);
     defer c.g_object_unref(wv);
     const hv = c.jsc_value_object_get_property_at_index(val, 1);
     defer c.g_object_unref(hv);
-    const w = std.math.clamp(c.jsc_value_to_int32(wv), 40, popup_max[0]);
-    const h = std.math.clamp(c.jsc_value_to_int32(hv), 20, popup_max[1]);
+    setPopupSize(e, c.jsc_value_to_int32(wv), c.jsc_value_to_int32(hv));
+}
+
+fn setPopupSize(e: *Engine, width: i32, height: i32) void {
+    const w = std.math.clamp(width, 40, popup_max[0]);
+    const h = std.math.clamp(height, 20, popup_max[1]);
     if (w == e.popup_size[0] and h == e.popup_size[1]) return;
     e.popup_size = .{ w, h };
     e.app.redraw();

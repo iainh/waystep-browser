@@ -290,8 +290,9 @@ An add-on's background page runs hidden for as long as it is on. Its
 content scripts run on the pages its manifest names, in a world of
 their own, and its pages are served from `waystep-extension://`. One
 with a toolbar button shows it after the address field, with its badge;
-a click opens its pop-up under the button (Escape or a click elsewhere
-closes it) or tells the add-on. Its menu items join a page's context
+pressing it opens its pop-up under the button, at the size its page
+lays out at, which follows the page as it changes (Escape or a click
+elsewhere closes it), or tells the add-on. Its menu items join a page's context
 menu, in a submenu named after it when there are several, and its
 keyboard shortcuts work when the browser does not use the keys itself.
 Its background page opens its pop-up and the tabs of its own pages, so
