@@ -2751,20 +2751,22 @@ const audio_shim =
 /// Adds the scripts every page needs to `ucm`; call again after its
 /// scripts are removed.
 pub fn addPageScripts(ucm: *c.WebKitUserContentManager) void {
-    if (scrollbar_sheet) |s| c.webkit_user_content_manager_add_style_sheet(ucm, s);
+    if (page_sheet) |s| c.webkit_user_content_manager_add_style_sheet(ucm, s);
     if (!no_audio_sink) return;
     const s = c.webkit_user_script_new(audio_shim, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, null, null) orelse return;
     defer c.webkit_user_script_unref(s);
     c.webkit_user_content_manager_add_script(ucm, s);
 }
 
-/// Draws pages' scrollbars as the toolkit draws its scrollers: an arrow
-/// button at each end, a trough, and a knob with grip lines. It is a
-/// user style sheet, so a page that styles its own scrollbars keeps them.
-var scrollbar_sheet: ?*c.WebKitUserStyleSheet = null;
+/// Gives pages the toolkit's look: scrollbars drawn as its scrollers
+/// are, with an arrow button at each end, a trough, and a knob with
+/// grip lines; form controls in the accent; and text selected as the
+/// toolkit's fields select it. It is a user style sheet, so a page that
+/// styles these itself keeps its own.
+var page_sheet: ?*c.WebKitUserStyleSheet = null;
 
-/// Makes `scrollbar_sheet` in `pal`'s colours.
-fn makeScrollbarSheet(pal: *const ui.Palette) !void {
+/// Makes `page_sheet` in `pal`'s colours.
+fn makePageSheet(pal: *const ui.Palette) !void {
     // A colour's hex digits, after `#` in CSS or `%23` in a data URL.
     const Hex = struct {
         c: @TypeOf(pal.gray),
@@ -2775,12 +2777,16 @@ fn makeScrollbarSheet(pal: *const ui.Palette) !void {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const w = &out.writer;
+    // Form controls take the accent itself, and selected text the
+    // lighter shade the toolkit selects in, its text left as it is.
     // Arrow buttons are 17 pixels along the scrollbar, so the 18th, the
     // line an arrow shares with what follows it towards the trough,
     // comes from that: the other arrow, or the track piece or knob.
     // With nothing to scroll there is neither piece nor knob, so the
     // arrow draws it itself.
     try w.print(
+        \\:root {{ accent-color: #{f}; }}
+        \\::selection {{ background: #{f}; }}
         \\::-webkit-scrollbar {{ width: 18px; height: 18px; }}
         \\::-webkit-scrollbar-corner {{ background: #{f}; }}
         \\::-webkit-scrollbar-button {{ display: none; width: 17px; height: 17px; border: 1px solid #{f}; }}
@@ -2793,7 +2799,7 @@ fn makeScrollbarSheet(pal: *const ui.Palette) !void {
         \\::-webkit-scrollbar-thumb:vertical {{ min-height: 17px; }}
         \\::-webkit-scrollbar-thumb:horizontal {{ min-width: 17px; }}
         \\
-    , .{ Hex{ .c = pal.gray }, Hex{ .c = pal.face.edge }, Hex{ .c = pal.face_pushed.edge }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.face.edge } });
+    , .{ Hex{ .c = pal.accent_bottom }, Hex{ .c = pal.selection }, Hex{ .c = pal.gray }, Hex{ .c = pal.face.edge }, Hex{ .c = pal.face_pushed.edge }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.face.edge } });
     // Where the arrows sit, as the toolkit's scrollers put them: one at
     // each end, or together at the bottom or the left with the trough
     // closed by an outline at the other end. Each shown button's border
@@ -2838,7 +2844,7 @@ fn makeScrollbarSheet(pal: *const ui.Palette) !void {
     }
     const css = try out.toOwnedSliceSentinel(0);
     defer gpa.free(css);
-    scrollbar_sheet = c.webkit_user_style_sheet_new(css.ptr, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_STYLE_LEVEL_USER, null, null);
+    page_sheet = c.webkit_user_style_sheet_new(css.ptr, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_STYLE_LEVEL_USER, null, null);
 }
 
 /// Whether GStreamer has the audio sink WebKit plays media through.
@@ -2912,6 +2918,8 @@ pub fn main(init: std.process.Init) !void {
     const lib = try gpa.create(toolkit.font.Library);
     lib.* = try toolkit.font.Library.init(gpa, .{});
     var u = try ui.Context.init(gpa, lib, cfg);
+    // The accent the user chose for every WayStep program.
+    u.theme.palette = .withAccent(ui.readAccent(gpa, init.io, init.environ_map));
     const bar_h = @divTrunc(u.theme.metrics.button_height * 4, 3);
     app.* = .{
         .disp = undefined,
@@ -2982,7 +2990,7 @@ pub fn main(init: std.process.Init) !void {
     no_audio_sink = !hasAudioSink();
     if (no_audio_sink) std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
     guardMedia(app.web_settings);
-    makeScrollbarSheet(&app.ui.theme.palette) catch std.log.warn("pages' scrollbars are drawn WebKit's way: out of memory", .{});
+    makePageSheet(&app.ui.theme.palette) catch std.log.warn("pages keep WebKit's look: out of memory", .{});
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them; in

@@ -47,6 +47,7 @@ pub const Window = struct {
             .addons = undefined,
         };
         errdefer w.ui.deinit();
+        w.ui.theme.palette = app.ui.theme.palette;
         w.page = try settings.Page.init(gpa, &w.ui, &app.settings);
         errdefer w.page.deinit(gpa);
         w.addons = try addons_page.Page.init(gpa, &w.ui);
