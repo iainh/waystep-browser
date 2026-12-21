@@ -76,6 +76,35 @@ let ready = hello();
 if (!isPage) {
     Object.defineProperty(window, "__waystepFrame", { value: frame });
     Object.defineProperty(window, "__waystepReady", { get: () => ready });
+    // The browser makes content scripts' import(x) call this, from the
+    // add-on file `from` (routeImports). WebKit holds such an import to
+    // the page's content security policy, which Firefox does not; so
+    // when the policy refuses one of the add-on's own modules, it is
+    // fetched, which the policy leaves to this world, and run as a
+    // script. A module that imports or exports cannot run so, and fails
+    // as it would have.
+    const imported = new Map();
+    const AsyncFunction = (async () => {}).constructor;
+    Object.defineProperty(window, "__waystepImport", { value: (from, spec) => {
+        let url = String(spec);
+        try {
+            if (/^\.{0,2}\//.test(url)) url = new URL(url, new URL(from, base)).href;
+        } catch (e) {
+            return Promise.reject(e);
+        }
+        return import(url).catch((err) => {
+            if (!url.startsWith(base)) throw err;
+            if (!imported.has(url)) {
+                imported.set(url, fetch(url).then((r) => r.ok ? r.text() : Promise.reject(err))
+                    .then((text) => new AsyncFunction("\"use strict\";" + text + "\n//# sourceURL=" + url)())
+                    .then(() => Object.freeze(Object.create(null, { [Symbol.toStringTag]: { value: "Module" } }))));
+            }
+            return imported.get(url).catch((e) => {
+                report(e);
+                throw err;
+            });
+        });
+    } });
     // The browser sees only the top frame load; a frame within tells
     // it, for webNavigation.
     if (window !== window.top && perms.has("webNavigation")) {

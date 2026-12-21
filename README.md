@@ -299,6 +299,13 @@ they share its web process and reach each other's windows
 (`extension.getViews` and `getBackgroundPage`). Turning it off closes
 the tabs showing its pages.
 
+As in Firefox, a page's content security policy does not stop an
+add-on's content scripts importing its own modules (`import()`), so
+long as a module has no `import` or `export` statements of its own.
+The policy still decides whether the page may frame the add-on's
+pages: on sites whose `frame-src` leaves them out, such as GitHub,
+those frames stay empty, which hides 1Password's menu there.
+
 They have `runtime` (messages and ports), `extension`, `i18n`,
 `storage` (`local`, `sync` and `session`), `tabs` (including
 `executeScript`, `insertCSS` and `sendMessage`), `scripting`

@@ -166,6 +166,8 @@ pub const AddOn = struct {
     granted: std.ArrayList([]const u8) = .empty,
     /// Its files read so far, by path, kept for its content scripts.
     files: std.StringHashMapUnmanaged([:0]const u8) = .empty,
+    /// The same, made ready for its content-script world (contentScript).
+    content_files: std.StringHashMapUnmanaged([:0]const u8) = .empty,
     /// Calls already logged as unsupported, so each shows once.
     logged: std.StringHashMapUnmanaged(void) = .empty,
 
@@ -190,6 +192,18 @@ pub const AddOn = struct {
         const z = a.allocator().dupeSentinel(u8, data, 0) catch return null;
         const k = a.allocator().dupe(u8, p) catch return null;
         a.files.put(a.allocator(), k, z) catch return null;
+        return z;
+    }
+
+    /// Its file `path` as a script for its content-script world, its
+    /// dynamic imports routed as `routeImports` says; read once and kept.
+    pub fn contentScript(a: *AddOn, path: []const u8) ?[:0]const u8 {
+        const p = std.mem.trimStart(u8, path, "/");
+        if (a.content_files.get(p)) |s| return s;
+        const src = a.file(p) orelse return null;
+        const z = (routeImports(a.allocator(), src, p) catch return null) orelse src;
+        const k = a.allocator().dupe(u8, p) catch return null;
+        a.content_files.put(a.allocator(), k, z) catch return null;
         return z;
     }
 
@@ -1058,6 +1072,169 @@ test corsTags {
     }
 }
 
+/// Content script `src` (the add-on's file `path`) with each dynamic
+/// `import(x)` made `__waystepImport("path", x)`, which the content-script
+/// world defines (addon_api.js): WebKit holds those imports to the page's
+/// content security policy, which Firefox does not, so the add-on's own
+/// modules need another way in. Null when there is none. Strings,
+/// comments, template text and regular expressions are skipped; whether
+/// a '/' starts a regular expression is judged by what precedes it, as
+/// a minifier's output needs.
+fn routeImports(a: Allocator, src: []const u8, path: []const u8) !?[:0]u8 {
+    if (std.mem.indexOf(u8, src, "import") == null) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    // Where src has been copied to out up to.
+    var copied: usize = 0;
+    // The last character of code before the current one, past spaces and
+    // comments, and the word it ended, if any.
+    var prev: u8 = 0;
+    var prev_word: []const u8 = "";
+    // The brace depths at which open template literals' ${ } end.
+    var templates: [32]u32 = undefined;
+    var n_templates: usize = 0;
+    var depth: u32 = 0;
+    var i: usize = 0;
+    while (i < src.len) {
+        const ch = src[i];
+        if (ch == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+            continue;
+        }
+        if (ch == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            i = if (std.mem.indexOfPos(u8, src, i + 2, "*/")) |e| e + 2 else src.len;
+            continue;
+        }
+        if (std.ascii.isWhitespace(ch)) {
+            i += 1;
+            continue;
+        }
+        if (ch == '\'' or ch == '"') {
+            i = skipQuoted(src, i + 1, ch);
+        } else if (ch == '`' or (ch == '}' and n_templates > 0 and templates[n_templates - 1] == depth)) {
+            // Template text, from its start or the end of a ${ }, to
+            // its end or the next ${.
+            if (ch == '}') n_templates -= 1;
+            i += 1;
+            prev = '`';
+            while (i < src.len and src[i] != '`') : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                } else if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '{') {
+                    if (n_templates == templates.len) return null;
+                    templates[n_templates] = depth;
+                    n_templates += 1;
+                    i += 1;
+                    prev = '{';
+                    break;
+                }
+            }
+            i += 1;
+            prev_word = "";
+            continue;
+        } else if (ch == '/' and regexMayStart(prev, prev_word)) {
+            i += 1;
+            var class = false;
+            while (i < src.len and src[i] != '\n' and (class or src[i] != '/')) : (i += 1) {
+                if (src[i] == '\\') i += 1 else if (src[i] == '[') class = true else if (src[i] == ']') class = false;
+            }
+            i += 1;
+            while (i < src.len and identChar(src[i])) i += 1;
+            // A value, as a closing bracket ends one: a '/' next divides.
+            prev = ')';
+            prev_word = "";
+            continue;
+        } else if (identChar(ch)) {
+            const start = i;
+            while (i < src.len and identChar(src[i])) i += 1;
+            const word = src[start..i];
+            var j = i;
+            while (j < src.len and std.ascii.isWhitespace(src[j])) j += 1;
+            if (std.mem.eql(u8, word, "import") and prev != '.' and j < src.len and src[j] == '(') {
+                try out.appendSlice(a, src[copied..start]);
+                try out.appendSlice(a, "__waystepImport(");
+                const quoted = try std.json.Stringify.valueAlloc(a, path, .{});
+                defer a.free(quoted);
+                try out.appendSlice(a, quoted);
+                try out.append(a, ',');
+                copied = j + 1;
+                i = j + 1;
+                prev = '(';
+                prev_word = "";
+                continue;
+            }
+            prev = src[i - 1];
+            prev_word = word;
+            continue;
+        } else {
+            if (ch == '{') depth += 1;
+            if (ch == '}') depth -|= 1;
+            i += 1;
+        }
+        prev = ch;
+        prev_word = "";
+    }
+    if (copied == 0) {
+        out.deinit(a);
+        return null;
+    }
+    try out.appendSlice(a, src[copied..]);
+    return try out.toOwnedSliceSentinel(a, 0);
+}
+
+/// Where a string quoted by `q` that starts at `i` ends.
+fn skipQuoted(src: []const u8, start: usize, q: u8) usize {
+    var i = start;
+    while (i < src.len and src[i] != q and src[i] != '\n') : (i += 1) {
+        if (src[i] == '\\') i += 1;
+    }
+    return i + 1;
+}
+
+fn identChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$' or ch >= 0x80;
+}
+
+/// Whether a '/' after `prev` (ending `word`, if a word) starts a
+/// regular expression rather than dividing.
+fn regexMayStart(prev: u8, word: []const u8) bool {
+    if (word.len > 0) {
+        const keywords = [_][]const u8{ "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await" };
+        for (keywords) |k| if (std.mem.eql(u8, word, k)) return true;
+        return false;
+    }
+    return switch (prev) {
+        ')', ']', '"', '\'', '`' => false,
+        else => true,
+    };
+}
+
+test routeImports {
+    const ta = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "let q=async r=>import(r);", "let q=async r=>__waystepImport(\"a/b.js\",r);" },
+        .{ "await import ( './m.js' )", "await __waystepImport(\"a/b.js\", './m.js' )" },
+        // Not dynamic imports: a property, import.meta, a word that
+        // contains it, and text.
+        .{ "x.import(1);import.meta;reimport(2);\"import(3)\";'import(4)';// import(5)\n/* import(6) */`import(7)`", "" },
+        // Regular expressions and division.
+        .{ "a=/import(/g;b=c/d/import(e)", "a=/import(/g;b=c/d/__waystepImport(\"a/b.js\",e)" },
+        .{ "a=/[/]import(/;f()/2/import(x)", "a=/[/]import(/;f()/2/__waystepImport(\"a/b.js\",x)" },
+        .{ "return/'/.test(s)&&import(u)", "return/'/.test(s)&&__waystepImport(\"a/b.js\",u)" },
+        // Template literals, with code in ${ } and braces in it.
+        .{ "`a${ {b:1}.b + import(c) }import(d)`;import(e)", "`a${ {b:1}.b + __waystepImport(\"a/b.js\",c) }import(d)`;__waystepImport(\"a/b.js\",e)" },
+        .{ "`${`${x}`}import(y)`", "" },
+        .{ "s='it\\'s';import(z)", "s='it\\'s';__waystepImport(\"a/b.js\",z)" },
+    };
+    for (cases) |cs| {
+        const got = try routeImports(ta, cs[0], "a/b.js");
+        defer if (got) |g| ta.free(g);
+        if (cs[1].len == 0) {
+            try std.testing.expect(got == null);
+        } else try std.testing.expectEqualStrings(cs[1], got.?);
+    }
+}
+
 /// The page for a background given as scripts: each in order.
 fn backgroundPage(a: *AddOn) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1423,7 +1600,7 @@ fn addContentScript(v: *View, a: *AddOn, ar: Allocator, cs: ContentScript) !void
         c.webkit_user_style_sheet_unref(sheet);
     }
     for (cs.js) |f| {
-        const src = a.file(f) orelse {
+        const src = (if (cs.main_world) a.file(f) else a.contentScript(f)) orelse {
             log("[{s}] content script {s} is missing", .{ a.name, f });
             continue;
         };
@@ -3055,7 +3232,7 @@ fn execResult(cl: *Call) !Answer {
 /// The code of `details`, MV2's { code } or { file }.
 fn codeOf(cl: *Call, details: std.json.ObjectMap, key_code: []const u8, key_file: []const u8) ![]const u8 {
     if (fieldStr(details, key_code)) |s| return s;
-    if (fieldStr(details, key_file)) |f| return cl.addon.file(f) orelse cl.fail("Unable to load script: {s}", .{f});
+    if (fieldStr(details, key_file)) |f| return cl.addon.contentScript(f) orelse cl.fail("Unable to load script: {s}", .{f});
     return cl.fail("{s} or {s} must be given", .{ key_code, key_file });
 }
 
@@ -3125,6 +3302,7 @@ fn scriptingTargets(cl: *Call, d: std.json.ObjectMap, list: *std.ArrayList(*Fram
 fn scriptingExecuteScript(cl: *Call) !Answer {
     const d = try cl.obj(0);
     var code: std.ArrayList(u8) = .empty;
+    const main_world = if (fieldStr(d, "world")) |w| std.mem.eql(u8, w, "MAIN") else false;
     if (fieldStr(d, "func")) |func| {
         // The function's source, called with its arguments as JSON.
         const args = field(d, "args");
@@ -3133,13 +3311,14 @@ fn scriptingExecuteScript(cl: *Call) !Answer {
     } else if (field(d, "files") == .array) {
         for (field(d, "files").array.items) |f| {
             if (f != .string) return cl.fail("files must be strings", .{});
-            try code.appendSlice(cl.a, cl.addon.file(f.string) orelse return cl.fail("Unable to load script: {s}", .{f.string}));
+            const src = (if (main_world) cl.addon.file(f.string) else cl.addon.contentScript(f.string)) orelse return cl.fail("Unable to load script: {s}", .{f.string});
+            try code.appendSlice(cl.a, src);
             try code.appendSlice(cl.a, "\n;");
         }
     } else return cl.fail("func or files must be given", .{});
     var targets: std.ArrayList(*Frame) = .empty;
     const t = try scriptingTargets(cl, d, &targets);
-    if (fieldStr(d, "world")) |w| if (std.mem.eql(u8, w, "MAIN")) return runMainWorld(cl, t, code.items);
+    if (main_world) return runMainWorld(cl, t, code.items);
     return runScript(cl, .exec_scripting, targets.items, code.items);
 }
 
