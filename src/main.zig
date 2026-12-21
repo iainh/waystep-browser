@@ -2751,10 +2751,94 @@ const audio_shim =
 /// Adds the scripts every page needs to `ucm`; call again after its
 /// scripts are removed.
 pub fn addPageScripts(ucm: *c.WebKitUserContentManager) void {
+    if (scrollbar_sheet) |s| c.webkit_user_content_manager_add_style_sheet(ucm, s);
     if (!no_audio_sink) return;
     const s = c.webkit_user_script_new(audio_shim, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, null, null) orelse return;
     defer c.webkit_user_script_unref(s);
     c.webkit_user_content_manager_add_script(ucm, s);
+}
+
+/// Draws pages' scrollbars as the toolkit draws its scrollers: an arrow
+/// button at each end, a trough, and a knob with grip lines. It is a
+/// user style sheet, so a page that styles its own scrollbars keeps them.
+var scrollbar_sheet: ?*c.WebKitUserStyleSheet = null;
+
+/// Makes `scrollbar_sheet` in `pal`'s colours.
+fn makeScrollbarSheet(pal: *const ui.Palette) !void {
+    // A colour's hex digits, after `#` in CSS or `%23` in a data URL.
+    const Hex = struct {
+        c: @TypeOf(pal.gray),
+        pub fn format(h: @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.print("{x:0>2}{x:0>2}{x:0>2}", .{ h.c.r, h.c.g, h.c.b });
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    // Arrow buttons are 17 pixels along the scrollbar, so the 18th, the
+    // line an arrow shares with what follows it towards the trough,
+    // comes from that: the other arrow, or the track piece or knob.
+    // With nothing to scroll there is neither piece nor knob, so the
+    // arrow draws it itself.
+    try w.print(
+        \\::-webkit-scrollbar {{ width: 18px; height: 18px; }}
+        \\::-webkit-scrollbar-corner {{ background: #{f}; }}
+        \\::-webkit-scrollbar-button {{ display: none; width: 17px; height: 17px; border: 1px solid #{f}; }}
+        \\::-webkit-scrollbar-button:active {{ border-color: #{f}; }}
+        \\::-webkit-scrollbar-track-piece:vertical:start {{ border-top: 1px solid #{f}; }}
+        \\::-webkit-scrollbar-track-piece:vertical:end {{ border-bottom: 1px solid #{f}; }}
+        \\::-webkit-scrollbar-track-piece:horizontal:start {{ border-left: 1px solid #{f}; }}
+        \\::-webkit-scrollbar-track-piece:horizontal:end {{ border-right: 1px solid #{f}; }}
+        \\::-webkit-scrollbar-thumb {{ border: 1px solid #{f}; }}
+        \\::-webkit-scrollbar-thumb:vertical {{ min-height: 17px; }}
+        \\::-webkit-scrollbar-thumb:horizontal {{ min-width: 17px; }}
+        \\
+    , .{ Hex{ .c = pal.gray }, Hex{ .c = pal.face.edge }, Hex{ .c = pal.face_pushed.edge }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.face.edge } });
+    // Where the arrows sit, as the toolkit's scrollers put them: one at
+    // each end, or together at the bottom or the left with the trough
+    // closed by an outline at the other end. Each shown button's border
+    // widths (top, right, bottom, left), and those when it is disabled.
+    const Button = struct { at: []const u8, edges: []const u8, disabled: []const u8 };
+    const Layout = struct { track: []const u8, buttons: [2]Button };
+    // Gradients and borders run across the scrollbar: left to right on
+    // a vertical one, top to bottom on a horizontal one.
+    const axes = [_]struct { name: []const u8, across: []const u8, apart: Layout, together: Layout, grip: []const u8, less: []const u8, more: []const u8, box: []const u8 }{
+        .{
+            .name = "vertical",
+            .across = "right",
+            .apart = .{ .track = "0 1px", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 1px 0", .disabled = "1px" }, .{ .at = "end:increment", .edges = "0 1px 1px", .disabled = "1px" } } },
+            .together = .{ .track = "1px 1px 0", .buttons = .{ .{ .at = "end:decrement", .edges = "0 1px 1px", .disabled = "1px" }, .{ .at = "end:increment", .edges = "0 1px 1px", .disabled = "0 1px 1px" } } },
+            .box = "width='8' height='5'", .less = "0,4.5 8,4.5 4,0", .more = "0,0 8,0 4,4.5", .grip = "width='8' height='8'><path d='M0 0h8v1H0zM0 3h8v1H0zM0 6h8v1H0z' fill='%23{f}'/><path d='M0 1h8v1H0zM0 4h8v1H0zM0 7h8v1H0z' fill='%23{f}'/>" },
+        .{
+            .name = "horizontal",
+            .across = "bottom",
+            .apart = .{ .track = "1px 0", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 0 1px 1px", .disabled = "1px" }, .{ .at = "end:increment", .edges = "1px 1px 1px 0", .disabled = "1px" } } },
+            .together = .{ .track = "1px 1px 1px 0", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 0 1px 1px", .disabled = "1px 0 1px 1px" }, .{ .at = "start:increment", .edges = "1px 0 1px 1px", .disabled = "1px" } } },
+            .box = "width='5' height='8'", .less = "4.5,0 4.5,8 0,4", .more = "0,0 0,8 4.5,4", .grip = "width='8' height='8'><path d='M0 0v8h1V0zM3 0v8h1V0zM6 0v8h1V0z' fill='%23{f}'/><path d='M1 0v8h1V0zM4 0v8h1V0zM7 0v8h1V0z' fill='%23{f}'/>" },
+    };
+    inline for (axes) |a| {
+        const grad = "linear-gradient(to " ++ a.across ++ ", #{f}, #{f})";
+        const layout = if (ui.scroller_arrows.* == .together) a.together else a.apart;
+        try w.print("::-webkit-scrollbar-track:" ++ a.name ++ " {{ background: " ++ grad ++ "; border: solid #{f}; border-width: {s}; }}\n", .{ Hex{ .c = pal.trough.top }, Hex{ .c = pal.trough.bottom }, Hex{ .c = pal.outline }, layout.track });
+        for (layout.buttons) |b| try w.print(
+            \\::-webkit-scrollbar-button:{s}:{s} {{ display: block; border-width: {s}; }}
+            \\::-webkit-scrollbar-button:{s}:{s}:disabled {{ border-width: {s}; }}
+            \\
+        , .{ a.name, b.at, b.edges, a.name, b.at, b.disabled });
+        try w.print("::-webkit-scrollbar-thumb:" ++ a.name ++ " {{ background: url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' shape-rendering='crispEdges' " ++ a.grip ++ "</svg>\") center no-repeat, " ++ grad ++ "; }}\n", .{ Hex{ .c = pal.outline }, Hex{ .c = pal.white }, Hex{ .c = pal.face.top }, Hex{ .c = pal.face.bottom } });
+        // Each button's arrow over its face: pushed while held, and
+        // dimmed when there is nothing to scroll.
+        inline for (.{ "decrement", "increment" }, .{ a.less, a.more }) |end, points| {
+            inline for (.{ "", ":active", ":disabled" }) |state| {
+                const face = if (comptime std.mem.eql(u8, state, ":active")) pal.face_pushed else pal.face;
+                const mark = if (comptime std.mem.eql(u8, state, ":disabled")) pal.disabled else pal.mark;
+                try w.print("::-webkit-scrollbar-button:" ++ a.name ++ ":" ++ end ++ state ++ " {{ background: url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' " ++ a.box ++ "><polygon points='" ++ points ++ "' fill='%23{f}'/></svg>\") center no-repeat, " ++ grad ++ "; }}\n", .{ Hex{ .c = mark }, Hex{ .c = face.top }, Hex{ .c = face.bottom } });
+            }
+        }
+    }
+    const css = try out.toOwnedSliceSentinel(0);
+    defer gpa.free(css);
+    scrollbar_sheet = c.webkit_user_style_sheet_new(css.ptr, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_STYLE_LEVEL_USER, null, null);
 }
 
 /// Whether GStreamer has the audio sink WebKit plays media through.
@@ -2894,9 +2978,11 @@ pub fn main(init: std.process.Init) !void {
     connect(ctx, "initialize-web-process-extensions", &App.onInitExtensions, app);
     app.applyWebSettings();
     app.watchSettings();
+    ui.scroller_arrows.* = .read(gpa, init.io, init.environ_map);
     no_audio_sink = !hasAudioSink();
     if (no_audio_sink) std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
     guardMedia(app.web_settings);
+    makeScrollbarSheet(&app.ui.theme.palette) catch std.log.warn("pages' scrollbars are drawn WebKit's way: out of memory", .{});
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // Pages' icons are kept, so the tabs and bookmarks can show them; in
