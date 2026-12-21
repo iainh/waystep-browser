@@ -95,7 +95,7 @@ The button at the end of the toolbar, or F10, opens a menu of what
 most of these keys do, with each key on the right: New Tab and New
 Private Window; Bookmarks and History as submenus, and Downloads,
 Add-ons and Settings; Zoom In, Zoom Out and Reset Zoom, which shows
-the page's zoom level; Save Page, Find in Page and View Page Source;
+the page's zoom level, and Bookmarks Toolbar, when the bar shows; Save Page, Find in Page and View Page Source;
 and Quit. F10 opens it with its first entry lit,
 and closes it again.
 
@@ -104,7 +104,9 @@ entry bookmarks the page shown, checked when it is bookmarked. The star
 after the address field is lit when the page is bookmarked, and a
 click on it bookmarks the page or removes its bookmark. While there
 are bookmarks, a bar under the toolbar shows each as its icon and
-name, outlined while the pointer is over it; a
+name (always, only over the start page, or never, as the app menu's
+Bookmarks Toolbar, a right click on the toolbar or the bar, or
+Settings choose), outlined while the pointer is over it; a
 click opens one, a middle click opens it in a new tab, and » lists
 those that do not fit. Each shows its page's icon once the browser
 has seen it. Drag one along the bar to move it; a line
@@ -188,7 +190,7 @@ and Ctrl+T open (the start page when empty), the download folder, which must
 be a full path and is kept on Return or when the field loses the
 keyboard, and the zoom level pages open at, which also applies to the
 open tabs except those zoomed by hand, and whether zooming makes only
-the text bigger. Search sets the search engine (DuckDuckGo, Google,
+the text bigger, and when the bookmarks toolbar shows. Search sets the search engine (DuckDuckGo, Google,
 Bing, Startpage, Kagi or Wikipedia). Privacy sets whether pages may run
 JavaScript (pages loaded already keep what they had until they are
 reloaded), whether to tell websites not to track you or sell your data

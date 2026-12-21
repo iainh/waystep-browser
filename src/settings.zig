@@ -4,7 +4,7 @@
 //! download folder, whether add-ons update by themselves, and whether
 //! requests ask sites not to track (DNT and Sec-GPC) and whether ads
 //! and trackers are blocked, Kagi's Session Link and whether the search
-//! engine suggests searches, kept in
+//! engine suggests searches, when the bookmarks toolbar shows, kept in
 //! the data directory as "key=value" lines; and the sections of the
 //! Settings window that change them.
 
@@ -49,6 +49,14 @@ const zoom_names = blk: {
     break :blk n;
 };
 
+/// When the bookmarks toolbar shows: always, only over the start page,
+/// or never.
+pub const BookmarksBar = enum { always, start_page, never };
+
+/// Each choice as the settings file keeps it, and as it is offered.
+const bar_keys = [_][]const u8{ "always", "start-page", "never" };
+pub const bar_names = [_][]const u8{ "Always", "Only on Start Page", "Never" };
+
 /// 100%.
 const actual_size = std.mem.indexOfScalar(f64, &zoom_steps, 1).?;
 
@@ -85,6 +93,8 @@ pub const Settings = struct {
     /// Whether the address field lists what the search engine suggests,
     /// where it suggests.
     suggest: bool = true,
+    /// When the bookmarks toolbar shows, while there are bookmarks.
+    bookmarks_bar: BookmarksBar = .always,
     path: ?[:0]const u8 = null,
 
     pub fn load(gpa: Allocator, path: ?[:0]const u8) Settings {
@@ -115,7 +125,8 @@ pub const Settings = struct {
             n.restore == s.restore and n.zoom_text_only == s.zoom_text_only and n.javascript == s.javascript and
             std.mem.eql(u8, n.download_dir, s.download_dir) and n.update_addons == s.update_addons and
             n.privacy_signals == s.privacy_signals and n.block_ads == s.block_ads and
-            std.mem.eql(u8, n.kagi_token, s.kagi_token) and n.suggest == s.suggest)
+            std.mem.eql(u8, n.kagi_token, s.kagi_token) and n.suggest == s.suggest and
+            n.bookmarks_bar == s.bookmarks_bar)
         {
             n.deinit();
             return false;
@@ -155,6 +166,10 @@ pub const Settings = struct {
                 s.setText(&s.kagi_token, v);
             } else if (std.mem.eql(u8, k, "search-suggestions")) {
                 flag(v, &s.suggest);
+            } else if (std.mem.eql(u8, k, "bookmarks-bar")) {
+                for (bar_keys, 0..) |b, i| if (std.mem.eql(u8, b, v)) {
+                    s.bookmarks_bar = @enumFromInt(i);
+                };
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
                     s.engine = i;
@@ -204,7 +219,7 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\nbookmarks-bar={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
@@ -217,6 +232,7 @@ pub const Settings = struct {
             yesNo(s.block_ads),
             s.kagi_token,
             yesNo(s.suggest),
+            bar_keys[@intFromEnum(s.bookmarks_bar)],
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
@@ -312,7 +328,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Bookmarks bar", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @max(120, @min(r.w - 48 - lw, 520));
@@ -355,6 +371,13 @@ pub const Page = struct {
                 if (try u.popUp(Id.of("settings-zoom", 0), .{ .x = x + lw, .y = y, .w = zw, .h = bh }, &s.zoom, .{ .items = &zoom_names })) out = .{ .zoom = old };
                 const tz = "Zoom text only";
                 if (u.checkBox(Id.of("settings-text-zoom", 0), .{ .x = x + lw + zw + 16, .y = y, .w = u.checkWidth(tz), .h = bh }, tz, &s.zoom_text_only)) out = .changed;
+                y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Bookmarks bar");
+                var bar: usize = @intFromEnum(s.bookmarks_bar);
+                if (try u.popUp(Id.of("settings-bookmarks-bar", 0), .{ .x = x + lw, .y = y, .w = u.popUpWidth(&bar_names, 120), .h = bh }, &bar, .{ .items = &bar_names })) {
+                    s.bookmarks_bar = @enumFromInt(bar);
+                    out = .changed;
+                }
                 y += bh + 14;
             },
             .search => {
@@ -427,8 +450,9 @@ test "settings are read back, unknown keys and engines ignored" {
     try std.testing.expect(s.javascript and !s.zoom_text_only and s.update_addons and !s.privacy_signals);
     s.parse("javascript=no\nzoom-text-only=yes\njavascript=maybe\n");
     try std.testing.expect(!s.javascript and s.zoom_text_only);
-    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\n");
+    s.parse("home= https://a.org/ \nsearch=Bing\ncolour=red\ndownload-dir=/tmp/dl\nsearch=Nope\nzoom=133%\nzoom=125%\nrestore-session=no\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nbookmarks-bar=start-page\nbookmarks-bar=sometimes\n");
     try std.testing.expectEqualStrings("https://a.org/", s.home_page);
+    try std.testing.expectEqual(BookmarksBar.start_page, s.bookmarks_bar);
     try std.testing.expectEqual(@as(f64, 1.33), s.zoomLevel());
     try std.testing.expect(!s.restore and !s.update_addons and s.privacy_signals and !s.block_ads);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
@@ -445,12 +469,12 @@ test "settings are read back, unknown keys and engines ignored" {
 test "settings read again change only when a setting differs" {
     var s: Settings = .{ .gpa = std.testing.allocator };
     defer s.deinit();
-    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\n";
+    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\nbookmarks-bar=never\n";
     try std.testing.expect(s.replace(saved));
     // The same, read back after a save, changes nothing.
     try std.testing.expect(!s.replace(saved));
     // Any one setting another browser changed is taken.
-    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes" }) |line| {
+    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes", "bookmarks-bar=start-page" }) |line| {
         try std.testing.expect(s.replace(saved ++ line ++ "\n"));
         try std.testing.expect(s.replace(saved));
     }
@@ -461,4 +485,5 @@ test "settings read again change only when a setting differs" {
     try std.testing.expectEqual(@as(f64, 1), s.zoomLevel());
     try std.testing.expectEqualStrings("", s.download_dir);
     try std.testing.expect(s.suggest and s.kagi_token.len == 0);
+    try std.testing.expectEqual(BookmarksBar.always, s.bookmarks_bar);
 }

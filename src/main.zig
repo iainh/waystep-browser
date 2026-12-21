@@ -90,7 +90,7 @@ const app_history = 2 << 29;
 /// The app menu's History entry, whose submenu Ctrl+H opens.
 const app_menu_history = 4;
 /// The app menu's own entries.
-const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit };
+const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit, bar_always, bar_start_page, bar_never };
 /// The entries of a bookmark's or folder's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, new_folder, delete };
 const AddressAction = enum(usize) { cut, copy, paste, paste_go, delete, select_all };
@@ -820,11 +820,25 @@ pub const App = struct {
             u.fill(.{ .x = field.x + 2, .y = field.y + field.h - 4, .w = w, .h = 2 }, pal.focus);
         }
         app.completion.place(field, app.bar_h);
+        // A right click on the toolbar, but in the address field, which
+        // has its own menu: when the bookmarks toolbar shows.
+        if (u.event == .press and u.event.press.button == c.BTN_RIGHT and
+            (Rect{ .x = area.x, .y = y, .w = area.w, .h = bh }).contains(u.pointer))
+        {
+            u.event = .none;
+            app.openToolbarMenu(u.pointer, false);
+        }
         // The web page in a well, then the find bar on its foot.
-        // The bookmarks toolbar, when there are bookmarks.
+        // The bookmarks toolbar, when there are bookmarks and the settings
+        // show it here.
         var top = y + bh + 4;
         const th = u.theme.metrics.button_height;
-        if (app.bookmarks.items.items.len > 0) {
+        const bar_shown = switch (app.settings.bookmarks_bar) {
+            .always => true,
+            .start_page => app.tab().showsStart(),
+            .never => false,
+        };
+        if (bar_shown and app.bookmarks.items.items.len > 0) {
             // An etched line under the toolbar, as between a menu's groups.
             u.fill(.{ .x = area.x, .y = top - 2, .w = area.w, .h = 1 }, pal.shade);
             u.fill(.{ .x = area.x, .y = top - 1, .w = area.w, .h = 1 }, pal.white);
@@ -1179,6 +1193,7 @@ pub const App = struct {
             .{ .label = "Zoom In", .id = @intFromEnum(AppAction.zoom_in), .key = "Ctrl+=" },
             .{ .label = "Zoom Out", .id = @intFromEnum(AppAction.zoom_out), .key = "Ctrl+-" },
             .{ .label = a.dupe(u8, reset) catch return, .id = @intFromEnum(AppAction.zoom_reset), .key = "Ctrl+0" },
+            .{ .label = "Bookmarks Toolbar", .sub = a.dupe(menu.Item, &app.barItems(false)) catch return },
             .{ .separator = true },
             .{ .label = "Save Page", .id = @intFromEnum(AppAction.save), .key = "Ctrl+S", .enabled = has_page },
             .{ .label = "Find in Page…", .id = @intFromEnum(AppAction.find), .key = "Ctrl+F" },
@@ -1197,6 +1212,44 @@ pub const App = struct {
         const items = std.mem.concat(a, menu.Item, &.{ &head, if (app.settings.usesKagi()) &with_kagi else &.{}, &tail }) catch return;
         app.menu_for = .app;
         app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 }, .end = true }, items, 0, highlighted, app.menuTarget());
+    }
+
+    /// The app menu's entries choosing when the bookmarks toolbar shows,
+    /// the one chosen checked, `indent`ed under a group's title. A
+    /// private window shows them but changes none, as its Settings do.
+    fn barItems(app: *const App, indent: bool) [3]menu.Item {
+        var items: [3]menu.Item = undefined;
+        for (&items, settings.bar_names, 0..) |*it, name, i| it.* = .{
+            .label = name,
+            .id = @intFromEnum(AppAction.bar_always) + i,
+            .check = @intFromEnum(app.settings.bookmarks_bar) == i,
+            .enabled = !app.private,
+            .indent = indent,
+        };
+        return items;
+    }
+
+    /// The menu of a right click on the toolbar, at `at`: when the
+    /// bookmarks toolbar shows, after New Folder… when it is `on_bar`.
+    fn openToolbarMenu(app: *App, at: ui.Point, on_bar: bool) void {
+        app.menus.close();
+        app.closeCompletion();
+        const folder = [_]menu.Item{
+            .{ .label = "New Folder…", .id = app_bookmarks + new_folder },
+            .{ .separator = true },
+        };
+        const title = [_]menu.Item{.{ .label = "Bookmarks Toolbar", .group = true }};
+        const items = std.mem.concat(app.menus.alloc(), menu.Item, &.{ if (on_bar) &folder else &.{}, &title, &app.barItems(true) }) catch return;
+        app.menu_for = .app;
+        app.menus.open(app.win, .{ .anchor = .{ at.x, at.y, 1, 1 } }, items, 0, null, app.menuTarget());
+    }
+
+    /// Shows the bookmarks toolbar as `b` says from now on, in every
+    /// browser running.
+    fn setBookmarksBar(app: *App, b: settings.BookmarksBar) void {
+        app.settings.bookmarks_bar = b;
+        app.settings.save();
+        app.redraw();
     }
 
     /// The bookmarks toolbar in `r`: a button for each bookmark and
@@ -1304,13 +1357,11 @@ pub const App = struct {
             }
             _ = app.flatButton(Id.of("bookmarks-more", 0), mr, null, "»");
         }
-        // A right click on the bar between its buttons adds a folder.
+        // A right click on the bar between its buttons adds a folder, or
+        // chooses when the bar shows.
         if (u.event == .press and u.event.press.button == c.BTN_RIGHT and r.contains(u.pointer)) {
             u.event = .none;
-            app.menus.close();
-            const items = app.menus.alloc().dupe(menu.Item, &.{.{ .label = "New Folder…", .id = new_folder }}) catch return;
-            app.menu_for = .bookmarks;
-            app.menus.open(app.win, .{ .anchor = .{ u.pointer.x, u.pointer.y, 1, 1 } }, items, 0, null, app.menuTarget());
+            app.openToolbarMenu(u.pointer, true);
         }
     }
 
@@ -2563,6 +2614,9 @@ pub const App = struct {
                     .kagi_summarize => app.withKagi(.summarize, app.tab().uri()),
                     .kagi_translate => app.withKagi(.translate, app.tab().uri()),
                     .quit => app.disp.quit(),
+                    .bar_always => app.setBookmarksBar(.always),
+                    .bar_start_page => app.setBookmarksBar(.start_page),
+                    .bar_never => app.setBookmarksBar(.never),
                 }
             },
             .address => if (chosen) |i| switch (@as(AddressAction, @enumFromInt(i))) {
