@@ -297,7 +297,8 @@ keyboard shortcuts work when the browser does not use the keys itself.
 Its background page opens its pop-up and the tabs of its own pages, so
 they share its web process and reach each other's windows
 (`extension.getViews` and `getBackgroundPage`). Turning it off closes
-the tabs showing its pages.
+the tabs showing its pages. Its pages, wherever they show, draw thin
+scrollbars without arrows, as other browsers do.
 
 As in Firefox, a page's content security policy does not stop an
 add-on's content scripts importing its own modules (`import()`), so

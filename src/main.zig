@@ -2752,6 +2752,7 @@ const audio_shim =
 /// scripts are removed.
 pub fn addPageScripts(ucm: *c.WebKitUserContentManager) void {
     if (page_sheet) |s| c.webkit_user_content_manager_add_style_sheet(ucm, s);
+    if (addon_sheet) |s| c.webkit_user_content_manager_add_style_sheet(ucm, s);
     if (!no_audio_sink) return;
     const s = c.webkit_user_script_new(audio_shim, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, null, null) orelse return;
     defer c.webkit_user_script_unref(s);
@@ -2762,8 +2763,12 @@ pub fn addPageScripts(ucm: *c.WebKitUserContentManager) void {
 /// are, with an arrow button at each end, a trough, and a knob with
 /// grip lines; form controls in the accent; and text selected as the
 /// toolkit's fields select it. It is a user style sheet, so a page that
-/// styles these itself keeps its own.
+/// styles these itself keeps its own. Add-ons' pages, such as a password
+/// manager's menu framed in a page, are made for the thin scrollbars
+/// other browsers draw over the content, so they get thin ones without
+/// arrows instead (`addon_sheet`).
 var page_sheet: ?*c.WebKitUserStyleSheet = null;
+var addon_sheet: ?*c.WebKitUserStyleSheet = null;
 
 /// Makes `page_sheet` in `pal`'s colours.
 fn makePageSheet(pal: *const ui.Palette) !void {
@@ -2787,6 +2792,10 @@ fn makePageSheet(pal: *const ui.Palette) !void {
     try w.print(
         \\:root {{ accent-color: #{f}; }}
         \\::selection {{ background: #{f}; }}
+        \\
+    , .{ Hex{ .c = pal.accent_bottom }, Hex{ .c = pal.selection } });
+    const common_len = out.written().len;
+    try w.print(
         \\::-webkit-scrollbar {{ width: 18px; height: 18px; }}
         \\::-webkit-scrollbar-corner {{ background: #{f}; }}
         \\::-webkit-scrollbar-button {{ display: none; width: 17px; height: 17px; border: 1px solid #{f}; }}
@@ -2799,7 +2808,7 @@ fn makePageSheet(pal: *const ui.Palette) !void {
         \\::-webkit-scrollbar-thumb:vertical {{ min-height: 17px; }}
         \\::-webkit-scrollbar-thumb:horizontal {{ min-width: 17px; }}
         \\
-    , .{ Hex{ .c = pal.accent_bottom }, Hex{ .c = pal.selection }, Hex{ .c = pal.gray }, Hex{ .c = pal.face.edge }, Hex{ .c = pal.face_pushed.edge }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.face.edge } });
+    , .{ Hex{ .c = pal.gray }, Hex{ .c = pal.face.edge }, Hex{ .c = pal.face_pushed.edge }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.outline }, Hex{ .c = pal.face.edge } });
     // Where the arrows sit, as the toolkit's scrollers put them: one at
     // each end, or together at the bottom or the left with the trough
     // closed by an outline at the other end. Each shown button's border
@@ -2844,7 +2853,18 @@ fn makePageSheet(pal: *const ui.Palette) !void {
     }
     const css = try out.toOwnedSliceSentinel(0);
     defer gpa.free(css);
-    page_sheet = c.webkit_user_style_sheet_new(css.ptr, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_STYLE_LEVEL_USER, null, null);
+    const addons_only = [_:null]?[*:0]const u8{addons.scheme ++ "://*/*"};
+    page_sheet = c.webkit_user_style_sheet_new(css.ptr, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_STYLE_LEVEL_USER, null, &addons_only);
+    const thin_bars =
+        \\::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+        \\::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.55); background-clip: padding-box; border: 2px solid transparent; border-radius: 5px; min-height: 20px; min-width: 20px; }
+        \\::-webkit-scrollbar-thumb:hover { background-color: rgba(128, 128, 128, 0.8); }
+        \\::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+        \\::-webkit-scrollbar-button { display: none; }
+    ;
+    const thin = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ css[0..common_len], thin_bars }, 0);
+    defer gpa.free(thin);
+    addon_sheet = c.webkit_user_style_sheet_new(thin.ptr, c.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, c.WEBKIT_USER_STYLE_LEVEL_USER, &addons_only, null);
 }
 
 /// Whether GStreamer has the audio sink WebKit plays media through.
