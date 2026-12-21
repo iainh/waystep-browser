@@ -33,6 +33,11 @@ pub const Platform = struct {
     /// A page shown over it, such as an add-on's pop-up, and where.
     popup: ?*Page = null,
     popup_rect: ui.Rect = .{},
+    /// Pages shown over it below the pop-up, such as an add-on's page a
+    /// web page frames (see `showOverlay`), bottom first.
+    overlays: std.ArrayList(*Page) = .empty,
+    /// The overlay that has the keyboard instead of the page shown.
+    keyboard: ?*Page = null,
     /// Where pages go in the window, laid out, and the scale they render
     /// at.
     rect: ui.Rect = .{},
@@ -92,25 +97,71 @@ pub const Platform = struct {
 
     /// Shows `page` over the page shown at `r`, laid out, as a pop-up
     /// is: it renders at that size, and the input over it is its own.
-    /// It shows at a new size once it has drawn a frame at that size
-    /// (see `renderBuffer`), so a frame of the old one is never
-    /// stretched to fit.
     pub fn showPopup(self: *Platform, page: *Page, r: ui.Rect) void {
         const first = self.popup != page;
-        if (!first and std.meta.eql(r, self.popup_rect)) return;
         self.popup = page;
         self.popup_rect = r;
+        self.showOver(page, r);
+        if (first) {
+            if (self.keyboardPage()) |k| c.wpe_view_focus_out(k.view);
+            c.wpe_view_focus_in(page.view);
+        }
+    }
+
+    /// Shows `page`, a floating one (see `Page.floating`), over the page
+    /// shown at `r`, laid out, below the pop-up: an add-on's page drawn
+    /// where a web page frames it. The pointer over it is its own; the
+    /// keyboard is once it is pressed or `giveKeyboard` gives it.
+    pub fn showOverlay(self: *Platform, page: *Page, r: ui.Rect) void {
+        if (r.w <= 0 or r.h <= 0) return self.hideOverlay(page);
+        if (std.mem.indexOfScalar(*Page, self.overlays.items, page) == null) self.overlays.append(gpa, page) catch return;
+        self.showOver(page, r);
+    }
+
+    /// Takes `page` off the page shown, if it is shown over it.
+    pub fn hideOverlay(self: *Platform, page: *Page) void {
+        const i = std.mem.indexOfScalar(*Page, self.overlays.items, page) orelse return;
+        _ = self.overlays.orderedRemove(i);
+        if (self.keyboard == page) self.giveKeyboard(null);
+        page.leave();
+        page.held = 0;
+        page.keys = .empty;
+        page.over = .{};
+        page.embed.place(.{});
+        Page.onFrame(page, 0);
+    }
+
+    /// Gives the keyboard to overlay `page`, or back to the page shown.
+    pub fn giveKeyboard(self: *Platform, page: ?*Page) void {
+        if (self.keyboard == page) return;
+        if (page) |p| if (std.mem.indexOfScalar(*Page, self.overlays.items, p) == null) return;
+        const had = self.keyboardPage();
+        self.keyboard = page;
+        if (!self.win.focused or self.popup != null) return;
+        if (had) |h| c.wpe_view_focus_out(h.view);
+        if (self.keyboardPage()) |k| c.wpe_view_focus_in(k.view);
+    }
+
+    /// The page keys go to, the pop-up aside: an overlay given it, else
+    /// the page shown.
+    fn keyboardPage(self: *const Platform) ?*Page {
+        return self.keyboard orelse self.active;
+    }
+
+    /// Renders `page` at `r` and shows it there once it has drawn a
+    /// frame that size (see `renderBuffer`), so a frame of another size
+    /// is never stretched to fit.
+    fn showOver(self: *Platform, page: *Page, r: ui.Rect) void {
+        if (std.meta.eql(r, page.over)) return;
+        const first = page.over.w <= 0;
+        page.over = r;
         if (page.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);
         c.wpe_view_resized(page.view, r.w, r.h);
         if (page.shown) |b| if (self.fits(b, r)) {
             page.embed.place(r);
             if (first) if (c.wpe_buffer_get_user_data(b)) |data| page.embed.attach(@as(*Wrapped, @ptrCast(@alignCast(data))).wl);
         };
-        if (first) {
-            c.wpe_view_map(page.view);
-            if (self.active) |a| c.wpe_view_focus_out(a.view);
-            c.wpe_view_focus_in(page.view);
-        }
+        if (first) c.wpe_view_map(page.view);
     }
 
     /// Whether buffer `b` is drawn for `r` of the window, at the scale
@@ -126,18 +177,19 @@ pub const Platform = struct {
     pub fn hidePopup(self: *Platform) void {
         const p = self.popup orelse return;
         p.leave();
+        p.over = .{};
         p.embed.place(.{});
         self.popup = null;
         self.popup_rect = .{};
     }
 
-    /// Runs `f` as if the pop-up were the page shown, where it is.
-    fn asPopup(self: *Platform, comptime R: type, f: anytype, args: anytype) ?R {
-        const p = self.popup orelse return null;
+    /// Runs `f` as if `p`, shown over the page, were the page shown,
+    /// where it is.
+    fn asPage(self: *Platform, p: *Page, comptime R: type, f: anytype, args: anytype) R {
         const a = self.active;
         const r = self.rect;
         self.active = p;
-        self.rect = self.popup_rect;
+        self.rect = p.over;
         defer {
             self.active = a;
             self.rect = r;
@@ -148,17 +200,73 @@ pub const Platform = struct {
     /// The window's input, for the pop-up: false when it is not over
     /// it, or there is none.
     pub fn popupInput(self: *Platform, ev: client.Input) bool {
-        return self.asPopup(bool, input, .{ev}) orelse false;
+        const p = self.popup orelse return false;
+        return self.asPage(p, bool, pageInput, .{ev});
     }
 
     pub fn popupPrecise(self: *Platform, ev: client.Precise) void {
-        _ = self.asPopup(void, precise, .{ev});
+        const p = self.popup orelse return;
+        self.asPage(p, void, pagePrecise, .{ev});
     }
 
     pub fn popupCursor(self: *Platform) ?ui.Context.Cursor {
-        return self.asPopup(?ui.Context.Cursor, cursor, .{}) orelse null;
+        const p = self.popup orelse return null;
+        return self.asPage(p, ?ui.Context.Cursor, cursor, .{});
     }
 
+    /// The overlay at (x, y) of the window, the one holding the pointer
+    /// first, then the topmost.
+    fn overlayAt(self: *const Platform, x: i32, y: i32) ?*Page {
+        for (self.overlays.items) |p| if (p.held != 0) return p;
+        var i = self.overlays.items.len;
+        while (i > 0) {
+            i -= 1;
+            const p = self.overlays.items[i];
+            const r = p.over;
+            if (x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h) return p;
+        }
+        return null;
+    }
+
+    /// The window's input, for the overlays: true when one took it.
+    fn overlayInput(self: *Platform, ev: client.Input) bool {
+        if (self.overlays.items.len == 0 and self.keyboard == null) return false;
+        switch (ev) {
+            .motion => |m| {
+                const over = self.overlayAt(m.x, m.y);
+                for (self.overlays.items) |p| if (p != over) p.leave();
+                const p = over orelse return false;
+                // The page under it loses the pointer, as under a frame.
+                if (self.active) |a| a.leave();
+                return self.asPage(p, bool, pageInput, .{ev});
+            },
+            .press => |b| {
+                const p = self.overlayAt(b.x, b.y) orelse {
+                    // A press on the page takes the keyboard back.
+                    self.giveKeyboard(null);
+                    return false;
+                };
+                self.giveKeyboard(p);
+                return self.asPage(p, bool, pageInput, .{ev});
+            },
+            .release => |r| {
+                const p = self.overlayAt(r.x, r.y) orelse return false;
+                return self.asPage(p, bool, pageInput, .{ev});
+            },
+            .scroll => |s| return self.overlayAt(s.x, s.y) != null,
+            .key => {
+                const p = self.keyboard orelse return false;
+                return self.asPage(p, bool, pageInput, .{ev});
+            },
+            .leave => {
+                for (self.overlays.items) |p| {
+                    _ = self.asPage(p, bool, pageInput, .{ev});
+                }
+                return false;
+            },
+            .focus => return false,
+        }
+    }
     /// Whether (x, y) of the window is over the pop-up.
     pub fn overPopup(self: *const Platform, x: i32, y: i32) bool {
         const p = self.popup orelse return false;
@@ -203,7 +311,7 @@ pub const Platform = struct {
         for (self.pages.items) |p| if (p.toplevel) |t| {
             c.wpe_toplevel_state_changed(t, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
         };
-        const p = self.active orelse return;
+        const p = self.keyboardPage() orelse return;
         if (on) c.wpe_view_focus_in(p.view) else c.wpe_view_focus_out(p.view);
     }
 
@@ -219,15 +327,21 @@ pub const Platform = struct {
     /// The pointer's look the page under the pointer asks for, if it is
     /// over one.
     pub fn cursor(self: *const Platform) ?ui.Context.Cursor {
+        for (self.overlays.items) |o| if (o.pointer_in) return o.cursor;
         const p = self.active orelse return null;
         return if (p.pointer_in) p.cursor else null;
     }
 
     // ---- input ----
 
-    /// Passes the window's input on to the page shown; returns false for
-    /// input that is not the page's.
+    /// Passes the window's input on to the page shown, or to a page shown
+    /// over it; returns false for input that is not theirs.
     pub fn input(self: *Platform, ev: client.Input) bool {
+        if (self.overlayInput(ev)) return true;
+        return self.pageInput(ev);
+    }
+
+    fn pageInput(self: *Platform, ev: client.Input) bool {
         const p = self.active orelse return false;
         const v = p.view;
         switch (ev) {
@@ -285,8 +399,19 @@ pub const Platform = struct {
         return true;
     }
 
-    /// Key releases and exact scrolling, for the page shown.
+    /// Key releases and exact scrolling, for the page shown or a page
+    /// shown over it.
     pub fn precise(self: *Platform, ev: client.Precise) void {
+        switch (ev) {
+            .key_release => |k| if (self.keyboard) |p| if (k.code < p.keys.capacity() and p.keys.isSet(k.code)) {
+                return self.asPage(p, void, pagePrecise, .{ev});
+            },
+            .axis => |a| if (self.overlayAt(a.x, a.y)) |p| return self.asPage(p, void, pagePrecise, .{ev}),
+        }
+        self.pagePrecise(ev);
+    }
+
+    fn pagePrecise(self: *Platform, ev: client.Precise) void {
         const p = self.active orelse return;
         const v = p.view;
         switch (ev) {
@@ -415,7 +540,7 @@ pub const Platform = struct {
         const p = pageOf(view) orelse return;
         const pl = p.platform;
         p.cursor = cursorNamed(if (name) |n| std.mem.span(n) else "default");
-        if (pl.active == p and p.pointer_in) pl.win.setCursor(p.cursor);
+        if ((pl.active == p or p.over.w > 0) and p.pointer_in) pl.win.setCursor(p.cursor);
     }
 
     fn renderBuffer(ctx: ?*anyopaque, view: ?*c.WPEView, buffer: ?*c.WPEBuffer, err: [*c][*c]c.GError) callconv(.c) c.gboolean {
@@ -434,11 +559,11 @@ pub const Platform = struct {
             pl.show(p);
             pl.focus(pl.win.focused);
         }
-        const is_popup = pl.popup == p and pl.popup_rect.w > 0;
-        // A pop-up's frame drawn for a size it no longer has is passed
-        // over: the one for its new size comes next.
-        const stale = is_popup and !pl.fits(b, pl.popup_rect);
-        if (stale or (!is_popup and (pl.active != p or pl.rect.w <= 0 or pl.rect.h <= 0))) {
+        const over = p.over.w > 0 and p.over.h > 0;
+        // A frame drawn for a size a page shown over the page no longer
+        // has is passed over: the one for its new size comes next.
+        const stale = over and !pl.fits(b, p.over);
+        if (stale or (!over and (pl.active != p or pl.rect.w <= 0 or pl.rect.h <= 0))) {
             // Hidden: WebKit may go on.
             c.wpe_view_buffer_rendered(v, b);
             c.wpe_view_buffer_released(v, b);
@@ -448,7 +573,7 @@ pub const Platform = struct {
         if (p.shown) |old| c.g_object_unref(old);
         p.shown = b;
         p.awaiting_frame = true;
-        if (is_popup) p.embed.place(pl.popup_rect);
+        if (over) p.embed.place(p.over);
         p.embed.attach(wl);
         return 1;
     }
@@ -480,7 +605,7 @@ pub const Platform = struct {
             // A hidden page's last frame stays its own, to show again as
             // it is: WebKit draws nothing new for a page that did not
             // change. It is released once a frame replaces it.
-            if (pageOf(v)) |p| if (p.shown == w.buffer and p.platform.active != p and p.platform.popup != p) return;
+            if (pageOf(v)) |p| if (p.shown == w.buffer and p.platform.active != p and p.over.w <= 0) return;
             c.wpe_view_buffer_released(v, w.buffer);
         }
     };
@@ -577,6 +702,12 @@ pub const Page = struct {
     /// The pointer's look WebKit asked for, shown while over the page.
     cursor: ui.Context.Cursor = .default,
     pointer_in: bool = false,
+    /// Where it shows over the page shown, as the pop-up or an overlay;
+    /// empty when it does not.
+    over: ui.Rect = .{},
+    /// It shows over the page shown, at a size of its own, so it is not
+    /// sized with the pages.
+    floating: bool = false,
     /// Buttons held that were pressed on the page: it gets the pointer
     /// until they are let go.
     held: u32 = 0,
@@ -614,6 +745,7 @@ pub const Page = struct {
     pub fn destroy(p: *Page) void {
         const pl = p.platform;
         if (pl.popup == p) pl.hidePopup();
+        pl.hideOverlay(p);
         if (pl.active == p) {
             p.leave();
             pl.active = null;
@@ -631,7 +763,7 @@ pub const Page = struct {
     }
 
     fn resize(p: *Page) void {
-        if (p.platform.popup == p) return;
+        if (p.floating) return;
         const r = p.platform.rect;
         if (r.w <= 0 or r.h <= 0) return;
         if (p.toplevel) |t| c.wpe_toplevel_resized(t, r.w, r.h);

@@ -141,6 +141,141 @@ if (!isPage) {
             });
         });
     } });
+    // A style sheet of the add-on's linked in the page, which its
+    // style-src may refuse, as Firefox's does not: it is fetched, which
+    // the policy leaves to this world, and adopted where the link is,
+    // its url()s made whole, and the link told it loaded, as scripts may
+    // wait for that.
+    const sheetFor = (link) => {
+        const href = link.href;
+        if (!href.startsWith(base)) return;
+        link.addEventListener("error", () => {
+            fetch(href).then((r) => r.ok ? r.text() : Promise.reject(new Error(r.status + " for " + href))).then((text) => {
+                const sheet = new CSSStyleSheet();
+                sheet.replaceSync(text.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/g, (m, q, u) => {
+                    try {
+                        return "url(" + JSONstringify(new URL(u, href).href) + ")";
+                    } catch (e) {
+                        return m;
+                    }
+                }));
+                const root = link.getRootNode();
+                if (!("adoptedStyleSheets" in root)) return;
+                root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+                link.dispatchEvent(new Event("load"));
+            }).catch(report);
+        }, { once: true });
+    };
+    const linkHref = Object.getOwnPropertyDescriptor(HTMLLinkElement.prototype, "href");
+    Object.defineProperty(HTMLLinkElement.prototype, "href", {
+        ...linkHref,
+        set(v) {
+            linkHref.set.call(this, v);
+            sheetFor(this);
+        },
+    });
+    {
+        const setAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+            const r = setAttr.call(this, name, value);
+            if (this instanceof HTMLLinkElement && String(name).toLowerCase() === "href") sheetFor(this);
+            return r;
+        };
+    }
+    // A frame the add-on's content scripts give one of its pages, which
+    // the page's content security policy (frame-src) keeps empty, as
+    // Firefox's does not: the browser shows the add-on's page over it
+    // instead, told where the frame is as it moves ("overlay"). Its
+    // scripts set frames' src in this world, so a setter here sees them.
+    // A frame left on about:blank, which the page may read, was blocked;
+    // one that loaded is the add-on's, which it may not.
+    if (window === window.top) {
+        const tracked = new Map();
+        let serial = 0, loop = 0, blocks = false;
+        const frameSrc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src");
+        const focus = HTMLElement.prototype.focus;
+        const tick = () => {
+            loop = 0;
+            for (const [el, t] of tracked) {
+                if (!t.blocked) continue;
+                // One taken out of the page may be put back as it is.
+                let visible = el.isConnected, box = [0, 0, 0, 0];
+                if (visible) {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    visible = cs.visibility !== "hidden" && cs.display !== "none" && Number(cs.opacity) > 0 && el.clientWidth > 0 && el.clientHeight > 0;
+                    box = [r.left + el.clientLeft, r.top + el.clientTop, el.clientWidth, el.clientHeight];
+                }
+                const key = t.url + " " + box.join() + " " + visible;
+                if (key === t.last) continue;
+                t.last = key;
+                call("overlay", [t.id, t.url, ...box, visible]).catch(() => {});
+            }
+            for (const t of tracked.values()) if (t.blocked) {
+                loop = requestAnimationFrame(tick);
+                break;
+            }
+        };
+        const block = (t) => {
+            t.blocked = true;
+            t.last = "";
+            if (!loop) loop = requestAnimationFrame(tick);
+        };
+        const noted = (el, url) => {
+            if (!url.startsWith(base)) {
+                const t = tracked.get(el);
+                if (t) {
+                    tracked.delete(el);
+                    if (t.blocked) call("overlay", [t.id, null]).catch(() => {});
+                }
+                return;
+            }
+            let t = tracked.get(el);
+            if (!t) {
+                t = { id: "f" + ++serial, url, blocked: false, last: "" };
+                tracked.set(el, t);
+                el.addEventListener("load", () => {
+                    let blank = false;
+                    try {
+                        blank = el.contentWindow.location.href === "about:blank";
+                    } catch (e) { /* the add-on's page loaded */ }
+                    if (blank) {
+                        blocks = true;
+                        block(t);
+                    } else if (t.blocked) {
+                        t.blocked = false;
+                        call("overlay", [t.id, null]).catch(() => {});
+                    }
+                });
+            }
+            t.url = url;
+            t.last = "";
+            // The page has blocked one already: so it will this.
+            if (blocks) block(t);
+        };
+        Object.defineProperty(HTMLIFrameElement.prototype, "src", {
+            ...frameSrc,
+            set(v) {
+                frameSrc.set.call(this, v);
+                noted(this, String(v));
+            },
+        });
+        const setAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+            const r = setAttr.call(this, name, value);
+            if (this instanceof HTMLIFrameElement && String(name).toLowerCase() === "src") noted(this, String(value));
+            return r;
+        };
+        // Focusing the frame gives its page the keyboard.
+        HTMLIFrameElement.prototype.focus = function (...args) {
+            const t = tracked.get(this);
+            if (t && t.blocked) call("overlay.focus", [t.id]).catch(() => {});
+            return focus.apply(this, args);
+        };
+        document.addEventListener("securitypolicyviolation", (ev) => {
+            if (String(ev.blockedURI).startsWith(base)) blocks = true;
+        }, true);
+    }
     // The browser sees only the top frame load; a frame within tells
     // it, for webNavigation.
     if (window !== window.top && perms.has("webNavigation")) {

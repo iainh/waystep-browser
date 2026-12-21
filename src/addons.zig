@@ -322,6 +322,11 @@ pub const Engine = struct {
     popup_addon: ?*AddOn = null,
     /// The add-on whose background page is opening its pop-up.
     popup_pending: ?*AddOn = null,
+    /// Add-on pages shown over tabs where the tabs' pages frame them.
+    overlays: std.ArrayList(*Overlay) = .empty,
+    /// Lets go of overlays whose frame went, once the frames are done
+    /// with (see `removeFrame`).
+    overlay_reap: c_uint = 0,
     /// Content scripts' hellos waiting to learn their tab.
     resolves: std.ArrayList(*Resolve) = .empty,
     /// Calls waiting for a loading tab's frames.
@@ -1288,8 +1293,13 @@ pub const View = struct {
     page: ?*Page = null,
     /// Style sheets tabs.insertCSS put in, until the page changes.
     sheets: std.ArrayList(Sheet) = .empty,
+    /// For an overlay, the tab whose page frames it (see `Overlay`).
+    over: ?*Tab = null,
 
-    pub const Kind = union(enum) { tab: *Tab, background: *AddOn, popup: *AddOn };
+    /// An overlay is an add-on's page shown over a tab where that tab's
+    /// page frames it, as the page's content security policy keeps the
+    /// frame itself empty.
+    pub const Kind = union(enum) { tab: *Tab, background: *AddOn, popup: *AddOn, overlay: *AddOn };
 
     const Sheet = struct { addon: *AddOn, css: []u8, sheet: *c.WebKitUserStyleSheet };
 
@@ -1297,7 +1307,7 @@ pub const View = struct {
     pub fn owner(v: *const View) ?*AddOn {
         return switch (v.kind) {
             .tab => null,
-            .background, .popup => |a| a,
+            .background, .popup, .overlay => |a| a,
         };
     }
 
@@ -1306,6 +1316,7 @@ pub const View = struct {
             .tab => "tab",
             .background => "background",
             .popup => "popup",
+            .overlay => "frame",
         };
     }
 
@@ -1353,10 +1364,12 @@ pub const View = struct {
             .kind = switch (kind) {
                 .background => .{ .background = a },
                 .popup => .{ .popup = a },
+                .overlay => .{ .overlay = a },
                 .tab => unreachable,
             },
         };
         v.page = try Page.create(&app.platform, c.webkit_web_view_get_wpe_view(wv) orelse return error.NoWebView);
+        v.page.?.floating = kind == .popup or kind == .overlay;
         if (kind == .background) app.platform.runHidden(v.page.?);
         try e.views.append(gpa, v);
         // Its fetch and XHR reach the hosts it may.
@@ -1799,9 +1812,11 @@ const Frame = struct {
     /// Events not yet sent, as JSON joined by commas.
     queue: std.ArrayList(u8) = .empty,
 
+    /// Its tab: a content script's, or the one an overlay shows over.
     fn tab(f: *const Frame) ?*Tab {
         return switch (f.view.kind) {
             .tab => |t| t,
+            .overlay => f.view.over,
             else => null,
         };
     }
@@ -1976,7 +1991,7 @@ const content_calls = [_][]const u8{
     "storage.local.set",       "storage.local.remove",   "storage.local.clear",   "storage.local.getBytesInUse",   "storage.sync.get",
     "storage.sync.set",        "storage.sync.remove",    "storage.sync.clear",    "storage.sync.getBytesInUse",    "storage.session.get",
     "storage.session.set",     "storage.session.remove", "storage.session.clear", "storage.session.getBytesInUse", "storage.managed.get",
-    "i18n.getAcceptLanguages", "i18n.detectLanguage",    "nav",
+    "i18n.getAcceptLanguages", "i18n.detectLanguage",    "nav",                   "overlay",                       "overlay.focus",
 };
 
 fn contentMay(name: []const u8) bool {
@@ -2303,7 +2318,13 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
         .page = l.page,
         .key = try gpa.dupe(u8, key),
         .top = top,
-        .id = if (top) 0 else blk: {
+        // An overlay's page is a frame within its tab's, numbered as
+        // that tab's frames are.
+        .id = if (v.kind == .overlay and v.over != null and v.over.?.view != null) blk: {
+            const tv = v.over.?.view.?;
+            tv.next_frame += 1;
+            break :blk tv.next_frame - 1;
+        } else if (top) 0 else blk: {
             v.next_frame += 1;
             break :blk v.next_frame - 1;
         },
@@ -2320,6 +2341,7 @@ fn hello(e: *Engine, l: *Link, key: []const u8, args: []const Value, want: ?*Vie
             };
         }
     }
+    if (v.kind == .overlay) f.parent = 0;
     try e.frames.append(gpa, f);
     if (!l.page and top) if (f.tab()) |t| wakeWaiting(e, t.id);
     if (!l.page and !top) subframeNav(e, f, &.{ "webNavigation.onBeforeNavigate", "webNavigation.onCommitted" });
@@ -2430,6 +2452,13 @@ fn removeFrame(e: *Engine, f: *Frame) void {
         portLeave(e, p, f);
     }
     if (f.page and f.top and f.addon.running) tellViews(e, f.addon);
+    for (e.overlays.items) |o| if (o.frame == f) {
+        o.frame = null;
+        // Its tab may be going too.
+        o.view.over = null;
+        if (o.view.page) |pg| e.app.platform.hideOverlay(pg);
+        if (e.overlay_reap == 0) e.overlay_reap = c.g_idle_add(&reapOverlays, e);
+    };
     f.queue.deinit(gpa);
     gpa.free(f.key);
     gpa.free(f.url);
@@ -5863,6 +5892,8 @@ const handlers = std.StaticStringMap(Handler).initComptime(.{
     .{ "log", callLog },
     .{ "missing", callMissing },
     .{ "popup.size", callPopupSize },
+    .{ "overlay", callOverlay },
+    .{ "overlay.focus", callOverlayFocus },
     .{ "unsupported", callUnsupported },
     .{ "unsupported-listener", callUnsupportedListener },
     .{ "runtime.sendMessage", rtSendMessage },
@@ -6206,4 +6237,151 @@ pub fn placePopup(e: *Engine, button: toolkit.ui.Rect) void {
     var x = button.x + button.w - w;
     x = std.math.clamp(x, 4, @max(4, app.win.width - w - 4));
     app.platform.showPopup(v.page.?, .{ .x = x, .y = button.y + button.h + 2, .w = w, .h = h });
+}
+
+// ---- overlays ----
+
+/// An add-on's page that a content script framed in a tab's page, where
+/// the page's content security policy (frame-src) keeps the frame
+/// empty: the browser shows the add-on's page itself, in a view of its
+/// own over the frame, as if it were there. The content script tells
+/// where the frame is as it moves (addon_api.js).
+pub const Overlay = struct {
+    addon: *AddOn,
+    /// The content script's top frame that made it; null once gone.
+    frame: ?*Frame,
+    tab: *Tab,
+    /// The content script's name for it.
+    id: []u8,
+    url: []u8,
+    view: *View,
+    /// Where the frame's content is in the page's viewport, in CSS
+    /// pixels, and whether it shows.
+    rect: [4]f64 = .{ 0, 0, 0, 0 },
+    visible: bool = false,
+    /// The zoom its view renders at, its tab's.
+    zoom: f64 = 1,
+};
+
+/// "overlay" [id, url, x, y, width, height, visible]: the frame `id` of
+/// the content script's page, showing the add-on's page `url`, is at
+/// that place in the viewport; a null url means it is gone.
+fn callOverlay(cl: *Call) !Answer {
+    const e = cl.e;
+    const f = cl.frame;
+    const t = f.tab() orelse return cl.fail("not in a tab", .{});
+    if (f.page or !f.top) return cl.fail("only a tab's top frame may frame an add-on page so", .{});
+    const id = try cl.str(0);
+    if (id.len == 0 or id.len > 64) return cl.fail("bad frame id", .{});
+    const found: ?*Overlay = for (e.overlays.items) |o| {
+        if (o.frame == f and std.mem.eql(u8, o.id, id)) break o;
+    } else null;
+    if (cl.arg(1) == .null) {
+        if (found) |o| removeOverlay(e, o);
+        return .now;
+    }
+    const url = try cl.str(1);
+    // Only what the add-on lets web pages frame.
+    const parts = splitUrl(cl.a, url) orelse return cl.fail("not an add-on page", .{});
+    if (!std.mem.eql(u8, parts.key, cl.addon.key) or !match_pattern.accessible(cl.addon.manifest.web_accessible, parts.path))
+        return cl.fail("{s} is not a web-accessible page of the add-on", .{url});
+    var rect: [4]f64 = undefined;
+    for (&rect, 2..) |*r, i| r.* = switch (cl.arg(i)) {
+        .integer => |n| @floatFromInt(n),
+        .float => |x| x,
+        else => return cl.fail("argument {d} must be a number", .{i + 1}),
+    };
+    for (rect) |r| if (!(@abs(r) < 1e6)) return cl.fail("the frame is out of reach", .{});
+    if (rect[2] < 0 or rect[3] < 0) return cl.fail("the frame's size is negative", .{});
+    const o = found orelse blk: {
+        const v = try View.createExtension(e, cl.addon, .overlay);
+        v.over = t;
+        // Transparent, as a frame is where its page draws nothing.
+        var clear: c.WebKitColor = .{ .red = 0, .green = 0, .blue = 0, .alpha = 0 };
+        c.webkit_web_view_set_background_color(v.wv, &clear);
+        const o = try gpa.create(Overlay);
+        o.* = .{ .addon = cl.addon, .frame = f, .tab = t, .id = try gpa.dupe(u8, id), .url = &.{}, .view = v };
+        try e.overlays.append(gpa, o);
+        break :blk o;
+    };
+    if (!std.mem.eql(u8, o.url, url)) {
+        gpa.free(o.url);
+        o.url = try gpa.dupe(u8, url);
+        const z = try gpa.dupeSentinel(u8, url, 0);
+        defer gpa.free(z);
+        c.webkit_web_view_load_uri(o.view.wv, z.ptr);
+    }
+    o.rect = rect;
+    o.visible = cl.arg(6) == .bool and cl.arg(6).bool;
+    e.app.redraw();
+    return .now;
+}
+
+/// "overlay.focus" [id]: the page focused the frame, so its overlay
+/// takes the keyboard, as the frame would.
+fn callOverlayFocus(cl: *Call) !Answer {
+    const id = try cl.str(0);
+    for (cl.e.overlays.items) |o| if (o.frame == cl.frame and std.mem.eql(u8, o.id, id)) {
+        if (o.view.page) |pg| if (pg.over.w > 0) cl.e.app.platform.giveKeyboard(pg);
+    };
+    return .now;
+}
+
+fn removeOverlay(e: *Engine, o: *Overlay) void {
+    for (e.overlays.items, 0..) |x, i| if (x == o) {
+        _ = e.overlays.orderedRemove(i);
+        break;
+    };
+    o.view.destroy();
+    gpa.free(o.id);
+    gpa.free(o.url);
+    gpa.destroy(o);
+    e.app.redraw();
+}
+
+fn reapOverlays(data: ?*anyopaque) callconv(.c) c.gboolean {
+    const e: *Engine = @ptrCast(@alignCast(data));
+    e.overlay_reap = 0;
+    var i = e.overlays.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (e.overlays.items[i].frame == null) removeOverlay(e, e.overlays.items[i]);
+    }
+    return 0;
+}
+
+/// Shows the overlays of tab `shown`, whose page is at `page` of the
+/// window, where their frames are, and hides the others. Null when no
+/// tab's page shows.
+pub fn placeOverlays(e: *Engine, shown: ?*Tab, page: toolkit.ui.Rect) void {
+    const pl = &e.app.platform;
+    for (e.overlays.items) |o| {
+        const pg = o.view.page orelse continue;
+        if (o.tab != shown or !o.visible or o.frame == null) {
+            pl.hideOverlay(pg);
+            continue;
+        }
+        const zoom = c.webkit_web_view_get_zoom_level(o.tab.web_view);
+        if (zoom != o.zoom) {
+            o.zoom = zoom;
+            c.webkit_web_view_set_zoom_level(o.view.wv, zoom);
+        }
+        // In the window. Its surface cannot be cut to the page, so one
+        // partly out of it is moved in, whole, as far as it fits; one
+        // wholly out of it is hidden.
+        const x = page.x + @as(i32, @intFromFloat(@round(o.rect[0] * zoom)));
+        const y = page.y + @as(i32, @intFromFloat(@round(o.rect[1] * zoom)));
+        const w = @min(page.w, @as(i32, @intFromFloat(@round(o.rect[2] * zoom))));
+        const h = @min(page.h, @as(i32, @intFromFloat(@round(o.rect[3] * zoom))));
+        if (x + w <= page.x or y + h <= page.y or x >= page.x + page.w or y >= page.y + page.h) {
+            pl.hideOverlay(pg);
+            continue;
+        }
+        pl.showOverlay(pg, .{
+            .x = std.math.clamp(x, page.x, page.x + page.w - w),
+            .y = std.math.clamp(y, page.y, page.y + page.h - h),
+            .w = w,
+            .h = h,
+        });
+    }
 }

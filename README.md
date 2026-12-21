@@ -303,10 +303,14 @@ scrollbars without arrows, as other browsers do.
 
 As in Firefox, a page's content security policy does not stop an
 add-on's content scripts importing its own modules (`import()`), so
-long as a module has no `import` or `export` statements of its own.
-The policy still decides whether the page may frame the add-on's
-pages: on sites whose `frame-src` leaves them out, such as GitHub,
-those frames stay empty, which hides 1Password's menu there.
+long as a module has no `import` or `export` statements of its own,
+nor linking its own style sheets. When the policy keeps a frame they
+give one of the add-on's pages empty, as GitHub's does to 1Password's
+menu, the browser shows that page over the frame itself, where the
+frame is, with the frame's tab as its sender; a click on it gives it
+the keyboard, and a click on the page takes it back. This works for
+frames in the page's top frame. A frame partly scrolled out of the
+page shows whole, moved inside it.
 
 They have `runtime` (messages and ports), `extension`, `i18n`,
 `storage` (`local`, `sync` and `session`), `tabs` (including

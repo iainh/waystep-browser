@@ -846,6 +846,8 @@ pub const App = struct {
             app.platform.focus(app.win.focused and app.pageHasKeyboard());
         }
         app.platform.place(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
+        // Add-on pages a page frames, where its policy keeps them out.
+        if (app.addons) |e| addons.placeOverlays(e, if (shown != null and app.tab().dialog == null) app.tab() else null, app.platform.rect);
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
