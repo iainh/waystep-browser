@@ -15,8 +15,9 @@ const hostOf = @import("script_dialog.zig").hostOf;
 pub const max_sites = 12;
 
 /// Draws and handles the page over `r`, the page's place, with icons
-/// `icon_px` pixels square. Returns the address of the tile clicked.
-pub fn pass(u: *ui.Context, r: Rect, h: *const History, favicons: *Favicons, icon_px: i32) ?[]const u8 {
+/// `icon_px` pixels square, or a letter in `letter_font`. Returns the
+/// address of the tile clicked.
+pub fn pass(u: *ui.Context, r: Rect, h: *const History, favicons: *Favicons, icon_px: i32, letter_font: *toolkit.font.WMFont) ?[]const u8 {
     const pal = &u.theme.palette;
     const f = u.theme.fonts.normal;
     const m = u.theme.metrics;
@@ -59,11 +60,15 @@ pub fn pass(u: *ui.Context, r: Rect, h: *const History, favicons: *Favicons, ico
             const iy = t.y + @divTrunc(t.h - icon_px, 2) + d;
             if (favicons.get(e.uri)) |img| {
                 u.image(img, .{ .x = ix, .y = iy, .w = icon_px, .h = icon_px });
-            } else if (host.len > 0) {
-                // Its host's first letter in a square, for a site without an icon.
+            } else if (host.len > 0 and u.painting()) {
+                // Its host's first letter in a rounded square, for a site
+                // without an icon.
+                const cv = u.canvas();
+                const corners = ui.look.Corners.save(cv, ix, iy, icon_px, icon_px);
                 u.fill(.{ .x = ix, .y = iy, .w = icon_px, .h = icon_px }, pal.dark_gray);
+                corners.round(cv, pal.dark_gray);
                 const letter = [1]u8{std.ascii.toUpper(host[0])};
-                const bf = u.theme.fonts.bold;
+                const bf = letter_font;
                 u.text(bf, ix + @divTrunc(icon_px - ui.textWidth(bf, &letter), 2), iy + @divTrunc(icon_px - @as(i32, @intCast(bf.height)), 2), pal.white, &letter);
             }
             const tx = ix + icon_px + 8;

@@ -405,6 +405,8 @@ pub const App = struct {
     history: History,
     bookmarks: Bookmarks,
     icons: icons.Icons,
+    /// The letters the start page draws for sites without an icon.
+    letter_font: *toolkit.font.WMFont,
     /// The Settings window's section icons, larger than the toolbar's.
     section_icons: icons.Icons,
     /// The pages' icons, for the tabs and the bookmarks.
@@ -1259,7 +1261,7 @@ pub const App = struct {
         };
         if (start) {
             const r = app.platform.rect;
-            if (start_page.pass(u, r, &app.history, &app.favicons, @intCast(app.favicons.px))) |site| {
+            if (start_page.pass(u, r, &app.history, &app.favicons, @intCast(app.favicons.px), app.letter_font)) |site| {
                 const z = try gpa.dupeSentinel(u8, site, 0);
                 defer gpa.free(z);
                 c.webkit_web_view_load_uri(app.tab().web_view, z.ptr);
@@ -4116,6 +4118,7 @@ pub fn main(init: std.process.Init) !void {
         // The toolbar's: 20 pixels at the toolkit's 12-pixel font, larger
         // with it.
         .icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(20, bar_h - 12)), u.theme.palette.black),
+        .letter_font = u.theme.fonts.boldOfSize(@divTrunc(u.theme.fonts.config.default_font_size * 5, 3)) catch u.theme.fonts.bold,
         // 24 pixels at the 12-pixel font.
         .section_icons = .init(init.io, init.environ_map, home orelse "/", @intCast(@max(24, u.theme.metrics.button_height)), u.theme.palette.black),
         .home = home,
