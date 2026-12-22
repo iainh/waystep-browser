@@ -139,7 +139,7 @@ pub const Page = struct {
         if (list.len == 0) u.text(f, x, y, pal.dark_gray, "No add-ons are installed.");
         // One row each: icon, name and version, description, buttons.
         const icon_px: i32 = 32;
-        const row_h = 2 * @as(i32, @intCast(f.height)) + bh + 24;
+        const row_h = 2 * @as(i32, @intCast(f.height)) + bh + 28;
         const visible: usize = @intCast(@max(1, @divTrunc(r.y + r.h - y, row_h)));
         if (u.event == .scroll and r.contains(u.pointer)) {
             const s = u.event.scroll;
@@ -151,7 +151,7 @@ pub const Page = struct {
             if (y + row_h > r.y + r.h) break;
             const row: Rect = .{ .x = x - 8, .y = y, .w = inner + 16, .h = row_h - 8 };
             u.fill(row, pal.white);
-            u.fill(.{ .x = row.x, .y = row.y + row.h - 1, .w = row.w, .h = 1 }, pal.outline);
+            if (u.painting()) u.canvas().outline(row, pal.outline);
             if (a.icon) |img| u.image(img, .{ .x = x, .y = y + 8, .w = icon_px, .h = icon_px });
             const tx = x + icon_px + 12;
             var buf: [256]u8 = undefined;
