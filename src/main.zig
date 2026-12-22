@@ -1195,15 +1195,15 @@ pub const App = struct {
             .never => false,
         };
         if (bar_shown and app.bookmarks.items.items.len > 0) {
-            // An etched line under the toolbar, as between a menu's groups.
-            u.fill(.{ .x = area.x, .y = top - 2, .w = area.w, .h = 1 }, pal.shade);
-            u.fill(.{ .x = area.x, .y = top - 1, .w = area.w, .h = 1 }, pal.white);
+            etchedLine(u, area.x, top - 2, area.w);
             top += 1;
             app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
             top += th + 4;
         }
         // What the page asks for, over it.
         if (app.tab().asks.items.len > 0) {
+            etchedLine(u, area.x, top - 2, area.w);
+            top += 1;
             app.askBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
             if (app.tabs.items.len == 0) return;
             top += th + 4;
@@ -1214,6 +1214,13 @@ pub const App = struct {
         if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
         if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
         try app.contents(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
+    }
+
+    /// A line between the bars at the top of the window, `w` wide from (x,
+    /// y), as between a menu's groups.
+    fn etchedLine(u: *ui.Context, x: i32, y: i32, w: i32) void {
+        u.fill(.{ .x = x, .y = y, .w = w, .h = 1 }, u.theme.palette.shade);
+        u.fill(.{ .x = x, .y = y + 1, .w = w, .h = 1 }, u.theme.palette.white);
     }
 
     /// The page at `place`, or what the window shows in its stead or over
