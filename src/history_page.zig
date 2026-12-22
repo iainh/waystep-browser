@@ -115,6 +115,11 @@ pub const Page = struct {
         if (middle) u.event = .none;
         const rows: Rows = .{ .p = p, .h = h, .icons = icons, .plain = plain, .now = now };
         const res = u.list(Id.of("history", 0), box, p.found.len, &p.st, rows, .{ .row_height = row_h });
+        if (p.found.len == 0 and u.painting()) {
+            const s = if (h.entries.items.len == 0) "No pages visited" else "No pages found";
+            const f = u.theme.fonts.normal;
+            u.text(f, box.x + @divTrunc(box.w - ui.textWidth(f, s), 2), box.y + 24, pal.dark_gray, s);
+        }
         if (middle) {
             const i = p.st.top + @as(usize, @intCast(@max(0, @divTrunc(u.pointer.y - box.y - 2, row_h))));
             if (i < p.found.len) out = .{ .open_tab = p.found[i] };
