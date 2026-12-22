@@ -12,6 +12,7 @@ const Rect = ui.Rect;
 const history = @import("history.zig");
 const History = history.History;
 const Favicons = @import("favicons.zig").Favicons;
+const Image = toolkit.raster.Image;
 
 const gpa = std.heap.c_allocator;
 
@@ -56,8 +57,9 @@ pub const Page = struct {
         };
     }
 
-    /// Draws and handles it over `r`, the page's place.
-    pub fn pass(p: *Page, u: *ui.Context, r: Rect, h: *History, icons: *Favicons, now: i64) !Outcome {
+    /// Draws and handles it over `r`, the page's place; `plain` is the
+    /// icon of a page that has none.
+    pub fn pass(p: *Page, u: *ui.Context, r: Rect, h: *History, icons: *Favicons, plain: ?*Image, now: i64) !Outcome {
         const pal = &u.theme.palette;
         const m = u.theme.metrics;
         const bh = m.button_height;
@@ -111,7 +113,7 @@ pub const Page = struct {
         // A middle click opens the row under it, chosen or not.
         const middle = u.event == .press and u.event.press.button == c.BTN_MIDDLE and box.contains(u.pointer);
         if (middle) u.event = .none;
-        const rows: Rows = .{ .p = p, .h = h, .icons = icons, .now = now };
+        const rows: Rows = .{ .p = p, .h = h, .icons = icons, .plain = plain, .now = now };
         const res = u.list(Id.of("history", 0), box, p.found.len, &p.st, rows, .{ .row_height = row_h });
         if (middle) {
             const i = p.st.top + @as(usize, @intCast(@max(0, @divTrunc(u.pointer.y - box.y - 2, row_h))));
@@ -136,6 +138,7 @@ pub const Page = struct {
         p: *const Page,
         h: *const History,
         icons: *Favicons,
+        plain: ?*Image,
         now: i64,
 
         /// The page's icon and title, its address in gray, and when it
@@ -146,7 +149,7 @@ pub const Page = struct {
             const pal = &u.theme.palette;
             const r = row.rect;
             const ty = r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2);
-            if (d.icons.get(e.uri)) |img| u.image(img, .{ .x = r.x + 6, .y = r.y + @divTrunc(r.h - 16, 2), .w = 16, .h = 16 });
+            if (d.icons.get(e.uri) orelse d.plain) |img| u.image(img, .{ .x = r.x + 6, .y = r.y + @divTrunc(r.h - 16, 2), .w = 16, .h = 16 });
             var when_buf: [32]u8 = undefined;
             const when = whenText(e.last, d.now, &when_buf);
             const ww = ui.textWidth(f, when);

@@ -1237,7 +1237,7 @@ pub const App = struct {
             return;
         }
         if (app.history_page) |*h| {
-            switch (try h.pass(u, app.platform.rect, &app.history, &app.favicons, c.time(null))) {
+            switch (try h.pass(u, app.platform.rect, &app.history, &app.favicons, app.icons.get(.@"text-html", true), c.time(null))) {
                 .none => {},
                 .close => app.closeHistoryPage(),
                 .open => |i| if (gpa.dupeSentinel(u8, app.history.entries.items[i].uri, 0)) |z| {
@@ -1467,7 +1467,11 @@ pub const App = struct {
         for (list, 0..) |i, k| {
             const e = app.history.entries.items[i];
             const buf = try a.create([256]u8);
-            items[k] = .{ .label = ui.fit(f, if (e.title.len > 0) e.title else e.uri, 360, buf), .id = base + 1 + i };
+            items[k] = .{
+                .label = ui.fit(f, if (e.title.len > 0) e.title else e.uri, 360, buf),
+                .id = base + 1 + i,
+                .icon = app.favicons.get(e.uri) orelse app.icons.get(.@"text-html", true),
+            };
         }
         items[items.len - 4] = .{ .separator = true };
         items[items.len - 3] = .{ .label = "Clear History", .id = base, .enabled = list.len > 0 };
@@ -4185,10 +4189,13 @@ pub fn main(init: std.process.Init) !void {
         .changed = App.onFaviconsChanged,
         .ctx = app,
     };
-    // Asked for now, as a folder's menu shows only those already here.
+    // Asked for now, as a folder's menu and the History menu show only
+    // those already here.
     for (app.bookmarks.items.items) |b| if (!b.folder) {
         _ = app.favicons.get(b.uri);
     };
+    var latest: [max_history_menu]usize = undefined;
+    for (app.history.recent(&latest)) |i| _ = app.favicons.get(app.history.entries.items[i].uri);
     app.signInToKagi();
     if (!private) app.suggester = kagi.Suggester.create(app, App.onSuggestions) catch null;
     try app.glib.attach(app.disp);
