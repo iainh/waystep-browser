@@ -11,7 +11,13 @@
 //! dialog that edits a bookmark (src/bookmark_editor.zig). Find in
 //! page and the downloads (src/downloads.zig) have bars along the foot.
 //! A tab whose page crashed offers to reload it (src/crash_page.zig).
-//! A blank tab shows the sites visited most (src/start_page.zig).
+//! One that cannot be loaded says why (src/load_error.zig). Sites ask
+//! for what they need the user's word for in a bar over the page
+//! (src/notice.zig, src/permissions.zig), and for a name and password in
+//! a dialog (src/auth_dialog.zig). Files are chosen, notifications sent
+//! and a second start handed over through D-Bus (src/desktop.zig).
+//! A blank tab shows the sites visited most (src/start_page.zig), and
+//! the history page every one (src/history_page.zig).
 //! The Settings window (src/settings_window.zig) sets session restore,
 //! the home page, the search engine, the zoom level pages open at,
 //! text-only zoom, JavaScript and the download folder (src/settings.zig),
@@ -21,7 +27,7 @@
 //! links and the words selected with it (src/kagi.zig). What another browser
 //! running saves to the settings reaches this one too.
 //!
-//!   waystep-browser [URL...]
+//!   waystep-browser [--new-window] [--private] [URL...]
 //!
 //! Ctrl+T opens a tab, Ctrl+W closes one, Ctrl+Shift+T opens it again,
 //! Ctrl+Tab and Ctrl+Page Down go to the next, Ctrl+Shift+Tab and
@@ -58,6 +64,12 @@ const icons = @import("icons.zig");
 const bookmark_editor = @import("bookmark_editor.zig");
 const Favicons = @import("favicons.zig").Favicons;
 const session = @import("session.zig");
+const desktop = @import("desktop.zig");
+const permissions = @import("permissions.zig");
+const LoadError = @import("load_error.zig").LoadError;
+const auth_dialog = @import("auth_dialog.zig");
+const AuthDialog = auth_dialog.AuthDialog;
+const history_page = @import("history_page.zig");
 const settings = @import("settings.zig");
 const addons = @import("addons.zig");
 const blocker_mod = @import("blocker.zig");
@@ -72,15 +84,16 @@ const gpa = std.heap.c_allocator;
 const address_id = Id.of("address", 0);
 /// The tabs over the page, which holds the toolbar and, in a well under
 /// it, the web view.
-const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true };
+const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true, .asks = true };
 /// How many closed tabs Ctrl+Shift+T can open again.
 const max_closed = 20;
 /// How many pages the History menu lists.
 const max_history_menu = 15;
 /// The Bookmarks menu's Edit This Bookmark entry, past any 1 + i.
 const edit_page = 1 << 28;
-/// The History menu's Downloads entry.
+/// The History menu's Downloads and Show All History entries.
 const show_downloads = edit_page + 1;
+const show_history = edit_page + 3;
 /// The Bookmarks menu's New Folder entry.
 const new_folder = edit_page + 2;
 /// The app menu's Bookmarks and History submenus: their menus' entries,
@@ -88,11 +101,15 @@ const new_folder = edit_page + 2;
 const app_bookmarks = 1 << 29;
 const app_history = 2 << 29;
 /// The app menu's History entry, whose submenu Ctrl+H opens.
-const app_menu_history = 4;
+const app_menu_history = 5;
 /// The app menu's own entries.
-const AppAction = enum(usize) { new_tab, private_window, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit, bar_always, bar_start_page, bar_never };
+const AppAction = enum(usize) { new_tab, new_window, private_window, fullscreen, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit, bar_always, bar_start_page, bar_never };
 /// The entries of a bookmark's or folder's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, new_folder, delete };
+/// The entries of a tab's menu, and of the strip's after them.
+const TabAction = enum(usize) { new_tab, reload, duplicate, pin, mute, close, close_others, close_right, reopen };
+/// How many pages the Back and Forward buttons' menus list.
+const max_steps = 15;
 const AddressAction = enum(usize) { cut, copy, paste, paste_go, delete, select_all };
 const find_id = Id.of("find", 0);
 /// The most matches find in page counts.
@@ -162,6 +179,51 @@ const Find = struct {
 
 const Step = enum { fresh, next, previous };
 
+/// What a page asks for, in a bar over it until the user answers.
+const Ask = struct {
+    what: union(enum) {
+        permission: struct { request: *c.WebKitPermissionRequest, kinds: [2]permissions.Kind, n: usize },
+        /// To open an address in another program.
+        open: struct { uri: [:0]u8, program: []u8 },
+    },
+    /// Whose page it is.
+    origin: [:0]u8,
+
+    /// Answers it and lets it go.
+    fn finish(a: Ask, yes: bool) void {
+        switch (a.what) {
+            .permission => |p| {
+                if (yes) c.webkit_permission_request_allow(p.request) else c.webkit_permission_request_deny(p.request);
+                c.g_object_unref(p.request);
+            },
+            .open => |o| {
+                if (yes) {
+                    var err: ?*c.GError = null;
+                    if (c.g_app_info_launch_default_for_uri(o.uri.ptr, null, &err) == 0) if (err) |e| {
+                        std.log.err("opening {s}: {s}", .{ o.uri, std.mem.span(e.message) });
+                        c.g_error_free(e);
+                    };
+                }
+                gpa.free(o.uri);
+                gpa.free(o.program);
+            },
+        }
+        gpa.free(a.origin);
+    }
+};
+
+/// A page's notification on the desktop.
+const WebNote = struct {
+    note: *c.WebKitNotification,
+    tab: i32,
+    /// The notification service's id for it, 0 until it says.
+    id: u32 = 0,
+    serial: u32,
+};
+
+/// A tab closed, to open again as it was.
+const Closed = struct { tab: session.Tab, index: usize, arena: std.heap.ArenaAllocator };
+
 /// One web page in the window.
 pub const Tab = struct {
     app: *App,
@@ -180,19 +242,77 @@ pub const Tab = struct {
         uri: []u8,
         title: []u8,
     } = null,
+    /// Why the page did not load, until another does. An empty page is in
+    /// its place in the tab's history (`alternate` while that loads).
+    failed: ?LoadError = null,
+    alternate: bool = false,
+    /// The name and password a server asks for.
+    auth: ?*AuthDialog = null,
+    /// The name last given to one.
+    auth_name: []u8 = &.{},
+    /// What the page asks for, the first in the bar over it.
+    asks: std.ArrayList(Ask) = .empty,
+    /// Kept small before the other tabs.
+    pinned: bool = false,
+    /// A tab from last time not shown yet: it loads once it is.
+    asleep: ?struct { tab: session.Tab, arena: std.heap.ArenaAllocator } = null,
     /// Opened blank by the browser, not by a page, so it shows the start
     /// page while it has no address.
     start: bool = false,
 
     /// Whether it shows the start page (src/start_page.zig).
     fn showsStart(t: *const Tab) bool {
-        return t.start and t.crashed == null and t.uri().len == 0;
+        return t.start and t.crashed == null and t.failed == null and t.uri().len == 0;
     }
 
     /// Whether the page is kept from input: it waits for its dialog's
-    /// answer, or its process is gone.
+    /// answer, or it is not there.
     fn blocked(t: *const Tab) bool {
-        return t.dialog != null or t.crashed != null;
+        return t.dialog != null or t.auth != null or t.crashed != null or t.failed != null;
+    }
+
+    /// Another page loads in place of the one that failed to.
+    fn forgetFailure(t: *Tab) void {
+        if (t.failed) |e| e.deinit();
+        t.failed = null;
+    }
+
+    fn forgetAuth(t: *Tab) void {
+        const a = t.auth orelse return;
+        t.auth = null;
+        _ = c.g_signal_handlers_disconnect_matched(a.request, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
+        a.destroy();
+    }
+
+    fn denyAsks(t: *Tab) void {
+        for (t.asks.items) |a| a.finish(false);
+        t.asks.clearRetainingCapacity();
+    }
+
+    /// Whether the page makes sound, or would if it were not muted.
+    pub fn sound(t: *const Tab) @FieldType(ui.tabs.Mark, "sound") {
+        if (c.webkit_web_view_get_is_muted(t.web_view) != 0) return .muted;
+        return if (c.webkit_web_view_is_playing_audio(t.web_view) != 0) .playing else .none;
+    }
+
+    /// The page's origin, such as "https://example.org"; the caller frees
+    /// it. Null for a page that has none.
+    fn origin(t: *const Tab) ?[:0]u8 {
+        return originOf(t.uri());
+    }
+
+    /// What opens the tab again as it is, in `a`.
+    fn saved(t: *const Tab, a: std.mem.Allocator) !session.Tab {
+        if (t.asleep) |s| return .{ .uri = try a.dupeSentinel(u8, s.tab.uri, 0), .title = try a.dupe(u8, s.tab.title), .state = try a.dupe(u8, s.tab.state), .pinned = t.pinned };
+        var out: session.Tab = .{ .uri = try a.dupeSentinel(u8, t.uri(), 0), .title = try a.dupe(u8, t.title()), .pinned = t.pinned };
+        const st = c.webkit_web_view_get_session_state(t.web_view) orelse return out;
+        defer c.webkit_web_view_session_state_unref(st);
+        const bytes = c.webkit_web_view_session_state_serialize(st) orelse return out;
+        defer c.g_bytes_unref(bytes);
+        var n: usize = 0;
+        const data = c.g_bytes_get_data(bytes, &n);
+        if (data != null) out.state = try a.dupe(u8, @as([*]const u8, @ptrCast(data))[0..n]);
+        return out;
     }
 
     /// The page is loading again, in a new process.
@@ -206,6 +326,8 @@ pub const Tab = struct {
     /// What its tab and the window are called.
     pub fn title(t: *const Tab) []const u8 {
         if (t.crashed) |k| return k.title;
+        if (t.failed) |e| return e.title;
+        if (t.asleep) |s| return if (s.tab.title.len > 0) s.tab.title else s.tab.uri;
         const s = c.webkit_web_view_get_title(t.web_view);
         if (s != null and s[0] != 0) return std.mem.span(s);
         const u = c.webkit_web_view_get_uri(t.web_view);
@@ -213,9 +335,20 @@ pub const Tab = struct {
         return "New Tab";
     }
 
+    /// Whether its page came over TLS from a server the browser trusts
+    /// without being told to.
+    fn trusted(t: *const Tab) bool {
+        if (t.failed) |e| return e.certificate == null;
+        if (t.asleep != null) return true;
+        var errors: c.GTlsCertificateFlags = 0;
+        return c.webkit_web_view_get_tls_info(t.web_view, null, &errors) == 0 or errors == 0;
+    }
+
     /// Its address as the field shows it: empty for a blank page.
     pub fn uri(t: *const Tab) []const u8 {
         if (t.crashed) |k| return k.uri;
+        if (t.failed) |e| return e.uri;
+        if (t.asleep) |s| return s.tab.uri;
         const u = c.webkit_web_view_get_uri(t.web_view);
         if (u == null or std.mem.eql(u8, std.mem.span(u), "about:blank")) return "";
         return std.mem.span(u);
@@ -231,8 +364,32 @@ pub const App = struct {
     platform: Platform = undefined,
     tabs: std.ArrayList(*Tab) = .empty,
     current: usize = 0,
-    /// The addresses of the tabs closed, the last at the end.
-    closed: std.ArrayList([]u8) = .empty,
+    /// The tabs closed, the last at the end.
+    closed: std.ArrayList(Closed) = .empty,
+    /// The file the open tabs are kept in as they change, but in a
+    /// private window or one beside the browser's first, and the timer
+    /// that writes it soon.
+    session_path: ?[:0]const u8 = null,
+    session_timer: c_uint = 0,
+    /// What the user said sites may do.
+    permissions: permissions.Permissions,
+    /// Whether the answer to what a page asks is kept.
+    remember: bool = true,
+    /// The pages' notifications on the desktop.
+    notes: std.ArrayList(WebNote) = .empty,
+    note_serial: u32 = 0,
+    /// What lets the window come forward for a click on a notification.
+    note_token: ?[:0]u8 = null,
+    /// A line said over the page for a while.
+    toast: ?[]u8 = null,
+    toast_timer: c_uint = 0,
+    /// The page shown had the window cover the screen, which ends with it.
+    page_fullscreen: bool = false,
+    /// The toolbar shows while the window covers the screen, as the
+    /// pointer went to its top edge.
+    reveal: bool = false,
+    /// The history page shows over the page.
+    history_page: ?history_page.Page = null,
     tab_state: ui.tabs.State = .{},
     address: ui.TextField,
     address_rect: Rect = .{},
@@ -272,8 +429,6 @@ pub const App = struct {
     web_settings: *c.WebKitSettings = undefined,
     /// The bookmark being dragged along the bookmarks toolbar.
     bar_drag: ?usize = null,
-    /// The flat button under the pointer (see `flatButton`).
-    flat_hover: ?Id = null,
     /// What the address field suggests, listed under it.
     completion: address_bar.List = .{},
     home: ?[]const u8,
@@ -297,6 +452,14 @@ pub const App = struct {
         app,
         /// The address field's menu: an `AddressAction`.
         address,
+        /// A tab's menu, by the tab's id, or the strip's: a `TabAction`.
+        tab: ?i32,
+        /// The Back or Forward button's: how far to go, less than 0 back,
+        /// from `max_steps`.
+        steps,
+        /// The padlock's: a permission's kind, by three, and what it is
+        /// to be: ask, allow or block.
+        site,
     } = .none,
     /// While a pass paints: its paint, and a script dialog's rectangle
     /// once the window under it is flushed.
@@ -332,6 +495,52 @@ pub const App = struct {
     /// A new tab loading `uri`, or opened by `related`'s page, after the
     /// current tab when a page opened it and at the end otherwise.
     pub fn newTab(app: *App, uri: ?[:0]const u8, related: ?*c.WebKitWebView) !*Tab {
+        const t = try app.makeTab(related);
+        t.start = uri == null and related == null;
+        // A blank page still draws, so the tab is not left black. A
+        // page's window loads what its opener asks for.
+        if (related == null) c.webkit_web_view_load_uri(t.web_view, if (uri) |u| u.ptr else "about:blank");
+        return t;
+    }
+
+    /// A tab as `saved` kept it, at the end, which loads once it is shown.
+    fn sleepingTab(app: *App, s: session.Tab) !*Tab {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const copy: session.Tab = .{ .uri = try a.dupeSentinel(u8, s.uri, 0), .title = try a.dupe(u8, s.title), .state = try a.dupe(u8, s.state), .pinned = s.pinned };
+        const t = try app.makeTab(null);
+        t.pinned = s.pinned;
+        t.asleep = .{ .tab = copy, .arena = arena };
+        return t;
+    }
+
+    /// Loads a tab from last time, with the pages behind and ahead of it.
+    fn wake(_: *App, t: *Tab) void {
+        var s = t.asleep orelse return;
+        t.asleep = null;
+        defer s.arena.deinit();
+        if (s.tab.state.len > 0) {
+            const bytes = c.g_bytes_new(s.tab.state.ptr, s.tab.state.len);
+            defer c.g_bytes_unref(bytes);
+            if (c.webkit_web_view_session_state_new(bytes)) |st| {
+                defer c.webkit_web_view_session_state_unref(st);
+                c.webkit_web_view_restore_session_state(t.web_view, st);
+                if (c.webkit_back_forward_list_get_current_item(c.webkit_web_view_get_back_forward_list(t.web_view))) |item|
+                    return c.webkit_web_view_go_to_back_forward_list_item(t.web_view, item);
+            }
+        }
+        c.webkit_web_view_load_uri(t.web_view, s.tab.uri.ptr);
+    }
+
+    /// How many tabs are pinned: those before the others.
+    fn pinnedCount(app: *const App) usize {
+        for (app.tabs.items, 0..) |t, i| if (!t.pinned) return i;
+        return app.tabs.items.len;
+    }
+
+    /// A tab whose web view has loaded nothing.
+    fn makeTab(app: *App, related: ?*c.WebKitWebView) !*Tab {
         // Each tab has its own content manager, which carries the
         // add-ons' scripts.
         const ucm = c.webkit_user_content_manager_new();
@@ -347,9 +556,9 @@ pub const App = struct {
         errdefer c.g_object_unref(wv);
         const t = try gpa.create(Tab);
         errdefer gpa.destroy(t);
-        t.* = .{ .app = app, .web_view = wv, .page = try Page.create(&app.platform, c.webkit_web_view_get_wpe_view(wv) orelse return error.NoWebView), .start = uri == null and related == null };
+        t.* = .{ .app = app, .web_view = wv, .page = try Page.create(&app.platform, c.webkit_web_view_get_wpe_view(wv) orelse return error.NoWebView) };
         errdefer t.page.destroy();
-        const at = if (related != null and app.tabs.items.len > 0) app.current + 1 else app.tabs.items.len;
+        const at = if (related != null and app.tabs.items.len > 0) @max(app.current + 1, app.pinnedCount()) else app.tabs.items.len;
         try app.tabs.insert(gpa, at, t);
         if (at <= app.current and app.tabs.items.len > 1) app.current += 1;
         connect(wv, "notify::uri", &onUri, t);
@@ -367,16 +576,22 @@ pub const App = struct {
         connect(wv, "script-dialog", &onScriptDialog, t);
         connect(wv, "decide-policy", &onDecidePolicy, t);
         connect(wv, "web-process-terminated", &onWebProcessTerminated, t);
+        connect(wv, "load-failed-with-tls-errors", &onUntrusted, t);
+        connect(wv, "authenticate", &onAuthenticate, t);
+        connect(wv, "permission-request", &onPermissionRequest, t);
+        connect(wv, "query-permission-state", &onQueryPermission, t);
+        connect(wv, "run-file-chooser", &onRunFileChooser, t);
+        connect(wv, "show-notification", &onShowNotification, t);
+        connect(wv, "notify::is-playing-audio", &onSound, t);
+        connect(wv, "notify::is-muted", &onSound, t);
         t.id = app.next_tab_id;
         app.next_tab_id += 1;
         if (app.addons) |e| addons.attachTab(e, t, related) catch |err| std.log.warn("add-ons cannot reach a tab: {t}", .{err});
         const fc = c.webkit_web_view_get_find_controller(wv);
         connect(fc, "counted-matches", &onCountedMatches, t);
         connect(fc, "failed-to-find-text", &onFailedToFind, t);
-        // A blank page still draws, so the tab is not left black. A
-        // page's window loads what its opener asks for.
         c.webkit_web_view_set_zoom_level(wv, app.settings.zoomLevel());
-        if (related == null) c.webkit_web_view_load_uri(wv, if (uri) |u| u.ptr else "about:blank");
+        app.sessionChanged();
         app.win.redraw();
         return t;
     }
@@ -389,12 +604,18 @@ pub const App = struct {
     /// Shows tab `i`.
     pub fn select(app: *App, i: usize) void {
         app.downloads_page = false;
+        app.dropHistoryPage();
         app.setHoverLink("");
         app.current = i;
         const t = app.tab();
+        // Another tab's page does not keep the screen.
+        if (app.platform.full) |p| if (p != t.page) app.platform.endFullscreen();
+        app.wake(t);
+        app.sessionChanged();
         app.menus.close();
         // A prompt the tab shows has the keyboard.
-        if (app.ui.focus == script_dialog.field_id) app.ui.focus = null;
+        app.dropDialogFocus();
+        if (t.auth) |a| app.ui.focus = a.firstField();
         if (t.dialog) |d| if (d.kind == c.WEBKIT_SCRIPT_DIALOG_PROMPT) {
             app.ui.focus = script_dialog.field_id;
         };
@@ -418,15 +639,25 @@ pub const App = struct {
     /// Closes tab `i`, and the window with its last tab.
     pub fn closeTab(app: *App, i: usize) void {
         app.menus.close();
-        const t = app.tabs.orderedRemove(i);
+        const t = app.tabs.items[i];
+        if (app.platform.full == t.page) app.platform.endFullscreen();
+        _ = app.tabs.orderedRemove(i);
         // Kept for Ctrl+Shift+T, the oldest forgotten past the last few.
-        if (t.uri().len > 0) if (gpa.dupe(u8, t.uri())) |s| {
-            if (app.closed.items.len == max_closed) gpa.free(app.closed.orderedRemove(0));
-            app.closed.append(gpa, s) catch gpa.free(s);
-        } else |_| {};
+        if (t.uri().len > 0) app.keepClosed(t, i) catch {};
         _ = c.g_signal_handlers_disconnect_matched(t.web_view, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         _ = c.g_signal_handlers_disconnect_matched(c.webkit_web_view_get_find_controller(t.web_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, t);
         if (t.dialog) |d| d.finish(false);
+        t.forgetAuth();
+        gpa.free(t.auth_name);
+        t.denyAsks();
+        t.asks.deinit(gpa);
+        t.forgetFailure();
+        if (t.asleep) |*s| s.arena.deinit();
+        var k: usize = 0;
+        while (k < app.notes.items.len) if (app.notes.items[k].tab == t.id) app.dropNote(k) else {
+            k += 1;
+        };
+        app.sessionChanged();
         if (app.addons) |e| addons.detachTab(e, t);
         if (app.blocker) |b| b.detach(c.webkit_web_view_get_user_content_manager(t.web_view).?);
         t.recovered();
@@ -443,14 +674,111 @@ pub const App = struct {
         app.select(app.current);
     }
 
-    /// Ctrl+Shift+T: opens the tab closed last again, at the end.
+    fn keepClosed(app: *App, t: *const Tab, i: usize) !void {
+        var k: Closed = .{ .tab = undefined, .index = i, .arena = .init(gpa) };
+        errdefer k.arena.deinit();
+        k.tab = try t.saved(k.arena.allocator());
+        if (app.closed.items.len == max_closed) {
+            var old = app.closed.orderedRemove(0);
+            old.arena.deinit();
+        }
+        try app.closed.append(gpa, k);
+    }
+
+    /// Ctrl+Shift+T: opens the tab closed last again, where it was, with
+    /// the pages behind and ahead of it.
     fn reopenTab(app: *App) void {
-        const s = app.closed.pop() orelse return;
-        defer gpa.free(s);
-        const z = gpa.dupeSentinel(u8, s, 0) catch return;
-        defer gpa.free(z);
-        const t = app.newTab(z, null) catch return;
+        var k = app.closed.pop() orelse return;
+        defer k.arena.deinit();
+        const t = app.sleepingTab(k.tab) catch return;
+        const n = app.pinnedCount();
+        const last = app.tabs.items.len - 1;
+        app.moveTab(last, if (t.pinned) @min(k.index, n, last) else std.math.clamp(k.index, @min(n, last), last));
         app.select(app.indexOf(t).?);
+    }
+
+    /// Puts tab `from` in `to`'s place; the one shown stays so.
+    pub fn moveTab(app: *App, from: usize, to: usize) void {
+        if (from == to) return;
+        const shown = app.tab();
+        const t = app.tabs.orderedRemove(from);
+        app.tabs.insertAssumeCapacity(to, t);
+        app.current = app.indexOf(shown).?;
+        app.sessionChanged();
+        if (app.addons) |e| addons.tabMoved(e, t, from, to);
+        app.win.redraw();
+    }
+
+    /// Ctrl+Shift+Page Up and Page Down: moves the tab shown among those
+    /// pinned as it is.
+    fn shiftTab(app: *App, right: bool) void {
+        const i = app.current;
+        const to = if (right) i + 1 else i -% 1;
+        if (to >= app.tabs.items.len or app.tabs.items[to].pinned != app.tab().pinned) return;
+        app.moveTab(i, to);
+    }
+
+    /// Pins a tab after those pinned, or puts it back before the others.
+    fn setPinned(app: *App, t: *Tab, on: bool) void {
+        if (t.pinned == on) return;
+        const i = app.indexOf(t) orelse return;
+        const n = app.pinnedCount();
+        t.pinned = on;
+        app.moveTab(i, if (on) n else n - 1);
+        app.sessionChanged();
+        app.win.redraw();
+    }
+
+    /// Opens a copy of `t` after it, with the pages behind and ahead.
+    fn duplicateTab(app: *App, t: *Tab) void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var s = t.saved(arena.allocator()) catch return;
+        if (s.uri.len == 0) return app.openBlank();
+        s.pinned = false;
+        const nt = app.sleepingTab(s) catch return;
+        app.moveTab(app.tabs.items.len - 1, @max((app.indexOf(t) orelse return) + 1, app.pinnedCount()));
+        app.select(app.indexOf(nt).?);
+    }
+
+    fn toggleMute(app: *App, t: *Tab) void {
+        c.webkit_web_view_set_is_muted(t.web_view, @intFromBool(c.webkit_web_view_get_is_muted(t.web_view) == 0));
+        app.win.redraw();
+    }
+
+    // ---- the session ----
+
+    /// A tab opened, closed, moved or went to another page: the file that
+    /// opens them again is written soon.
+    fn sessionChanged(app: *App) void {
+        if (app.session_path == null or app.session_timer != 0) return;
+        app.session_timer = c.g_timeout_add(1000, &onSessionTimer, app);
+    }
+
+    fn onSessionTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const app: *App = @ptrCast(@alignCast(data));
+        app.session_timer = 0;
+        app.saveSession();
+        return 0;
+    }
+
+    /// Keeps the tabs for the next start; none when the last was closed,
+    /// or when the settings say not to open them, so turning that back on
+    /// brings back nothing old.
+    fn saveSession(app: *App) void {
+        const path = app.session_path orelse return;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var list: std.ArrayList(session.Tab) = .empty;
+        var current: usize = 0;
+        if (app.settings.restore) for (app.tabs.items, 0..) |t, i| {
+            if (t.uri().len == 0) continue;
+            if (i == app.current) current = list.items.len;
+            list.append(a, t.saved(a) catch return) catch return;
+        };
+        const data = session.write(a, list.items, current) catch return;
+        history_mod.writeFile(gpa, path, data);
     }
 
     /// The tab `step` tabs on, round the ends.
@@ -468,12 +796,22 @@ pub const App = struct {
 
     /// Ctrl+Shift+N: a private window, in a browser of its own, so it
     /// shares nothing with this one.
-    fn openPrivate(_: *App) void {
-        var argv = [_:null]?[*:0]const u8{ "/proc/self/exe", "--private" };
+    fn openPrivate(app: *App) void {
+        app.spawn("--private");
+    }
+
+    /// Ctrl+N: another window, in a browser of its own beside this one,
+    /// whose tabs are not kept for the next start.
+    fn openWindow(app: *App) void {
+        app.spawn("--new-window");
+    }
+
+    fn spawn(_: *App, how: [*:0]const u8) void {
+        var argv = [_:null]?[*:0]const u8{ "/proc/self/exe", how };
         var err: ?*c.GError = null;
         if (c.g_spawn_async(null, @ptrCast(&argv), null, c.G_SPAWN_DEFAULT, null, null, null, &err) == 0) {
             if (err) |e| {
-                std.log.err("opening a private window: {s}", .{std.mem.span(e.message)});
+                std.log.err("opening a window: {s}", .{std.mem.span(e.message)});
                 c.g_error_free(e);
             }
         }
@@ -489,6 +827,7 @@ pub const App = struct {
 
     pub fn loadUri(app: *App, uri: [:0]const u8) void {
         app.closeDownloads();
+        app.closeHistoryPage();
         c.webkit_web_view_load_uri(app.tab().web_view, uri.ptr);
         // As WebKit has it, such as with the "/" of a site's front page,
         // so the field can shorten it.
@@ -635,7 +974,7 @@ pub const App = struct {
     /// crash, or by the bookmark editor, the downloads or the start page
     /// over it.
     fn pageBlocked(app: *const App) bool {
-        return app.editor != null or app.downloads_page or app.tab().blocked() or app.tab().showsStart();
+        return app.editor != null or app.downloads_page or app.history_page != null or app.tab().blocked() or app.tab().showsStart();
     }
 
     // ---- laying out ----
@@ -645,6 +984,11 @@ pub const App = struct {
     fn pass(app: *App) !void {
         const u = &app.ui;
         const pal = &u.theme.palette;
+        if (app.chromeHidden()) {
+            const all: Rect = .{ .w = app.win.width, .h = app.win.height };
+            if (u.painting()) u.fill(all, pal.black);
+            return app.contents(all);
+        }
         // The downloads along the foot, under the tabs' page.
         const dl_h = app.downloads.height(u);
         const area = app.tabBar(.{ .w = app.win.width, .h = app.win.height - dl_h });
@@ -657,14 +1001,21 @@ pub const App = struct {
         var x: i32 = area.x;
         const wv = app.tab().web_view;
         const loading = c.webkit_web_view_is_loading(wv) != 0 and app.tab().crashed == null;
-        if (app.iconButton(Id.of("Back", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"go-previous", "Back", c.webkit_web_view_can_go_back(wv) != 0)) c.webkit_web_view_go_back(wv);
-        x += bh + 2;
-        if (app.iconButton(Id.of("Forward", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"go-next", "Forward", c.webkit_web_view_can_go_forward(wv) != 0)) c.webkit_web_view_go_forward(wv);
-        x += bh + 2;
+        // A right click lists the pages to go to.
+        inline for (.{ .{ "Back", icons.Name.@"go-previous", false }, .{ "Forward", icons.Name.@"go-next", true } }) |b| {
+            const br: Rect = .{ .x = x, .y = y, .w = bh, .h = bh };
+            const can = if (b[2]) c.webkit_web_view_can_go_forward(wv) != 0 else c.webkit_web_view_can_go_back(wv) != 0;
+            if (u.event == .press and u.event.press.button == c.BTN_RIGHT and br.contains(u.pointer)) {
+                u.event = .none;
+                if (can) app.openStepsMenu(br, b[2]);
+            }
+            if (app.iconButton(Id.of(b[0], 0), br, b[1], b[0], can)) if (b[2]) app.goForward() else app.goBack();
+            x += bh + 2;
+        }
         // Reload, or Stop while the page loads.
         if (loading) {
             if (app.iconButton(Id.of("Stop", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"process-stop", "Stop", true)) c.webkit_web_view_stop_loading(wv);
-        } else if (app.iconButton(Id.of("Reload", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"view-refresh", "Reload", true)) c.webkit_web_view_reload(wv);
+        } else if (app.iconButton(Id.of("Reload", 0), .{ .x = x, .y = y, .w = bh, .h = bh }, .@"view-refresh", "Reload", true)) app.reload(false);
         x += bh + 2;
         // Home, when the settings name a home page.
         if (app.settings.home_page.len > 0) {
@@ -709,24 +1060,33 @@ pub const App = struct {
         {
             const r: Rect = .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh };
             app.app_menu_rect = r;
-            if (app.imageButton(Id.of("app-menu", 0), r, app.icons.get(.@"open-menu", true), "≡", .{ .menu = true })) app.openAppMenu(null);
+            if (u.button(Id.of("app-menu", 0), r, "≡", .{ .menu = true, .icon = app.icons.get(.@"open-menu", true), .icon_size = @intCast(app.icons.px) })) app.openAppMenu(null);
         }
         const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = bh };
         app.address_rect = field;
         const page_uri = app.tab().uri();
         // A padlock at the start of the field, open for a page not sent
-        // over TLS. The text field starts a little under it, painting only
+        // over TLS; one that did not load has none, unless for its
+        // certificate. The text field starts a little under it, painting only
         // past it, so its own left edge and corners never show, not even
         // on a scaled output, where their curves are drawn after the
         // fills; the field's well is then drawn around both.
-        const lock: ?icons.Name = if (std.mem.startsWith(u8, page_uri, "https://"))
-            .@"channel-secure-symbolic"
+        const unloaded = if (app.tab().failed) |e| e.certificate == null else false;
+        const lock: ?icons.Name = if (unloaded) null else if (std.mem.startsWith(u8, page_uri, "https://"))
+            (if (app.tab().trusted()) .@"channel-secure-symbolic" else .@"channel-insecure-symbolic")
         else if (std.mem.startsWith(u8, page_uri, "http://")) .@"channel-insecure-symbolic" else null;
         const lock_w: i32 = if (lock != null) bh - 8 else 0;
         // A press in the field, which has taken the keyboard from it
         // already: whether the field had it is asked of the pass before.
         // As in GTK, a click puts the cursor where it lands, and only
         // the keys that give the field the keyboard select all of it.
+        // A press on the padlock tells of the site and what it may do.
+        if (lock != null and u.event == .press and u.event.press.button == c.BTN_LEFT and
+            (Rect{ .x = field.x, .y = field.y, .w = lock_w, .h = field.h }).contains(u.pointer))
+        {
+            u.event = .none;
+            app.openSiteMenu(.{ .x = field.x, .y = field.y, .w = lock_w, .h = field.h });
+        }
         const pressed = u.event == .press and field.contains(u.pointer);
         if (pressed) {
             const p = u.event.press;
@@ -738,19 +1098,12 @@ pub const App = struct {
                     app.platform.focus(false);
                     app.showTop();
                 }
-            } else if (p.button == c.BTN_LEFT or p.button == c.BTN_RIGHT) {
-                // A right click keeps the selection for its menu; a click
-                // on the padlock puts the cursor at the start of the text
-                // shown, as a click at its left edge would.
+            } else if (p.button == c.BTN_RIGHT) {
+                // It keeps the selection for its menu.
                 u.event = .none;
                 u.focus = address_id;
                 app.platform.focus(false);
-                if (p.button == c.BTN_RIGHT) {
-                    app.openAddressMenu(u.pointer);
-                } else {
-                    app.address.setCursor(app.address.view_position);
-                    if (!app.address_focused) app.showTop();
-                }
+                app.openAddressMenu(u.pointer);
             }
         }
         // The address without "https://" while the field does not have
@@ -846,33 +1199,63 @@ pub const App = struct {
             app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
             top += th + 4;
         }
+        // What the page asks for, over it.
+        if (app.tab().asks.items.len > 0) {
+            app.askBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
+            if (app.tabs.items.len == 0) return;
+            top += th + 4;
+        }
         const find_h = if (app.find.open) th + 8 else 0;
         const well: Rect = .{ .x = area.x, .y = top, .w = area.w, .h = @max(2, area.y + area.h - top - find_h) };
         if (u.painting()) u.canvas().outline(well, pal.outline);
+        if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
+        if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
+        try app.contents(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
+    }
+
+    /// The page at `place`, or what the window shows in its stead or over
+    /// it: a dialog, the downloads, the history, or why there is no page.
+    fn contents(app: *App, place: Rect) !void {
+        const u = &app.ui;
         // The downloads, crash and start pages are the window's own, drawn
         // where the page would be, which is hidden: an add-on's pop-up
         // shows over them.
         const start = app.tab().showsStart() and app.tab().dialog == null and app.editor == null;
-        const covered = app.downloads_page or app.tab().crashed != null or start;
+        const covered = app.downloads_page or app.history_page != null or app.tab().crashed != null or app.tab().failed != null or start;
         const shown: ?*platform_mod.Page = if (covered) null else app.tab().page;
         if (app.platform.active != shown) {
             app.platform.show(shown);
             app.platform.focus(app.win.focused and app.pageHasKeyboard());
         }
-        app.platform.place(.{ .x = well.x + 1, .y = well.y + 1, .w = well.w - 2, .h = well.h - 2 });
+        app.platform.place(place);
         // Add-on pages a page frames, where its policy keeps them out.
         if (app.addons) |e| addons.placeOverlays(e, if (shown != null and app.tab().dialog == null) app.tab() else null, app.platform.rect);
-        if (app.find.open) try app.findBar(.{ .x = well.x, .y = well.y + well.h - 1, .w = well.w, .h = find_h + 1 });
-        if (dl_h > 0) app.downloads.bar(u, .{ .x = 0, .y = app.win.height - dl_h, .w = app.win.width, .h = dl_h });
 
         if (app.downloads_page) {
             // Instead of the page and its dialogs.
             if (app.downloads.page(u, app.platform.rect)) app.closeDownloads();
             return;
         }
+        if (app.history_page) |*h| {
+            switch (try h.pass(u, app.platform.rect, &app.history, &app.favicons, c.time(null))) {
+                .none => {},
+                .close => app.closeHistoryPage(),
+                .open => |i| if (gpa.dupeSentinel(u8, app.history.entries.items[i].uri, 0)) |z| {
+                    defer gpa.free(z);
+                    app.loadUri(z);
+                } else |_| {},
+                .open_tab => |i| app.openInTab(app.history.entries.items[i].uri),
+            }
+            return;
+        }
         if (app.tab().crashed) |k| {
             if (crash_page.pass(u, app.platform.rect, k.reason, k.uri)) c.webkit_web_view_reload(app.tab().web_view);
-        }
+        } else if (app.tab().failed) |*e| switch (e.pass(u, app.platform.rect)) {
+            .none => {},
+            .retry => app.reload(false),
+            .leave => if (c.webkit_web_view_can_go_back(app.tab().web_view) != 0) app.goBack() else c.webkit_web_view_load_uri(app.tab().web_view, "about:blank"),
+            .trust => app.trustCertificate(),
+        };
         if (start) {
             const r = app.platform.rect;
             if (start_page.pass(u, r, &app.history, &app.favicons, @intCast(app.favicons.px))) |site| {
@@ -889,6 +1272,11 @@ pub const App = struct {
                 .ok => app.answer(true),
                 .cancel => app.answer(false),
             }
+        } else if (app.tab().auth) |a| {
+            const r = a.bounds(u, app.platform.rect);
+            if (u.painting() and app.paint_to != null) app.dialog_rect = r;
+            const answer_ = try a.pass(u, r);
+            if (answer_ != .none) app.answerAuth(app.tab(), answer_ == .ok);
         } else if (app.tab().crashed == null) if (app.editor) |*ed| {
             // Over the page, as a page's dialog is.
             const r = ed.bounds(u, app.platform.rect);
@@ -901,99 +1289,69 @@ pub const App = struct {
         };
     }
 
+    /// Whether only the page shows, as the window covers the screen: the
+    /// toolbar comes back while the pointer is at the top or something of
+    /// the window's own has the keyboard.
+    fn chromeHidden(app: *const App) bool {
+        if (!app.win.fullscreen and app.platform.full == null) return false;
+        if (app.platform.full != null) return true;
+        return !app.reveal and app.ui.focus == null and app.ui.menu == null and !app.menus.isOpen() and !app.find.open;
+    }
+
     /// A toolbar button showing theme icon `icon`, or `label` when no
-    /// theme draws it. A button wider than it is high shows `label` after
-    /// the icon (see `labelledWidth`). Returns true when it is clicked.
+    /// theme draws it. Returns true when it is clicked.
     fn iconButton(app: *App, id: Id, r: Rect, icon: icons.Name, label: []const u8, enabled: bool) bool {
-        return app.imageButton(id, r, app.icons.get(icon, enabled), label, .{ .enabled = enabled });
+        return app.ui.button(id, r, label, .{ .enabled = enabled, .icon = app.icons.get(icon, enabled), .icon_size = @intCast(app.icons.px) });
     }
 
-    /// A button showing `img`, as `iconButton` does, or `label` alone
-    /// when there is none.
-    fn imageButton(app: *App, id: Id, r: Rect, image: ?*toolkit.raster.Image, label: []const u8, o: ui.Context.ButtonOptions) bool {
+    /// The size of the icons on the bookmarks bar.
+    fn faviconSize(app: *const App) i32 {
+        return @intCast(app.favicons.px / 2);
+    }
+
+    /// What the page shown asks for first, in `r`, with the buttons that
+    /// answer it and whether to keep the answer.
+    fn askBar(app: *App, r: Rect) void {
         const u = &app.ui;
-        const enabled = o.enabled;
-        const img = image orelse return u.button(id, r, label, o);
-        const clicked = u.button(id, r, "", o);
-        const n: i32 = @intCast(app.icons.px);
-        // Pushed in a pixel while pressed, or while its menu is open, as
-        // the face is.
-        const d: i32 = @intFromBool(u.pushed(id, r));
-        const iy = r.y + @divTrunc(r.h - n, 2) + d;
-        if (r.w <= r.h) {
-            u.image(img, .{ .x = r.x + @divTrunc(r.w - n, 2) + d, .y = iy, .w = n, .h = n });
-            return clicked;
-        }
         const f = u.theme.fonts.normal;
-        const ix = r.x + @divTrunc(r.h - n, 2) + d;
-        u.image(img, .{ .x = ix, .y = iy, .w = n, .h = n });
-        var buf: [256]u8 = undefined;
-        const tx = ix + n + 5;
-        const s = ui.fit(f, label, r.x + r.w - 6 - tx, &buf);
-        u.text(f, tx, r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2) + d, if (enabled) u.theme.palette.black else u.theme.palette.disabled, s);
-        return clicked;
-    }
-
-    /// A button without a face, as the bookmarks bar's: only `img` (if
-    /// any) and `label` on what is under it, outlined while the pointer
-    /// is over it and pushed in while pressed. Returns true when it is
-    /// clicked.
-    fn flatButton(app: *App, id: Id, r: Rect, image: ?*toolkit.raster.Image, label: []const u8) bool {
-        const u = &app.ui;
-        const pal = &u.theme.palette;
-        var clicked = false;
-        if (u.event == .press and u.event.press.button == c.BTN_LEFT and u.hovers(id, r)) {
-            u.event = .none;
-            u.active = id;
-            u.press = u.pointer;
-            u.changed = true;
-        } else if (u.event == .release and u.active == id) {
-            u.event = .none;
-            u.active = null;
-            u.changed = true;
-            clicked = r.contains(u.pointer);
+        const t = app.tab();
+        const a = t.asks.items[0];
+        var right = r.x + r.w;
+        var answered: ?bool = null;
+        const labels: [2][]const u8 = if (a.what == .permission) .{ "Allow", "Block" } else .{ "Open", "Cancel" };
+        for (labels, 0..) |label, i| {
+            const w = u.buttonWidth(label, 70);
+            right -= w;
+            if (u.button(Id.of("ask", i), .{ .x = right, .y = r.y, .w = w, .h = r.h }, label, .{})) answered = i == 0;
+            right -= 4;
         }
-        // The pass that moves the pointer on or off it draws it again.
-        const hovered = u.hovers(id, r);
-        if (hovered != (app.flat_hover == id)) {
-            app.flat_hover = if (hovered) id else null;
-            u.changed = true;
+        // A private window keeps nothing.
+        const keeps = a.what == .permission and !app.private;
+        if (keeps) {
+            const w = u.checkWidth("Remember");
+            right -= w + 8;
+            _ = u.checkBox(Id.of("ask-remember", 0), .{ .x = right, .y = r.y, .w = w, .h = r.h }, "Remember", &app.remember);
         }
-        if (!u.painting()) return clicked;
-        const pressed = u.pushed(id, r);
-        if (pressed) {
-            ui.look.buttonFace(u.canvas(), pal, r, .pushed);
-        } else if (hovered) {
-            // An outline with its corners left out, as rounded as a button's.
-            u.fill(.{ .x = r.x + 1, .y = r.y, .w = r.w - 2, .h = 1 }, pal.outline);
-            u.fill(.{ .x = r.x + 1, .y = r.y + r.h - 1, .w = r.w - 2, .h = 1 }, pal.outline);
-            u.fill(.{ .x = r.x, .y = r.y + 1, .w = 1, .h = r.h - 2 }, pal.outline);
-            u.fill(.{ .x = r.x + r.w - 1, .y = r.y + 1, .w = 1, .h = r.h - 2 }, pal.outline);
+        if (u.painting()) {
+            var text_buf: [512]u8 = undefined;
+            var buf: [256]u8 = undefined;
+            const host = script_dialog.hostOf(a.origin);
+            const who = if (host.len > 0) host else "This page";
+            const text = switch (a.what) {
+                .permission => |p| if (p.n == 2)
+                    std.fmt.bufPrint(&text_buf, "{s} wants to {s} and microphone.", .{ who, p.kinds[0].wish() })
+                else
+                    std.fmt.bufPrint(&text_buf, "{s} wants to {s}.", .{ who, p.kinds[0].wish() }),
+                .open => |o| std.fmt.bufPrint(&text_buf, "{s} wants to open a link in {s}.", .{ who, o.program }),
+            } catch who;
+            u.text(f, r.x + 6, r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2), u.theme.palette.black, ui.fit(f, text, right - r.x - 12, &buf));
         }
-        // Pushed in a pixel while pressed, as a button's face is.
-        const d: i32 = @intFromBool(pressed);
-        const f = u.theme.fonts.normal;
-        const ty = r.y + @divTrunc(r.h - @as(i32, @intCast(f.height)), 2) + d;
-        var buf: [256]u8 = undefined;
-        const img = image orelse {
-            const s = ui.fit(f, label, r.w - 8, &buf);
-            u.text(f, r.x + @divTrunc(r.w - ui.textWidth(f, s), 2) + d, ty, pal.black, s);
-            return clicked;
-        };
-        const n: i32 = @intCast(app.favicons.px / 2);
-        const ix = r.x + @divTrunc(r.h - n, 2) + d;
-        u.image(img, .{ .x = ix, .y = r.y + @divTrunc(r.h - n, 2) + d, .w = n, .h = n });
-        const tx = ix + n + 5;
-        u.text(f, tx, ty, pal.black, ui.fit(f, label, r.x + r.w - 6 - tx, &buf));
-        return clicked;
-    }
-
-    /// The width of an icon button that shows `label` after its icon.
-    fn labelledWidth(app: *const App, label: []const u8) i32 {
-        const u = &app.ui;
-        const n: i32 = @intCast(app.favicons.px / 2);
-        // The icon's margin, the icon, the gap, the text and its margin.
-        return @divTrunc(u.theme.metrics.button_height - n, 2) + n + 5 + ui.textWidth(u.theme.fonts.normal, label) + 8;
+        const yes = answered orelse return;
+        _ = t.asks.orderedRemove(0);
+        if (a.what == .permission and keeps and app.remember) for (a.what.permission.kinds[0..a.what.permission.n]) |k|
+            app.permissions.set(a.origin, k, if (yes) .allow else .block);
+        a.finish(yes);
+        app.win.redraw();
     }
 
     /// The find bar in `r`: the text to find, Previous and Next, how many
@@ -1103,7 +1461,7 @@ pub const App = struct {
     fn historyItems(app: *App, a: std.mem.Allocator, base: usize) ![]menu.Item {
         var idx: [max_history_menu]usize = undefined;
         const list = app.history.recent(&idx);
-        const items = try a.alloc(menu.Item, @max(list.len, 1) + 4);
+        const items = try a.alloc(menu.Item, @max(list.len, 1) + 6);
         if (list.len == 0) items[0] = .{ .label = "No pages visited", .enabled = false };
         const f = app.ui.theme.fonts.normal;
         for (list, 0..) |i, k| {
@@ -1114,7 +1472,9 @@ pub const App = struct {
         items[items.len - 4] = .{ .separator = true };
         items[items.len - 3] = .{ .label = "Clear History", .id = base, .enabled = list.len > 0 };
         items[items.len - 2] = .{ .separator = true };
-        items[items.len - 1] = .{ .label = "Downloads", .id = base + show_downloads };
+        items[items.len - 1] = .{ .label = "Downloads", .id = base + show_downloads, .key = "Ctrl+J" };
+        items[items.len - 5] = .{ .label = "Show All History", .id = base + show_history, .key = "Ctrl+Shift+H" };
+        items[items.len - 6] = .{ .separator = true };
         return items;
     }
 
@@ -1182,6 +1542,7 @@ pub const App = struct {
         const reset = std.fmt.bufPrint(&zb, "Reset Zoom ({d}%)", .{@as(i64, @intFromFloat(@round(level * 100)))}) catch "Reset Zoom";
         const head = [_]menu.Item{
             .{ .label = "New Tab", .id = @intFromEnum(AppAction.new_tab), .key = "Ctrl+T" },
+            .{ .label = "New Window", .id = @intFromEnum(AppAction.new_window), .key = "Ctrl+N" },
             .{ .label = "New Private Window", .id = @intFromEnum(AppAction.private_window), .key = "Ctrl+Shift+N" },
             .{ .separator = true },
             .{ .label = "Bookmarks", .sub = app.bookmarksItems(a, app_bookmarks) catch return },
@@ -1193,6 +1554,7 @@ pub const App = struct {
             .{ .label = "Zoom In", .id = @intFromEnum(AppAction.zoom_in), .key = "Ctrl+=" },
             .{ .label = "Zoom Out", .id = @intFromEnum(AppAction.zoom_out), .key = "Ctrl+-" },
             .{ .label = a.dupe(u8, reset) catch return, .id = @intFromEnum(AppAction.zoom_reset), .key = "Ctrl+0" },
+            .{ .label = "Full Screen", .id = @intFromEnum(AppAction.fullscreen), .key = "Ctrl+Shift+F", .check = app.win.fullscreen },
             .{ .label = "Bookmarks Toolbar", .sub = a.dupe(menu.Item, &app.barItems(false)) catch return },
             .{ .separator = true },
             .{ .label = "Save Page", .id = @intFromEnum(AppAction.save), .key = "Ctrl+S", .enabled = has_page },
@@ -1272,7 +1634,7 @@ pub const App = struct {
         while (rest < list.len and shown < rects.len) : (rest = bm.end(rest)) {
             var buf: [256]u8 = undefined;
             const s = ui.fit(f, barLabel(list[rest]), 160, &buf);
-            const bw = if (app.barIcon(list[rest]) != null) app.labelledWidth(s) else u.buttonWidth(s, 24);
+            const bw = if (app.barIcon(list[rest]) != null) u.iconButtonWidth(s, app.faviconSize(), r.h) else u.buttonWidth(s, 24);
             // The last needs no room for » after it.
             const room = r.x + r.w - x - (if (bm.end(rest) < list.len) more_w + 4 else 0);
             if (bw > room) break;
@@ -1340,7 +1702,7 @@ pub const App = struct {
             // While dragged, the button is not pressed: it is not let go
             // on itself.
             const id = Id.of("bookmark", e);
-            if (app.flatButton(id, br, app.barIcon(b), s) and app.bar_drag == null) {
+            if (u.button(id, br, s, .{ .flat = true, .icon = app.barIcon(b), .icon_size = app.faviconSize() }) and app.bar_drag == null) {
                 if (b.folder) {
                     u.menu_button = id;
                     app.openFolderMenu(br, e);
@@ -1355,7 +1717,7 @@ pub const App = struct {
                 u.menu_button = Id.of("bookmarks-more", 0);
                 app.openBookmarkList(mr, rest);
             }
-            _ = app.flatButton(Id.of("bookmarks-more", 0), mr, null, "»");
+            _ = u.button(Id.of("bookmarks-more", 0), mr, "»", .{ .flat = true });
         }
         // A right click on the bar between its buttons adds a folder, or
         // chooses when the bar shows.
@@ -1621,6 +1983,11 @@ pub const App = struct {
     pub fn settingsOutcome(app: *App, p: *settings.Page, out: settings.Page.Outcome) void {
         switch (out) {
             .none, .close => return,
+            .clear_permissions => {
+                app.permissions.clear();
+                p.note = "Sites will ask again before they use your camera, your location and the like.";
+                return;
+            },
             .clear_data => {
                 // Cookies, caches and the sites' storage; the history
                 // and the bookmarks' icons stay.
@@ -1656,6 +2023,7 @@ pub const App = struct {
                 c.webkit_web_view_set_zoom_level(t.web_view, app.settings.zoomLevel());
         }
         app.downloads.folder = app.settings.download_dir;
+        app.downloads.ask = app.settings.ask_download;
         app.applyWebSettings();
         app.signInToKagi();
         app.redraw();
@@ -1713,7 +2081,7 @@ pub const App = struct {
             const has_popup = a.action.popup.len > 0;
             const open = e.popup_addon == a or e.popup_pending == a;
             if (open) u.menu_button = id else if (u.menu_button == id) u.menu_button = null;
-            if (app.imageButton(id, r, a.action.icon, short, .{ .enabled = a.action.enabled, .menu = has_popup })) addons.actionClicked(e, a);
+            if (u.button(id, r, short, .{ .enabled = a.action.enabled, .menu = has_popup, .icon = a.action.icon, .icon_size = @intCast(app.icons.px) })) addons.actionClicked(e, a);
             if (a.action.badge.len > 0 and u.painting()) {
                 const f = u.theme.fonts.normal;
                 var buf: [256]u8 = undefined;
@@ -1839,8 +2207,15 @@ pub const App = struct {
     fn applyWebSettings(app: *App) void {
         c.webkit_settings_set_enable_javascript(app.web_settings, @intFromBool(app.settings.javascript));
         c.webkit_settings_set_zoom_text_only(app.web_settings, @intFromBool(app.settings.zoom_text_only));
+        const ctx = c.webkit_web_context_get_default();
+        c.webkit_web_context_set_spell_checking_enabled(ctx, @intFromBool(app.settings.spell_check));
+        if (app.settings.spell_check) if (app.settings.spelling()) |lang| {
+            var langs = [_:null]?[*:0]const u8{lang.ptr};
+            c.webkit_web_context_set_spell_checking_languages(ctx, @ptrCast(&langs));
+        };
+        c.webkit_network_session_set_itp_enabled(app.net, @intFromBool(app.settings.limit_tracking));
         // The web processes running; those to come ask (onInitExtensions).
-        c.webkit_web_context_send_message_to_all_extensions(c.webkit_web_context_get_default(), c.webkit_user_message_new("privacy-signals", c.g_variant_new_boolean(@intFromBool(app.settings.privacy_signals))));
+        c.webkit_web_context_send_message_to_all_extensions(ctx, c.webkit_user_message_new("privacy-signals", c.g_variant_new_boolean(@intFromBool(app.settings.privacy_signals))));
     }
 
     /// A web process starts: its extension (src/web_extension.c) is told
@@ -1857,6 +2232,7 @@ pub const App = struct {
 
     /// Ctrl+Shift+Y: the downloads page, over the page shown.
     fn showDownloads(app: *App) void {
+        app.dropHistoryPage();
         app.downloads_page = true;
         app.menus.close();
         app.closeCompletion();
@@ -1894,8 +2270,112 @@ pub const App = struct {
 
     /// Reloads the page shown, from the network when `fresh`.
     fn reload(app: *App, fresh: bool) void {
-        const wv = app.tab().web_view;
-        if (fresh) c.webkit_web_view_reload_bypass_cache(wv) else c.webkit_web_view_reload(wv);
+        app.reloadTab(app.tab(), fresh);
+    }
+
+    fn reloadTab(app: *App, t: *Tab, fresh: bool) void {
+        if (t.asleep != null) return app.wake(t);
+        if (fresh) c.webkit_web_view_reload_bypass_cache(t.web_view) else c.webkit_web_view_reload(t.web_view);
+    }
+
+    /// Ctrl+Shift+H: the history page, over the page shown.
+    fn showHistory(app: *App) void {
+        if (app.history_page != null) return;
+        app.downloads_page = false;
+        app.history_page = .init(&app.ui);
+        app.menus.close();
+        app.closeCompletion();
+        _ = app.platform.input(.leave);
+        app.ui.focus = history_page.field_id;
+        app.platform.focus(false);
+        app.win.redraw();
+    }
+
+    fn dropHistoryPage(app: *App) void {
+        if (app.history_page) |*h| h.deinit() else return;
+        app.history_page = null;
+        if (app.ui.focus == history_page.field_id) app.ui.focus = null;
+    }
+
+    fn closeHistoryPage(app: *App) void {
+        if (app.history_page == null) return;
+        app.dropHistoryPage();
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        app.win.redraw();
+    }
+
+    /// Opens the page shown in spite of its certificate, and any other of
+    /// its host's with the same one, until the browser quits.
+    fn trustCertificate(app: *App) void {
+        const e = app.tab().failed orelse return;
+        const g = c.g_uri_parse(e.uri.ptr, c.G_URI_FLAGS_NON_DNS, null) orelse return;
+        defer c.g_uri_unref(g);
+        c.webkit_network_session_allow_tls_certificate_for_host(app.net, e.certificate, c.g_uri_get_host(g));
+        c.webkit_web_view_load_uri(app.tab().web_view, e.uri.ptr);
+    }
+
+    /// Says `text` over the page for a while.
+    pub fn say(app: *App, text: []const u8) void {
+        const t = gpa.dupe(u8, text) catch return;
+        if (app.toast) |old| gpa.free(old);
+        app.toast = t;
+        if (app.toast_timer != 0) _ = c.g_source_remove(app.toast_timer);
+        app.toast_timer = c.g_timeout_add_seconds(6, &onToastTimeout, app);
+        app.win.redraw();
+    }
+
+    fn onToastTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const app: *App = @ptrCast(@alignCast(data));
+        app.toast_timer = 0;
+        app.hush();
+        return 0;
+    }
+
+    fn hush(app: *App) void {
+        if (app.toast) |t| gpa.free(t);
+        app.toast = null;
+        app.win.redraw();
+    }
+
+    // ---- covering the screen ----
+
+    /// The window began or stopped covering the screen.
+    fn onFullscreened(ctx: *anyopaque, on: bool) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.reveal = false;
+        if (!on) app.page_fullscreen = false;
+        app.platform.fullscreened();
+        app.win.redraw();
+    }
+
+    /// Covers the screen with the window, or stops it or the page doing so.
+    fn toggleFullscreen(app: *App) void {
+        if (app.platform.full != null) app.platform.endFullscreen() else app.win.setFullscreen(!app.win.fullscreen);
+    }
+
+    /// The page shown wants to cover the screen, or no longer does.
+    fn onPageFullscreen(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.win.redraw();
+        if (app.platform.full == null) {
+            if (app.toast != null) app.hush();
+            // Unless it did before the page asked.
+            if (app.page_fullscreen) app.win.setFullscreen(false);
+            app.page_fullscreen = false;
+            return;
+        }
+        app.menus.close();
+        app.closeCompletion();
+        app.ui.focus = null;
+        if (!app.win.fullscreen) {
+            app.page_fullscreen = true;
+            app.win.setFullscreen(true);
+        }
+        app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        // Said so that a page cannot pass for the desktop.
+        var buf: [300]u8 = undefined;
+        const host = script_dialog.hostOf(app.tab().uri());
+        app.say(std.fmt.bufPrint(&buf, "{s} covers the screen. Press Esc to go back.", .{if (host.len > 0) host else "This page"}) catch "Press Esc to go back.");
     }
 
     /// Zooms the page shown a step in or out, or back to the level pages
@@ -1918,8 +2398,27 @@ pub const App = struct {
         // Out of memory, this pass goes without the tabs and the page's
         // frame; the next one draws them.
         const titles = u.arena.allocator().alloc([]const u8, app.tabs.items.len) catch return ui.tabs.content(u, r, page_tabs);
-        for (titles, app.tabs.items) |*s, t| s.* = t.title();
-        switch (ui.tabs.tabs(u, .of("tabs", 0), r, titles, app.current, &app.tab_state, page_tabs)) {
+        const marks = u.arena.allocator().alloc(ui.tabs.Mark, app.tabs.items.len) catch return ui.tabs.content(u, r, page_tabs);
+        for (titles, marks, app.tabs.items, 0..) |*s, *m, t, i| {
+            s.* = t.title();
+            const uri = t.uri();
+            m.* = .{
+                .icon = if (uri.len == 0) null else app.favicons.get(uri) orelse app.icons.get(.@"text-html", true),
+                // The shown tab's is along the address field.
+                .progress = if (i != app.current and t.asleep == null and c.webkit_web_view_is_loading(t.web_view) != 0) @floatCast(c.webkit_web_view_get_estimated_load_progress(t.web_view)) else null,
+                .sound = t.sound(),
+                .pinned = t.pinned,
+            };
+        }
+        var o = page_tabs;
+        o.marks = marks;
+        const action = ui.tabs.tabs(u, .of("tabs", 0), r, titles, app.current, &app.tab_state, o);
+        if (app.tab_state.asked) |asked| switch (asked) {
+            .move => |m| app.moveTab(m.from, m.to),
+            .menu => |i| app.openTabMenu(i),
+            .sound => |i| app.toggleMute(app.tabs.items[i]),
+        };
+        switch (action) {
             .none => {},
             .select => |i| app.select(i),
             .close => |i| app.closeTab(i),
@@ -1984,8 +2483,7 @@ pub const App = struct {
     /// The address of the link under the pointer, in a bubble at the foot
     /// of the page, as other browsers tell it.
     fn linkBubble(app: *App, p: *ui.Paint) ?Rect {
-        if (app.addons) |e| if (e.toast) |msg| if (app.tabs.items.len > 0) {
-            // A notification, when no notification service shows it.
+        if (app.toast) |msg| if (app.tabs.items.len > 0) {
             const u = &app.ui;
             const pal = &u.theme.palette;
             const f = u.theme.fonts.normal;
@@ -2034,6 +2532,21 @@ pub const App = struct {
         const app: *App = @ptrCast(@alignCast(ctx));
         const u = &app.ui;
         const co = &app.completion;
+        // While the window covers the screen, the toolbar shows when the
+        // pointer comes to its top edge, until it leaves the toolbar.
+        if (ev == .motion and app.win.fullscreen and app.platform.full == null) {
+            const show = ev.motion.y <= 0 or (app.reveal and ev.motion.y < app.platform.rect.y);
+            if (show != app.reveal and u.active == null) {
+                app.reveal = show;
+                app.win.redraw();
+            }
+        }
+        // A mouse's own Back and Forward buttons.
+        if (ev == .press) switch (ev.press.button) {
+            c.BTN_SIDE, c.BTN_BACK => return app.goBack(),
+            c.BTN_EXTRA, c.BTN_FORWARD => return app.goForward(),
+            else => {},
+        };
         if (app.addons) |e| {
             if (ev == .key or ev == .press) addons.noteInput(e);
             if (ev == .press) e.dismissed = null;
@@ -2065,6 +2578,12 @@ pub const App = struct {
         if (u.menu == null or ev == .focus) switch (ev) {
             .key => |k| {
                 if (k.sym == c.XKB_KEY_F3) return app.findStep(k.mods.shift);
+                // Escape also stops a page that is loading, and takes one
+                // back that covers the screen whatever it does with it.
+                if (k.sym == c.XKB_KEY_Escape and u.focus == null and !app.menus.isOpen()) {
+                    if (app.platform.full != null) return app.platform.endFullscreen();
+                    if (!app.pageBlocked()) c.webkit_web_view_stop_loading(app.tab().web_view);
+                }
                 if (!k.mods.alt) switch (k.sym) {
                     c.XKB_KEY_F5 => return app.reload(k.mods.ctrl or k.mods.shift),
                     c.XKB_KEY_F6 => return app.focusAddress(),
@@ -2074,6 +2593,7 @@ pub const App = struct {
                         if (app.menu_for == .app) return app.menus.close();
                         return app.openAppMenu(0);
                     },
+                    c.XKB_KEY_F11 => return app.toggleFullscreen(),
                     c.XKB_KEY_XF86Back => return app.goBack(),
                     c.XKB_KEY_XF86Forward => return app.goForward(),
                     c.XKB_KEY_XF86Reload => return app.reload(false),
@@ -2092,7 +2612,10 @@ pub const App = struct {
                     c.XKB_KEY_r => return app.reload(false),
                     c.XKB_KEY_R => return app.reload(true),
                     c.XKB_KEY_T => return app.reopenTab(),
+                    c.XKB_KEY_n => return app.openWindow(),
                     c.XKB_KEY_N => return app.openPrivate(),
+                    c.XKB_KEY_H => return app.showHistory(),
+                    c.XKB_KEY_m => return app.toggleMute(app.tab()),
                     c.XKB_KEY_A => return app.openAddons(),
                     c.XKB_KEY_I => return c.webkit_web_view_toggle_inspector(app.tab().web_view),
                     c.XKB_KEY_1...c.XKB_KEY_8 => {
@@ -2103,6 +2626,8 @@ pub const App = struct {
                     c.XKB_KEY_9 => return app.select(app.tabs.items.len - 1),
                     c.XKB_KEY_t => return app.openBlank(),
                     c.XKB_KEY_f => return app.openFind(),
+                    // F11 as well, which WayStep keeps for its list of windows.
+                    c.XKB_KEY_F => return app.toggleFullscreen(),
                     c.XKB_KEY_d => return app.toggleBookmark(),
                     c.XKB_KEY_h => return app.openHistory(),
                     c.XKB_KEY_comma => return app.openSettings(),
@@ -2114,8 +2639,8 @@ pub const App = struct {
                     c.XKB_KEY_minus, c.XKB_KEY_KP_Subtract => return app.zoom(.out),
                     c.XKB_KEY_0, c.XKB_KEY_KP_0 => return app.zoom(.reset),
                     c.XKB_KEY_w => return app.closeTab(app.current),
-                    c.XKB_KEY_Tab, c.XKB_KEY_Page_Down => return app.cycle(1),
-                    c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return app.cycle(-1),
+                    c.XKB_KEY_Tab, c.XKB_KEY_Page_Down => return if (k.mods.shift and k.sym == c.XKB_KEY_Page_Down) app.shiftTab(true) else app.cycle(1),
+                    c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return if (k.mods.shift and k.sym == c.XKB_KEY_Page_Up) app.shiftTab(false) else app.cycle(-1),
                     else => {},
                 };
                 // A shortcut of an add-on's, which the browser does not
@@ -2140,6 +2665,18 @@ pub const App = struct {
                             if (t.len == 0 or std.mem.eql(u8, t, app.tab().uri())) app.showTop() else app.updateCompletion(false);
                         }
                         return;
+                    },
+                    // Alt+Return opens what is typed in a tab of its own.
+                    c.XKB_KEY_Return, c.XKB_KEY_KP_Enter => if (k.mods.alt) {
+                        const i = if (co.open) co.highlighted else null;
+                        const uri = if (i != null and co.rows[i.?].kind != .tab)
+                            gpa.dupeSentinel(u8, co.rows[i.?].uri, 0) catch return
+                        else
+                            (url.fromEntry(gpa, app.address.text.items, app.home, app.settings.searchPrefix()) catch return) orelse return;
+                        defer gpa.free(uri);
+                        app.address.setText(gpa, app.tab().uri()) catch {};
+                        u.focus = null;
+                        return app.showInTab(uri);
                     },
                     // Ctrl+Shift+V pastes and goes.
                     c.XKB_KEY_V => if (k.mods.ctrl and k.mods.shift and !k.mods.alt) return app.pasteAndGo(),
@@ -2208,9 +2745,9 @@ pub const App = struct {
         if (ev != .key and ev != .press and to_page and app.platform.input(ev)) {
             if (app.platform.cursor()) |cur| app.win.setCursor(cur);
             // The pointer went from a flat button straight to the page.
-            if (app.flat_hover != null) {
+            if (u.flat_hot != null) {
                 if (ev == .motion) u.pointer = .{ .x = ev.motion.x, .y = ev.motion.y };
-                app.flat_hover = null;
+                u.flat_hot = null;
                 app.win.redraw();
             }
             return;
@@ -2283,6 +2820,7 @@ pub const App = struct {
 
     fn onTitle(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
         const app = t.app;
+        if (t.failed != null) return app.win.redraw();
         const u = c.webkit_web_view_get_uri(wv);
         const title = c.webkit_web_view_get_title(wv);
         // Leaving a page, WebKit empties its title before the address
@@ -2297,6 +2835,19 @@ pub const App = struct {
     fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
         const app = t.app;
         app.win.redraw();
+        // The empty page in place of one that failed is not a visit.
+        if (t.alternate) {
+            if (event == c.WEBKIT_LOAD_STARTED) t.alternate = false;
+            return;
+        }
+        if (event == c.WEBKIT_LOAD_STARTED and t.failed != null) {
+            t.forgetFailure();
+            if (app.tab() == t) app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        }
+        if (t.failed != null) return;
+        // What the page before asked for went with it.
+        if (event == c.WEBKIT_LOAD_COMMITTED) t.denyAsks();
+        if (event == c.WEBKIT_LOAD_COMMITTED or event == c.WEBKIT_LOAD_FINISHED) app.sessionChanged();
         // The rule lists follow the site, before the page asks for more.
         if (event == c.WEBKIT_LOAD_STARTED or event == c.WEBKIT_LOAD_REDIRECTED) if (app.blocker) |b|
             b.navigate(c.webkit_web_view_get_user_content_manager(wv).?, cText(c.webkit_web_view_get_uri(wv)));
@@ -2327,9 +2878,338 @@ pub const App = struct {
         }
     }
 
+    /// The page did not load: its tab says why. A load given up for
+    /// another, or for a download, is no failure.
     fn onLoadFailed(_: *c.WebKitWebView, _: c.WebKitLoadEvent, uri: [*:0]const u8, err: *c.GError, t: *Tab) callconv(.c) c.gboolean {
         if (t.app.addons) |e| addons.navigation(e, t, .failed, std.mem.span(uri), std.mem.span(err.message));
-        return 0;
+        if (err.domain == c.webkit_network_error_quark() and err.code == c.WEBKIT_NETWORK_ERROR_CANCELLED) return 0;
+        if (err.domain == c.webkit_policy_error_quark() and err.code == c.WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) return 0;
+        if (err.domain == c.webkit_media_error_quark()) return 0;
+        t.app.failed(t, LoadError.create(std.mem.span(uri), err) catch return 0);
+        return 1;
+    }
+
+    fn onUntrusted(_: *c.WebKitWebView, uri: [*:0]const u8, cert: *c.GTlsCertificate, flags: c.GTlsCertificateFlags, t: *Tab) callconv(.c) c.gboolean {
+        t.app.failed(t, LoadError.untrusted(std.mem.span(uri), cert, flags) catch return 0);
+        return 1;
+    }
+
+    fn failed(app: *App, t: *Tab, e: LoadError) void {
+        t.forgetFailure();
+        t.failed = e;
+        // An empty page takes its place in the tab's history, so Back
+        // leaves it and Reload tries it again.
+        t.alternate = true;
+        c.webkit_web_view_load_alternate_html(t.web_view, "<!doctype html><title></title>", e.uri.ptr, null);
+        if (app.tab() == t) {
+            app.menus.close();
+            app.setHoverLink("");
+            if (app.ui.focus != address_id) app.address.setText(gpa, e.uri) catch {};
+            app.updateTitle();
+            _ = app.platform.input(.leave);
+            app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        }
+        app.win.redraw();
+    }
+
+    // ---- what pages ask for ----
+
+    /// A server asks for a name and password: the dialog over its page
+    /// takes them.
+    fn onAuthenticate(_: *c.WebKitWebView, req: *c.WebKitAuthenticationRequest, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        switch (c.webkit_authentication_request_get_scheme(req)) {
+            c.WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_REQUESTED, c.WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_PIN_REQUESTED, c.WEBKIT_AUTHENTICATION_SCHEME_SERVER_TRUST_EVALUATION_REQUESTED => return 0,
+            else => {},
+        }
+        t.forgetAuth();
+        const so = c.webkit_authentication_request_get_security_origin(req);
+        const secure = so != null and std.mem.eql(u8, cText(c.webkit_security_origin_get_protocol(so)), "https");
+        if (so != null) c.webkit_security_origin_unref(so);
+        const a = AuthDialog.create(req, &app.ui, secure, t.auth_name) catch return 0;
+        t.auth = a;
+        connect(req, "cancelled", &onAuthCancelled, t);
+        if (app.tab() == t) {
+            app.menus.close();
+            app.closeCompletion();
+            _ = app.platform.input(.leave);
+            app.ui.focus = a.firstField();
+            app.platform.focus(false);
+        }
+        app.win.redraw();
+        return 1;
+    }
+
+    /// The page went elsewhere, so nothing is asked any more.
+    fn onAuthCancelled(_: *c.WebKitAuthenticationRequest, t: *Tab) callconv(.c) void {
+        t.app.endAuth(t);
+    }
+
+    fn answerAuth(app: *App, t: *Tab, ok: bool) void {
+        const a = t.auth orelse return;
+        if (ok) {
+            if (gpa.dupe(u8, a.user.text.items)) |n| {
+                gpa.free(t.auth_name);
+                t.auth_name = n;
+            } else |_| {}
+            a.accept();
+        } else a.cancel();
+        app.endAuth(t);
+    }
+
+    fn endAuth(app: *App, t: *Tab) void {
+        t.forgetAuth();
+        if (app.tab() == t) {
+            app.dropDialogFocus();
+            app.platform.focus(app.win.focused and app.pageHasKeyboard());
+        }
+        app.win.redraw();
+    }
+
+    /// Takes the keyboard from a page's dialog that is gone.
+    fn dropDialogFocus(app: *App) void {
+        const f = app.ui.focus orelse return;
+        if (f == script_dialog.field_id or f == auth_dialog.user_id or f == auth_dialog.password_id) app.ui.focus = null;
+    }
+
+    /// Puts `a` in the bar over the page of `t`.
+    fn ask(app: *App, t: *Tab, a: Ask) void {
+        t.asks.append(gpa, a) catch return a.finish(false);
+        app.win.redraw();
+    }
+
+    fn onPermissionRequest(_: *c.WebKitWebView, req: *c.WebKitPermissionRequest, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        const deny = struct {
+            fn f(x: *c.WebKitPermissionRequest) c.gboolean {
+                c.webkit_permission_request_deny(x);
+                return 1;
+            }
+        }.f;
+        const o = t.origin() orelse return deny(req);
+        var kinds: [2]permissions.Kind = undefined;
+        var n: usize = 1;
+        if (isA(req, c.webkit_geolocation_permission_request_get_type())) {
+            kinds[0] = .location;
+        } else if (isA(req, c.webkit_notification_permission_request_get_type())) {
+            kinds[0] = .notifications;
+        } else if (isA(req, c.webkit_user_media_permission_request_get_type())) {
+            const m: *c.WebKitUserMediaPermissionRequest = @ptrCast(req);
+            if (c.webkit_user_media_permission_is_for_display_device(m) != 0) {
+                kinds[0] = .screen;
+            } else {
+                n = 0;
+                if (c.webkit_user_media_permission_is_for_video_device(m) != 0) {
+                    kinds[n] = .camera;
+                    n += 1;
+                }
+                if (c.webkit_user_media_permission_is_for_audio_device(m) != 0) {
+                    kinds[n] = .microphone;
+                    n += 1;
+                }
+            }
+        } else if (isA(req, c.webkit_device_info_permission_request_get_type())) {
+            // The names of the cameras and microphones, for a site that
+            // may use some.
+            defer gpa.free(o);
+            if (app.permissions.get(o, .camera) != .allow and app.permissions.get(o, .microphone) != .allow) return deny(req);
+            c.webkit_permission_request_allow(req);
+            return 1;
+        } else if (std.mem.eql(u8, std.mem.span(c.g_type_name_from_instance(@ptrCast(@alignCast(req)))), "WebKitClipboardPermissionRequest")) {
+            // WebKit installs no header for it.
+            kinds[0] = .clipboard;
+        } else n = 0;
+        if (n == 0) {
+            gpa.free(o);
+            return deny(req);
+        }
+        // As remembered: no when any is blocked, yes when all are allowed.
+        var allowed: usize = 0;
+        for (kinds[0..n]) |k| if (app.permissions.get(o, k)) |a| {
+            if (a == .block) {
+                gpa.free(o);
+                return deny(req);
+            }
+            allowed += 1;
+        };
+        if (allowed == n) {
+            gpa.free(o);
+            c.webkit_permission_request_allow(req);
+            return 1;
+        }
+        app.ask(t, .{ .what = .{ .permission = .{ .request = @ptrCast(@alignCast(c.g_object_ref(req))), .kinds = kinds, .n = n } }, .origin = o });
+        return 1;
+    }
+
+    /// A page asks what it may do without asking for it.
+    fn onQueryPermission(_: *c.WebKitWebView, q: *c.WebKitPermissionStateQuery, t: *Tab) callconv(.c) c.gboolean {
+        const kind = permissions.Kind.named(cText(c.webkit_permission_state_query_get_name(q))) orelse return 0;
+        const text = c.webkit_security_origin_to_string(c.webkit_permission_state_query_get_security_origin(q)) orelse return 0;
+        defer c.g_free(text);
+        c.webkit_permission_state_query_finish(q, if (t.app.permissions.get(std.mem.span(text), kind)) |a| switch (a) {
+            .allow => c.WEBKIT_PERMISSION_STATE_GRANTED,
+            .block => c.WEBKIT_PERMISSION_STATE_DENIED,
+        } else c.WEBKIT_PERMISSION_STATE_PROMPT);
+        return 1;
+    }
+
+    /// A web process starts: it is told which sites may send
+    /// notifications and which may not.
+    fn onInitNotifications(ctx: *c.WebKitWebContext, app: *App) callconv(.c) void {
+        var lists: [2]?*c.GList = .{ null, null };
+        for (app.permissions.entries.items) |e| if (e.kind == .notifications) {
+            const z = gpa.dupeSentinel(u8, e.origin, 0) catch continue;
+            defer gpa.free(z);
+            const l = &lists[@intFromBool(e.answer == .block)];
+            l.* = c.g_list_prepend(l.*, c.webkit_security_origin_new_for_uri(z.ptr));
+        };
+        c.webkit_web_context_initialize_notification_permissions(ctx, lists[0], lists[1]);
+        for (lists) |l| c.g_list_free_full(l, @ptrCast(&c.webkit_security_origin_unref));
+    }
+
+    /// A page takes files: the desktop's file chooser gives them.
+    fn onRunFileChooser(_: *c.WebKitWebView, req: *c.WebKitFileChooserRequest, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        const Request = struct {
+            app: *App,
+            req: *c.WebKitFileChooserRequest,
+
+            fn done(ctx: *anyopaque, what: desktop.Chosen) void {
+                const r: *@This() = @ptrCast(@alignCast(ctx));
+                defer {
+                    c.g_object_unref(r.req);
+                    gpa.destroy(r);
+                }
+                if (what == .files) {
+                    var list: std.ArrayList([*c]const u8) = .empty;
+                    defer list.deinit(gpa);
+                    for (what.files) |f| list.append(gpa, f.ptr) catch return;
+                    list.append(gpa, null) catch return;
+                    return c.webkit_file_chooser_request_select_files(r.req, @ptrCast(list.items.ptr));
+                }
+                if (what == .unavailable) r.app.say("The desktop has no file chooser: install xdg-desktop-portal and one of its backends.");
+                c.webkit_file_chooser_request_cancel(r.req);
+            }
+        };
+        const r = gpa.create(Request) catch return 0;
+        r.* = .{ .app = app, .req = @ptrCast(@alignCast(c.g_object_ref(req))) };
+        var mimes: std.ArrayList([:0]const u8) = .empty;
+        defer mimes.deinit(gpa);
+        const types = c.webkit_file_chooser_request_get_mime_types(req);
+        if (types != null) {
+            var i: usize = 0;
+            while (types[i] != null) : (i += 1) mimes.append(gpa, std.mem.span(types[i])) catch break;
+        }
+        const many = c.webkit_file_chooser_request_get_select_multiple(req) != 0;
+        desktop.chooseFiles(.{
+            .title = if (many) "Choose Files" else "Choose a File",
+            .parent = app.win.handle orelse "",
+            .multiple = many,
+            .mimes = mimes.items,
+        }, r, Request.done);
+        return 1;
+    }
+
+    // ---- notifications ----
+
+    /// A page's notification: the desktop shows it, or else the window.
+    fn onShowNotification(_: *c.WebKitWebView, n: *c.WebKitNotification, t: *Tab) callconv(.c) c.gboolean {
+        const app = t.app;
+        app.note_serial +%= 1;
+        app.notes.append(gpa, .{ .note = @ptrCast(@alignCast(c.g_object_ref(n))), .tab = t.id, .serial = app.note_serial }) catch return 0;
+        connect(n, "closed", &onNoteClosed, app);
+        const Shown = struct { app: *App, serial: u32 };
+        const shown = gpa.create(Shown) catch return 1;
+        shown.* = .{ .app = app, .serial = app.note_serial };
+        const ready = struct {
+            fn f(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+                const x: *Shown = @ptrCast(@alignCast(data));
+                defer gpa.destroy(x);
+                const id = desktop.notificationId(src, res);
+                for (x.app.notes.items, 0..) |*w, i| if (w.serial == x.serial) {
+                    if (id) |v| w.id = v else x.app.sayNote(i);
+                    return;
+                };
+                // The page took it back before it showed.
+                if (id) |v| desktop.closeNotification(v);
+            }
+        }.f;
+        // An empty body and title are NULL.
+        if (!desktop.notify(cTextZ(c.webkit_notification_get_title(n)), cTextZ(c.webkit_notification_get_body(n)), &ready, shown)) {
+            gpa.destroy(shown);
+            app.sayNote(app.notes.items.len - 1);
+        }
+        return 1;
+    }
+
+    /// Says note `i` in the window, as the desktop shows none.
+    fn sayNote(app: *App, i: usize) void {
+        const n = app.notes.items[i].note;
+        const body = cText(c.webkit_notification_get_body(n));
+        const text = std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ cText(c.webkit_notification_get_title(n)), if (body.len > 0) ": " else "", body }) catch return;
+        defer gpa.free(text);
+        app.say(text);
+        app.dropNote(i);
+    }
+
+    fn dropNote(app: *App, i: usize) void {
+        const w = app.notes.swapRemove(i);
+        _ = c.g_signal_handlers_disconnect_matched(w.note, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, app);
+        c.g_object_unref(w.note);
+    }
+
+    /// The page took it back.
+    fn onNoteClosed(n: *c.WebKitNotification, app: *App) callconv(.c) void {
+        for (app.notes.items, 0..) |w, i| if (w.note == n) {
+            desktop.closeNotification(w.id);
+            return app.dropNote(i);
+        };
+    }
+
+    fn onNoteEvent(ctx: *anyopaque, id: u32, ev: desktop.NoteEvent) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        const i = for (app.notes.items, 0..) |w, i| {
+            if (w.id == id) break i;
+        } else return;
+        switch (ev) {
+            .token => |tok| {
+                if (app.note_token) |old| gpa.free(old);
+                app.note_token = gpa.dupeSentinel(u8, tok, 0) catch null;
+            },
+            .clicked => {
+                const w = app.notes.items[i];
+                c.webkit_notification_clicked(w.note);
+                for (app.tabs.items, 0..) |t, k| if (t.id == w.tab) {
+                    if (k != app.current) app.select(k);
+                };
+                app.comeForward(app.note_token orelse "");
+            },
+            .closed => {
+                const n = app.notes.items[i].note;
+                _ = c.g_object_ref(n);
+                defer c.g_object_unref(n);
+                app.dropNote(i);
+                c.webkit_notification_close(n);
+            },
+        }
+    }
+
+    /// Brings the window forward, with `token` from the program that asks
+    /// for it.
+    fn comeForward(app: *App, token: [:0]const u8) void {
+        if (token.len > 0) app.disp.activateWith(app.win, token) else app.disp.activate(app.win);
+    }
+
+    /// Another browser was started: what it was to open opens here.
+    fn onOpen(ctx: *anyopaque, uris: []const [:0]const u8, token: [:0]const u8) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        if (uris.len == 0) app.openBlank();
+        for (uris) |u| app.showInTab(u);
+        app.comeForward(token);
+    }
+
+    fn onSound(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        t.app.win.redraw();
     }
 
     /// A page opens a window, as a link to a new one does: it becomes a
@@ -2601,7 +3481,9 @@ pub const App = struct {
                 if (i >= app_bookmarks) return app.chooseBookmarks(i - app_bookmarks);
                 switch (@as(AppAction, @enumFromInt(i))) {
                     .new_tab => app.openBlank(),
+                    .new_window => app.openWindow(),
                     .private_window => app.openPrivate(),
+                    .fullscreen => app.toggleFullscreen(),
                     .downloads => app.showDownloads(),
                     .addons => app.openAddons(),
                     .settings => app.openSettings(),
@@ -2618,6 +3500,21 @@ pub const App = struct {
                     .bar_start_page => app.setBookmarksBar(.start_page),
                     .bar_never => app.setBookmarksBar(.never),
                 }
+            },
+            .tab => |id| if (chosen) |i| app.chooseTabAction(id, @enumFromInt(i)),
+            .steps => if (chosen) |i| {
+                const list = c.webkit_web_view_get_back_forward_list(app.tab().web_view);
+                const item = c.webkit_back_forward_list_get_nth_item(list, @as(c_int, @intCast(i)) - max_steps) orelse return;
+                c.webkit_web_view_go_to_back_forward_list_item(app.tab().web_view, item);
+            },
+            .site => if (chosen) |i| {
+                const o = app.tab().origin() orelse return;
+                defer gpa.free(o);
+                app.permissions.set(o, @enumFromInt(i / 3), switch (i % 3) {
+                    0 => null,
+                    1 => .allow,
+                    else => .block,
+                });
             },
             .address => if (chosen) |i| switch (@as(AddressAction, @enumFromInt(i))) {
                 .cut => if (app.ui.copySelection(&app.address, true)) app.updateCompletion(false),
@@ -2655,6 +3552,130 @@ pub const App = struct {
         }
     }
 
+    fn chooseTabAction(app: *App, id: ?i32, what: TabAction) void {
+        switch (what) {
+            .new_tab => return app.openBlank(),
+            .reopen => return app.reopenTab(),
+            else => {},
+        }
+        const i = for (app.tabs.items, 0..) |x, k| {
+            if (x.id == id) break k;
+        } else return;
+        const t = app.tabs.items[i];
+        switch (what) {
+            .new_tab, .reopen => {},
+            .reload => app.reloadTab(t, false),
+            .duplicate => app.duplicateTab(t),
+            .pin => app.setPinned(t, !t.pinned),
+            .mute => app.toggleMute(t),
+            .close => app.closeTab(i),
+            .close_others, .close_right => {
+                // Pinned tabs stay.
+                app.select(i);
+                var k = app.tabs.items.len;
+                while (k > 0) {
+                    k -= 1;
+                    const o = app.tabs.items[k];
+                    if (o == t) if (what == .close_right) break else continue;
+                    if (!o.pinned) app.closeTab(k);
+                }
+            },
+        }
+    }
+
+    /// The menu of tab `i`, or of the strip after the tabs, at the
+    /// pointer.
+    fn openTabMenu(app: *App, i: ?usize) void {
+        app.menus.close();
+        app.closeCompletion();
+        const reopen: menu.Item = .{ .label = "Reopen Closed Tab", .id = @intFromEnum(TabAction.reopen), .key = "Ctrl+Shift+T", .enabled = app.closed.items.len > 0 };
+        const new: menu.Item = .{ .label = "New Tab", .id = @intFromEnum(TabAction.new_tab), .key = "Ctrl+T" };
+        const a = app.menus.alloc();
+        const items = if (i) |k| blk: {
+            const t = app.tabs.items[k];
+            var others = false;
+            var right = false;
+            for (app.tabs.items, 0..) |o, n| if (n != k and !o.pinned) {
+                others = true;
+                if (n > k) right = true;
+            };
+            break :blk a.dupe(menu.Item, &.{
+                new,
+                .{ .separator = true },
+                .{ .label = "Reload Tab", .id = @intFromEnum(TabAction.reload) },
+                .{ .label = "Duplicate Tab", .id = @intFromEnum(TabAction.duplicate) },
+                .{ .label = if (t.pinned) "Unpin Tab" else "Pin Tab", .id = @intFromEnum(TabAction.pin) },
+                .{ .label = if (t.sound() == .muted) "Unmute Tab" else "Mute Tab", .id = @intFromEnum(TabAction.mute) },
+                .{ .separator = true },
+                .{ .label = "Close Tab", .id = @intFromEnum(TabAction.close), .key = if (k == app.current) "Ctrl+W" else null },
+                .{ .label = "Close Tabs to the Right", .id = @intFromEnum(TabAction.close_right), .enabled = right },
+                .{ .label = "Close Other Tabs", .id = @intFromEnum(TabAction.close_others), .enabled = others },
+                .{ .separator = true },
+                reopen,
+            });
+        } else a.dupe(menu.Item, &.{ new, reopen });
+        app.menu_for = .{ .tab = if (i) |k| app.tabs.items[k].id else null };
+        app.menus.open(app.win, .{ .anchor = .{ app.ui.pointer.x, app.ui.pointer.y, 1, 1 } }, items catch return, 0, null, app.menuTarget());
+    }
+
+    /// The pages behind the one shown, or ahead of it, nearest first,
+    /// under the button at `under`.
+    fn openStepsMenu(app: *App, under: Rect, ahead: bool) void {
+        app.menus.close();
+        app.closeCompletion();
+        const a = app.menus.alloc();
+        const list = c.webkit_web_view_get_back_forward_list(app.tab().web_view);
+        const f = app.ui.theme.fonts.normal;
+        var items: std.ArrayList(menu.Item) = .empty;
+        var k: c_int = 1;
+        while (k <= max_steps) : (k += 1) {
+            const n = if (ahead) k else -k;
+            const it = c.webkit_back_forward_list_get_nth_item(list, n) orelse break;
+            const uri = cText(c.webkit_back_forward_list_item_get_uri(it));
+            const title = cText(c.webkit_back_forward_list_item_get_title(it));
+            const buf = a.create([256]u8) catch return;
+            items.append(a, .{
+                .label = ui.fit(f, if (title.len > 0) title else uri, 360, buf),
+                .id = @intCast(n + max_steps),
+                .icon = app.favicons.get(uri) orelse app.icons.get(.@"text-html", true),
+            }) catch return;
+        }
+        if (items.items.len == 0) return;
+        app.menu_for = .steps;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items.items, 0, null, app.menuTarget());
+    }
+
+    /// The padlock's menu: how the site is connected to, and what it may
+    /// do.
+    fn openSiteMenu(app: *App, under: Rect) void {
+        const t = app.tab();
+        const o = t.origin() orelse return;
+        defer gpa.free(o);
+        app.menus.close();
+        app.closeCompletion();
+        const a = app.menus.alloc();
+        var items: std.ArrayList(menu.Item) = .empty;
+        items.appendSlice(a, &.{
+            .{ .label = a.dupe(u8, script_dialog.hostOf(o)) catch return, .group = true },
+            .{ .enabled = false, .label = if (!std.mem.startsWith(u8, o, "https://"))
+                "Anyone on the way can read this page"
+            else if (t.trusted()) "The connection is private" else "The certificate is not trusted" },
+            .{ .separator = true },
+        }) catch return;
+        for (std.enums.values(permissions.Kind)) |k| {
+            const now = app.permissions.get(o, k);
+            const id = @as(usize, @intFromEnum(k)) * 3;
+            const sub = a.dupe(menu.Item, &.{
+                .{ .label = "Ask", .id = id, .check = now == null },
+                .{ .label = "Allow", .id = id + 1, .check = now == .allow },
+                .{ .label = "Block", .id = id + 2, .check = now == .block },
+            }) catch return;
+            items.append(a, .{ .label = k.title(), .sub = sub }) catch return;
+        }
+        app.menu_for = .site;
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items.items, 0, null, app.menuTarget());
+    }
+
     /// Entry `i` of the Bookmarks menu.
     fn chooseBookmarks(app: *App, i: usize) void {
         if (i == 0) return app.toggleBookmark();
@@ -2666,6 +3687,7 @@ pub const App = struct {
     /// Entry `i` of the History menu.
     fn chooseHistory(app: *App, i: usize) void {
         if (i == show_downloads) return app.showDownloads();
+        if (i == show_history) return app.showHistory();
         if (i == 0) {
             app.closeCompletion();
             app.history.clear();
@@ -2700,6 +3722,10 @@ pub const App = struct {
         // new window, opens in a new tab behind the one shown.
         if (kind == c.WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION or kind == c.WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
             const na = c.webkit_navigation_policy_decision_get_navigation_action(@ptrCast(d)) orelse return 0;
+            if (t.app.opensElsewhere(t, na)) {
+                c.webkit_policy_decision_ignore(d);
+                return 1;
+            }
             if (c.webkit_navigation_action_get_navigation_type(na) != c.WEBKIT_NAVIGATION_TYPE_LINK_CLICKED) return 0;
             const ctrl = c.webkit_navigation_action_get_modifiers(na) & c.WPE_MODIFIER_KEYBOARD_CONTROL != 0;
             if (!ctrl and c.webkit_navigation_action_get_mouse_button(na) != c.WPE_BUTTON_MIDDLE) return 0;
@@ -2726,6 +3752,33 @@ pub const App = struct {
         };
         c.webkit_policy_decision_download(d);
         return 1;
+    }
+
+    /// Whether `na` goes to an address another program opens, such as a
+    /// mail address: the page's bar then asks whether to.
+    fn opensElsewhere(app: *App, t: *Tab, na: *c.WebKitNavigationAction) bool {
+        const u = cText(c.webkit_uri_request_get_uri(c.webkit_navigation_action_get_request(na) orelse return false));
+        const colon = std.mem.indexOfScalar(u8, u, ':') orelse return false;
+        for ([_][]const u8{ "http", "https", "file", "about", "data", "blob", "javascript", "webkit", "webkit-pdfjs-viewer", "view-source", "inspector", "resource", "ftp", "ws", "wss", addons.scheme }) |s|
+            if (std.ascii.eqlIgnoreCase(u[0..colon], s)) return false;
+        const scheme = gpa.dupeSentinel(u8, u[0..colon], 0) catch return false;
+        defer gpa.free(scheme);
+        const info = c.g_app_info_get_default_for_uri_scheme(scheme.ptr) orelse return false;
+        defer c.g_object_unref(info);
+        // One question at a time, however often the page tries.
+        for (t.asks.items) |a| if (a.what == .open) return true;
+        const uri = gpa.dupeSentinel(u8, u, 0) catch return true;
+        const program = gpa.dupe(u8, cText(c.g_app_info_get_display_name(info))) catch {
+            gpa.free(uri);
+            return true;
+        };
+        const o = t.origin() orelse gpa.dupeSentinel(u8, "", 0) catch {
+            gpa.free(uri);
+            gpa.free(program);
+            return true;
+        };
+        app.ask(t, .{ .what = .{ .open = .{ .uri = uri, .program = program } }, .origin = o });
+        return true;
     }
 
     fn onDownloadStarted(_: *c.WebKitNetworkSession, dl: *c.WebKitDownload, app: *App) callconv(.c) void {
@@ -2788,7 +3841,6 @@ pub const App = struct {
     }
 };
 
-/// A C string WebKit gave, empty when null.
 /// WebKit's web process aborts when a page plays audio and GStreamer has
 /// no autoaudiosink (gst-plugins-good), taking the page with it. Without
 /// one, pages go without media rather than crash.
@@ -2880,18 +3932,8 @@ fn makePageSheet(pal: *const ui.Palette) !void {
     // Gradients and borders run across the scrollbar: left to right on
     // a vertical one, top to bottom on a horizontal one.
     const axes = [_]struct { name: []const u8, across: []const u8, apart: Layout, together: Layout, grip: []const u8, less: []const u8, more: []const u8, box: []const u8 }{
-        .{
-            .name = "vertical",
-            .across = "right",
-            .apart = .{ .track = "0 1px", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 1px 0", .disabled = "1px" }, .{ .at = "end:increment", .edges = "0 1px 1px", .disabled = "1px" } } },
-            .together = .{ .track = "1px 1px 0", .buttons = .{ .{ .at = "end:decrement", .edges = "0 1px 1px", .disabled = "1px" }, .{ .at = "end:increment", .edges = "0 1px 1px", .disabled = "0 1px 1px" } } },
-            .box = "width='8' height='5'", .less = "0,4.5 8,4.5 4,0", .more = "0,0 8,0 4,4.5", .grip = "width='8' height='8'><path d='M0 0h8v1H0zM0 3h8v1H0zM0 6h8v1H0z' fill='%23{f}'/><path d='M0 1h8v1H0zM0 4h8v1H0zM0 7h8v1H0z' fill='%23{f}'/>" },
-        .{
-            .name = "horizontal",
-            .across = "bottom",
-            .apart = .{ .track = "1px 0", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 0 1px 1px", .disabled = "1px" }, .{ .at = "end:increment", .edges = "1px 1px 1px 0", .disabled = "1px" } } },
-            .together = .{ .track = "1px 1px 1px 0", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 0 1px 1px", .disabled = "1px 0 1px 1px" }, .{ .at = "start:increment", .edges = "1px 0 1px 1px", .disabled = "1px" } } },
-            .box = "width='5' height='8'", .less = "4.5,0 4.5,8 0,4", .more = "0,0 0,8 4.5,4", .grip = "width='8' height='8'><path d='M0 0v8h1V0zM3 0v8h1V0zM6 0v8h1V0z' fill='%23{f}'/><path d='M1 0v8h1V0zM4 0v8h1V0zM7 0v8h1V0z' fill='%23{f}'/>" },
+        .{ .name = "vertical", .across = "right", .apart = .{ .track = "0 1px", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 1px 0", .disabled = "1px" }, .{ .at = "end:increment", .edges = "0 1px 1px", .disabled = "1px" } } }, .together = .{ .track = "1px 1px 0", .buttons = .{ .{ .at = "end:decrement", .edges = "0 1px 1px", .disabled = "1px" }, .{ .at = "end:increment", .edges = "0 1px 1px", .disabled = "0 1px 1px" } } }, .box = "width='8' height='5'", .less = "0,4.5 8,4.5 4,0", .more = "0,0 8,0 4,4.5", .grip = "width='8' height='8'><path d='M0 0h8v1H0zM0 3h8v1H0zM0 6h8v1H0z' fill='%23{f}'/><path d='M0 1h8v1H0zM0 4h8v1H0zM0 7h8v1H0z' fill='%23{f}'/>" },
+        .{ .name = "horizontal", .across = "bottom", .apart = .{ .track = "1px 0", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 0 1px 1px", .disabled = "1px" }, .{ .at = "end:increment", .edges = "1px 1px 1px 0", .disabled = "1px" } } }, .together = .{ .track = "1px 1px 1px 0", .buttons = .{ .{ .at = "start:decrement", .edges = "1px 0 1px 1px", .disabled = "1px 0 1px 1px" }, .{ .at = "start:increment", .edges = "1px 0 1px 1px", .disabled = "1px" } } }, .box = "width='5' height='8'", .less = "4.5,0 4.5,8 0,4", .more = "0,0 0,8 4.5,4", .grip = "width='8' height='8'><path d='M0 0v8h1V0zM3 0v8h1V0zM6 0v8h1V0z' fill='%23{f}'/><path d='M1 0v8h1V0zM4 0v8h1V0zM7 0v8h1V0z' fill='%23{f}'/>" },
     };
     inline for (axes) |a| {
         const grad = "linear-gradient(to " ++ a.across ++ ", #{f}, #{f})";
@@ -2937,7 +3979,36 @@ fn hasAudioSink() bool {
     return true;
 }
 
+/// The origin of the page at `uri`, as WebKit writes it; the caller frees
+/// it. Null for an address without a host.
+fn originOf(uri: []const u8) ?[:0]u8 {
+    if (script_dialog.hostOf(uri).len == 0) return null;
+    const z = gpa.dupeSentinel(u8, uri, 0) catch return null;
+    defer gpa.free(z);
+    const o = c.webkit_security_origin_new_for_uri(z.ptr) orelse return null;
+    defer c.webkit_security_origin_unref(o);
+    const text = c.webkit_security_origin_to_string(o) orelse return null;
+    defer c.g_free(text);
+    return gpa.dupeSentinel(u8, std.mem.span(text), 0) catch null;
+}
+
+test originOf {
+    const o = originOf("https://ann@a.org:443/x?y").?;
+    defer gpa.free(o);
+    try std.testing.expectEqualStrings("https://a.org", o);
+    try std.testing.expect(originOf("file:///tmp/x") == null);
+}
+
+fn isA(obj: anytype, t: c.GType) bool {
+    return c.g_type_check_instance_is_a(@ptrCast(@alignCast(obj)), t) != 0;
+}
+
+/// A C string WebKit gave, empty when null.
 fn cText(s: [*c]const u8) []const u8 {
+    return cTextZ(s);
+}
+
+fn cTextZ(s: [*c]const u8) [:0]const u8 {
     return if (s == null) "" else std.mem.span(s);
 }
 
@@ -2975,8 +4046,10 @@ pub fn dataPath(env: *const std.process.Environ.Map, name: []const u8) ?[:0]u8 {
 
 pub fn main(init: std.process.Init) !void {
     const all_args = try init.minimal.args.toSlice(init.arena.allocator());
-    // --private, anywhere, makes a private window; the rest are addresses.
+    // --private, anywhere, makes a private window, and --new-window one
+    // beside the browser already running; the rest are addresses.
     var private = false;
+    var beside = false;
     var addr_buf: std.ArrayList([:0]const u8) = .empty;
     // --install-addon FILE installs an add-on (an .xpi) first.
     var install_buf: std.ArrayList([]const u8) = .empty;
@@ -2985,6 +4058,8 @@ pub fn main(init: std.process.Init) !void {
         const a = all_args[i_arg];
         if (std.mem.eql(u8, a, "--private")) {
             private = true;
+        } else if (std.mem.eql(u8, a, "--new-window")) {
+            beside = true;
         } else if (std.mem.eql(u8, a, "--install-addon") and i_arg + 1 < all_args.len) {
             i_arg += 1;
             try install_buf.append(init.arena.allocator(), all_args[i_arg]);
@@ -2993,6 +4068,15 @@ pub fn main(init: std.process.Init) !void {
         } else try addr_buf.append(init.arena.allocator(), a);
     }
     const addrs = addr_buf.items;
+    // The browser already running opens what this one was started with.
+    if (!private and !beside and install_buf.items.len == 0) {
+        const a = init.arena.allocator();
+        const s = settings.Settings.load(gpa, dataPath(init.environ_map, "settings"));
+        var uris: std.ArrayList([:0]const u8) = .empty;
+        for (addrs) |x| if (try url.fromEntry(a, x, init.environ_map.get("HOME"), s.searchPrefix())) |x2| try uris.append(a, x2);
+        const token = try a.dupeSentinel(u8, init.environ_map.get("XDG_ACTIVATION_TOKEN") orelse "", 0);
+        if (desktop.handOver(uris.items, token)) return;
+    }
 
     const app = try gpa.create(App);
     const home = init.environ_map.get("HOME");
@@ -3019,6 +4103,7 @@ pub fn main(init: std.process.Init) !void {
         .bar_h = bar_h,
         .history = History.load(gpa, dataPath(init.environ_map, "history")),
         .private = private,
+        .permissions = .load(gpa, if (private) null else dataPath(init.environ_map, "permissions")),
         .bookmarks = Bookmarks.load(gpa, dataPath(init.environ_map, "bookmarks")),
         // The toolbar's: 20 pixels at the toolkit's 12-pixel font, larger
         // with it.
@@ -3043,13 +4128,17 @@ pub fn main(init: std.process.Init) !void {
         .input = App.input,
         .precise = App.precise,
         .close = App.onWindowClose,
+        .fullscreened = App.onFullscreened,
     }, if (private) "Private Browsing" else "Web Browser", "waystep-browser", 1024, 768);
     app.win.setMinSize(320, 240);
+    // For the file chooser to stay over it.
+    app.win.exportHandle();
     // A private window's downloads still go to the download directory,
     // but its downloads page lists only this window's.
     app.downloads = .{ .win = app.win, .path = if (private) null else dataPath(init.environ_map, "downloads") };
     app.downloads.load();
     app.downloads.folder = app.settings.download_dir;
+    app.downloads.ask = app.settings.ask_download;
     app.web_settings = c.webkit_settings_new() orelse return error.NoSettings;
     // Pages' menus offer Inspect Element, which opens the Web Inspector
     // in a window of its own (src/platform.zig).
@@ -3066,6 +4155,8 @@ pub fn main(init: std.process.Init) !void {
         } else |_| {}
     };
     connect(ctx, "initialize-web-process-extensions", &App.onInitExtensions, app);
+    connect(ctx, "initialize-notification-permissions", &App.onInitNotifications, app);
+    app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     app.applyWebSettings();
     app.watchSettings();
     ui.scroller_arrows.* = .read(gpa, init.io, init.environ_map);
@@ -3073,7 +4164,6 @@ pub fn main(init: std.process.Init) !void {
     if (no_audio_sink) std.log.warn("GStreamer has no autoaudiosink (install gst-plugins-good): audio and video are off", .{});
     guardMedia(app.web_settings);
     makePageSheet(&app.ui.theme.palette) catch std.log.warn("pages keep WebKit's look: out of memory", .{});
-    app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
     // WebKit keeps cookies in memory unless given a file, which would
     // sign the user out of every site at each start.
@@ -3097,6 +4187,8 @@ pub fn main(init: std.process.Init) !void {
     if (!private) app.suggester = kagi.Suggester.create(app, App.onSuggestions) catch null;
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
+    app.platform.full_changed = .{ .ctx = app, .f = App.onPageFullscreen };
+    desktop.watchNotifications(app, App.onNoteEvent);
     if (dataPath(init.environ_map, "filter-lists/x")) |p| {
         defer gpa.free(p);
         const dir = std.fs.path.dirname(p).?;
@@ -3126,21 +4218,28 @@ pub fn main(init: std.process.Init) !void {
         }
     } else if (install_buf.items.len > 0) std.log.err("a private window installs no add-ons", .{});
 
-    // A tab for each address given, else a blank one to type in.
+    // The first browser opens what later ones are started with, and keeps
+    // its tabs for the next start.
+    const first = !private and !beside and desktop.serve(app, App.onOpen);
+    const session_path = if (first) dataPath(init.environ_map, "session") else null;
+    // The tabs from last time, unless the settings say not to, then one
+    // for each address given.
+    var shown: usize = 0;
+    if (app.settings.restore) if (session_path) |p| if (session.load(gpa, p)) |s_| {
+        var s = s_;
+        defer s.deinit();
+        for (s.tabs) |t| _ = try app.sleepingTab(t);
+        shown = s.current;
+    };
+    var opened = false;
     for (addrs) |a| {
         const uri = try url.fromEntry(gpa, a, home, app.settings.searchPrefix()) orelse continue;
         defer gpa.free(uri);
-        _ = try app.newTab(uri, null);
+        const t = try app.newTab(uri, null);
+        // The first of them is shown.
+        if (!opened) shown = app.indexOf(t).?;
+        opened = true;
     }
-    // Without addresses, the tabs open when it last quit, unless the
-    // settings say not to.
-    const session_path = if (private) null else dataPath(init.environ_map, "session");
-    var shown: usize = 0;
-    if (addrs.len == 0 and app.settings.restore) if (session_path) |p| if (session.load(gpa, p)) |s| {
-        defer s.deinit(gpa);
-        for (s.uris) |su| _ = try app.newTab(su, null);
-        shown = s.current;
-    };
     // Else the home page, or a blank tab to type in.
     if (app.tabs.items.len == 0) if (try url.fromEntry(gpa, app.settings.home_page, home, app.settings.searchPrefix())) |h| {
         defer gpa.free(h);
@@ -3150,26 +4249,11 @@ pub fn main(init: std.process.Init) !void {
         _ = try app.newTab(null, null);
         app.ui.focus = address_id;
     }
+    app.session_path = session_path;
     app.select(shown);
     if (app.addons) |e| e.start();
     app.disp.run();
-
-    // Its tabs, kept for the next start; none when the last was closed,
-    // or when the settings say not to open them, so turning that back on
-    // brings back nothing old.
-    if (session_path) |p| {
-        const uris = try gpa.alloc([]const u8, app.tabs.items.len);
-        defer gpa.free(uris);
-        var n: usize = 0;
-        var current: usize = 0;
-        for (app.tabs.items, 0..) |t, i| {
-            if (t.uri().len == 0 or !app.settings.restore) continue;
-            if (i == app.current) current = n;
-            uris[n] = t.uri();
-            n += 1;
-        }
-        session.save(gpa, p, uris[0..n], current);
-    }
+    app.saveSession();
 }
 
 test {
@@ -3185,6 +4269,11 @@ test {
     _ = @import("start_page.zig");
     _ = @import("favicons.zig");
     _ = @import("session.zig");
+    _ = @import("desktop.zig");
+    _ = @import("permissions.zig");
+    _ = @import("load_error.zig");
+    _ = @import("auth_dialog.zig");
+    _ = @import("history_page.zig");
     _ = @import("settings.zig");
     _ = @import("kagi.zig");
     _ = @import("match_pattern.zig");

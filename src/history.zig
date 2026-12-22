@@ -21,6 +21,8 @@ pub const History = struct {
     entries: std.ArrayList(Entry) = .empty,
     /// The file it is kept in, or null to keep it in memory only.
     path: ?[:0]const u8 = null,
+    /// Counts the changes, for a list of the entries to know it is old.
+    changes: u32 = 0,
 
     /// The history kept in `path`, empty when it cannot be read.
     pub fn load(gpa: Allocator, path: ?[:0]const u8) History {
@@ -151,8 +153,45 @@ pub const History = struct {
         h.save();
     }
 
+    /// Forgets the pages last visited at `since` or later.
+    pub fn clearSince(h: *History, since: i64) void {
+        var kept: usize = 0;
+        for (h.entries.items) |e| {
+            if (e.last >= since) {
+                h.gpa.free(e.uri);
+                h.gpa.free(e.title);
+                continue;
+            }
+            h.entries.items[kept] = e;
+            kept += 1;
+        }
+        h.entries.shrinkRetainingCapacity(kept);
+        h.save();
+    }
+
+    /// The indices of the pages whose address or title has every word of
+    /// `query`, whatever its case, latest first; the caller frees them.
+    pub fn search(h: *const History, gpa: Allocator, query: []const u8) Allocator.Error![]usize {
+        var out: std.ArrayList(usize) = .empty;
+        errdefer out.deinit(gpa);
+        next: for (h.entries.items, 0..) |e, i| {
+            var words = std.mem.tokenizeAny(u8, query, " \t");
+            while (words.next()) |w| {
+                if (std.ascii.findIgnoreCase(e.uri, w) == null and std.ascii.findIgnoreCase(e.title, w) == null) continue :next;
+            }
+            try out.append(gpa, i);
+        }
+        std.mem.sort(usize, out.items, h, struct {
+            fn later(hh: *const History, a: usize, b: usize) bool {
+                return hh.entries.items[a].last > hh.entries.items[b].last;
+            }
+        }.later);
+        return out.toOwnedSlice(gpa);
+    }
+
     /// Writes the file whole (see `writeFile`).
-    pub fn save(h: *const History) void {
+    pub fn save(h: *History) void {
+        h.changes +%= 1;
         const p = h.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(h.gpa);
@@ -297,4 +336,22 @@ test "visits and titles survive a save and a load" {
     try std.testing.expectEqualStrings("A page", a.title);
     try std.testing.expectEqual(@as(u32, 2), a.visits);
     try std.testing.expectEqual(@as(i64, 30), a.last);
+}
+
+test "search finds every word in address or title, latest first, and clearSince keeps older pages" {
+    const gpa = std.testing.allocator;
+    var h: History = .{ .gpa = gpa };
+    defer h.deinit();
+    try h.add("https://ziglang.org/news", "News", 1, 100);
+    try h.add("https://a.org/", "Zig and more news", 1, 300);
+    try h.add("https://b.org/", "Weather", 1, 200);
+    const got = try h.search(gpa, "NEWS zig");
+    defer gpa.free(got);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, got);
+    const all = try h.search(gpa, " ");
+    defer gpa.free(all);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 0 }, all);
+    h.clearSince(200);
+    try std.testing.expectEqual(@as(usize, 1), h.entries.items.len);
+    try std.testing.expectEqualStrings("https://ziglang.org/news", h.entries.items[0].uri);
 }

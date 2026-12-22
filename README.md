@@ -1,9 +1,9 @@
 # WayStep Browser
 
-`waystep-browser` will be a web browser for WayStep, built on
+`waystep-browser` is a web browser for WayStep, built on
 [WPE WebKit](https://wpewebkit.org) and drawn with WayStep's toolkit.
 
-For now it shows web pages in tabs in a toolkit window, under a toolbar
+It shows web pages in tabs in a toolkit window, under a toolbar
 with Back, Forward, Reload (Stop while a page loads) and an address
 field, drawn with icons from your icon theme; a line along the foot
 of the field shows how far the page has loaded. WebKit renders each
@@ -11,13 +11,20 @@ page into a surface below the window, through the browser's own
 WPEPlatform classes (`src/wpe_platform.c` and `src/platform.zig`).
 
 ```sh
-waystep-browser [URL...]
+waystep-browser [--new-window] [URL...]
 ```
 
-Each address given opens in a tab; with none, the tabs open when the
-browser last quit come back, the one shown in front (unless the
-settings say not to), or else the home page opens, or the start page waits for an address. They are kept in
-`$XDG_DATA_HOME/waystep-browser/session`.
+The tabs from last time come back, the one shown in front (unless the
+settings say not to), and each address given opens in a tab beside
+them. With neither, the home page opens, or the start page waits for
+an address. The tabs are kept in
+`$XDG_DATA_HOME/waystep-browser/session`, with where each has been and
+how far it was scrolled, about a second after each change, so they
+also come back after a crash. Each loads when you first show it.
+
+While the browser runs, starting it again opens the addresses given in
+the window already there. `--new-window`, or Ctrl+N, starts a separate
+one.
 
 The start page, which a new tab shows when no home page is set, lays
 out the sites visited most as tiles, most used first: each site's
@@ -52,12 +59,15 @@ its own at either end keeps the list to one kind: `*` bookmarks, `%` open tabs, 
 visited and `?` a search alone; so do `@bookmarks`, `@tabs` and
 `@history` first. While the field does not have the keyboard, it shows
 the address without `https://` (or a site's front page's `/`), after
-a padlock, which is open for a page not sent over TLS; it shows it
+a padlock, which is open for a page not sent over TLS or whose
+certificate is not trusted; it shows it
 whole once it has the keyboard. The clipboard keys work in it, and its
 menu (a right click) adds Paste & Go, which Ctrl+Shift+V also does.
 The History submenu of the app menu, which
 Ctrl+H also opens, lists the pages visited last, latest first, and
-Clear History forgets them all.
+Clear History forgets them all. Its Show All History, or Ctrl+Shift+H,
+opens the history page, which searches every page visited and clears
+the last hour, day or week, or everything.
 The pages visited are kept in
 `$XDG_DATA_HOME/waystep-browser/history` (`~/.local/share` when
 `XDG_DATA_HOME` is unset).
@@ -67,16 +77,21 @@ The pages visited are kept in
 | Ctrl+T | Open a tab, at the home page when there is one |
 | Ctrl+W | Close the tab |
 | Ctrl+Shift+T | Open the tab closed last again |
+| Ctrl+N | Open a separate window |
 | Ctrl+Shift+N | Open a private window |
 | Ctrl+Tab, Ctrl+Page Down | Next tab |
 | Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
+| Ctrl+Shift+Page Down, Ctrl+Shift+Page Up | Move the tab right, left |
+| Ctrl+M | Mute the tab, or let it be heard again |
 | Ctrl+1 to Ctrl+8 | That tab; Ctrl+9 the last |
-| Alt+Left, Alt+Right | Back, forward (also the Back and Forward keys) |
+| Alt+Left, Alt+Right | Back, forward (also the Back and Forward keys and mouse buttons) |
 | Alt+Home | Go to the home page |
 | Ctrl+R, F5 | Reload; with Shift, or Ctrl+F5, from the network |
 | Ctrl+L, Ctrl+K, Ctrl+E, Alt+D, F6 | Go to the address field |
+| Alt+Return | Open what the address field says in a new tab |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+H | The app menu with its History submenu open |
+| Ctrl+Shift+H | The history page |
 | Ctrl+J, Ctrl+Shift+Y | The downloads page |
 | Ctrl+, | The Settings window |
 | Ctrl+Shift+A | The Settings window's Add-ons section |
@@ -88,14 +103,15 @@ The pages visited are kept in
 | F3, Ctrl+G | Next match; with Shift, the one before |
 | Ctrl+=, Ctrl+- | Zoom in, zoom out (also Ctrl and the wheel) |
 | Ctrl+0 | Zoom back to the level pages open at, 100% at first |
-| Escape | Close the address list, then put the address back |
+| Ctrl+Shift+F, F11 | Cover the screen, or stop; WayStep keeps F11 for its window list |
+| Escape | Close the address list, then put the address back; stop loading; leave a page's full screen |
 | Ctrl+Q | Quit |
 
 The button at the end of the toolbar, or F10, opens a menu of what
-most of these keys do, with each key on the right: New Tab and New
-Private Window; Bookmarks and History as submenus, and Downloads,
+most of these keys do, with each key on the right: New Tab, New
+Window and New Private Window; Bookmarks and History as submenus, and Downloads,
 Add-ons and Settings; Zoom In, Zoom Out and Reset Zoom, which shows
-the page's zoom level, and Bookmarks Toolbar, when the bar shows; Save Page, Find in Page and View Page Source;
+the page's zoom level, Full Screen, and Bookmarks Toolbar, when the bar shows; Save Page, Find in Page and View Page Source;
 and Quit. F10 opens it with its first entry lit,
 and closes it again.
 
@@ -127,6 +143,14 @@ move it, or delete it, which leaves what it held where it was, a
 level up. Bookmarks and folders
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
+A tab shows its page's icon, a line along its foot while it loads, and
+a speaker while it plays sound, which a click mutes. Drag a tab along
+the others to move it. A right click on one offers to reload,
+duplicate, pin or mute it, and to close it, those to its right or all
+the others. A pinned tab is only as wide as its icon and stays before
+the others. A tab reopened or duplicated keeps where it has been. A
+right click on Back or Forward lists the pages that way.
+
 A middle click on a tab closes it, and a link that opens a new window
 opens a tab after its own. A middle click or Ctrl+click on a link
 opens it in a new tab behind the one shown. While the pointer is
@@ -150,6 +174,29 @@ no input until you answer, but the tabs and toolbar still work, and the
 dialog waits on its tab while you look at another. Return answers OK;
 Escape cancels.
 
+A site that wants your location, camera, microphone or screen, to send
+notifications or to read the clipboard asks in a bar over the page;
+nothing is given until you answer. While Remember is checked, the site
+is not asked about again. A click on the padlock lists what the site
+may do and changes it, and Have Sites Ask Again, under Privacy in
+Settings, forgets every answer. They are kept in
+`$XDG_DATA_HOME/waystep-browser/permissions`. A link for another
+program, such as a mail address, asks in the same bar first.
+
+A page that cannot be loaded says why, with Try Again. One whose
+certificate is not trusted says what is wrong with it, and Continue
+Anyway opens it all the same. A site that wants a name and password
+asks for them in a dialog over the page.
+
+A page can cover the screen, as videos do, and Escape always takes it
+back. While the window itself covers the screen, the toolbar shows
+when the pointer comes to the top edge.
+
+What a page copies other programs can paste, and the other way round.
+Spelling is checked as you type in the language of your locale, when
+Enchant has its dictionary; a right click on a word underlined offers
+others.
+
 The find bar along the foot of the window searches the page, ignoring
 case and going round the end, and counts the matches. Return goes to
 the next match, Shift+Return to the one before, and Escape closes the
@@ -170,6 +217,9 @@ the folder the settings choose, else your download directory
 (`XDG_DOWNLOAD_DIR`, else `~/Downloads`), under
 the name the server suggests, numbered when a file of that name exists.
 Ctrl+S saves the page shown the same way, as the HTML the server sent.
+With Ask where to save each file on, the desktop's file chooser asks
+first. Pages that take files open the same chooser, which needs
+xdg-desktop-portal.
 A bar along the foot lists downloads with their progress. Click one
 that finished to open it; its close box cancels one still going, and
 otherwise takes it off the bar.
@@ -190,13 +240,18 @@ and Ctrl+T open (the start page when empty), the download folder, which must
 be a full path and is kept on Return or when the field loses the
 keyboard, and the zoom level pages open at, which also applies to the
 open tabs except those zoomed by hand, and whether zooming makes only
-the text bigger, and when the bookmarks toolbar shows. Search sets the search engine (DuckDuckGo, Google,
-Bing, Startpage, Kagi or Wikipedia). Privacy sets whether pages may run
+the text bigger, when the bookmarks toolbar shows, whether to ask
+where to save each file, and whether to check spelling. Search sets the search engine (DuckDuckGo, Google,
+Bing, Startpage, Kagi or Wikipedia) and whether the address list shows
+what it suggests, which sends it what you type and so is off at first
+except for Kagi. Privacy sets whether pages may run
 JavaScript (pages loaded already keep what they had until they are
 reloaded), whether to tell websites not to track you or sell your data
 (off at first; when on, every request carries `DNT: 1` and `Sec-GPC: 1`
 and pages see `navigator.doNotTrack` and
-`navigator.globalPrivacyControl` set, from their next load), and its
+`navigator.globalPrivacyControl` set, from their next load), whether
+to keep sites from following you with cookies (WebKit's Intelligent
+Tracking Prevention, on at first), and its
 Clear Cookies and Website Data Now signs you out
 of sites at once, emptying their cookies, caches and storage; the
 history and bookmarks stay. Otherwise sites keep you signed in from

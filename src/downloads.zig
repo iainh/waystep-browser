@@ -9,6 +9,7 @@
 const std = @import("std");
 const c = @import("c");
 const toolkit = @import("toolkit");
+const desktop = @import("desktop.zig");
 const ui = toolkit.ui;
 const Id = ui.Id;
 const Rect = ui.Rect;
@@ -63,6 +64,32 @@ pub const Download = struct {
         return std.fs.path.basename(p);
     }
 
+    /// It is saved as `path`, which it takes over, and gets its record.
+    fn goesTo(d: *Download, path: [:0]u8) void {
+        d.path = path;
+        c.webkit_download_set_destination(d.dl, path.ptr);
+        const req = c.webkit_download_get_request(d.dl);
+        const src = if (req != null) std.mem.span(c.webkit_uri_request_get_uri(req)) else "";
+        if (d.list.newRecord(path, src, c.time(null))) |r| {
+            r.download = d;
+            r.id = d.id;
+            d.record = r;
+            d.list.save();
+        } else |_| {}
+        d.list.tell(d, true);
+        d.list.win.redraw();
+    }
+
+    /// Asks the user for the file to save it as, at first `path`, in
+    /// `dir`, which it takes over unless it fails.
+    fn askWhere(d: *Download, dir: []const u8, path: [:0]u8) !void {
+        const dz = try gpa.dupeSentinel(u8, dir, 0);
+        defer gpa.free(dz);
+        const a = try gpa.create(Downloads.Asked);
+        a.* = .{ .list = d.list, .dl = @ptrCast(@alignCast(c.g_object_ref(d.dl))), .path = path };
+        desktop.chooseFiles(.{ .title = "Save As", .parent = d.list.win.handle orelse "", .save = .{ .name = path[path.len - std.fs.path.basename(path).len ..], .folder = dz } }, a, Downloads.onAsked);
+    }
+
     /// It ended: its record says how.
     fn settle(d: *Download) void {
         if (d.record) |r| {
@@ -95,6 +122,8 @@ pub const Downloads = struct {
     /// The folder the settings choose, empty for the XDG one; owned by
     /// the settings.
     folder: []const u8 = "",
+    /// Whether the user says where each file goes, starting from there.
+    ask: bool = false,
     next_id: u32 = 1,
     /// Told when a download gets its file (`created`) and when it ends.
     hook: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, d: *Download, created: bool) void } = null,
@@ -182,6 +211,15 @@ pub const Downloads = struct {
         list.win.redraw();
     }
 
+    /// Takes `d` off the bar.
+    fn drop(list: *Downloads, d: *Download) void {
+        for (list.items.items, 0..) |e, k| if (e == d) {
+            _ = list.items.orderedRemove(k);
+            break;
+        };
+        d.deinit();
+    }
+
     /// The bar's height, or 0 when it lists none.
     pub fn height(list: *const Downloads, u: *const ui.Context) i32 {
         if (list.items.items.len == 0) return 0;
@@ -234,11 +272,7 @@ pub const Downloads = struct {
             .close => |d| if (d.state == .running) {
                 c.webkit_download_cancel(d.dl);
             } else {
-                for (list.items.items, 0..) |e, k| if (e == d) {
-                    _ = list.items.orderedRemove(k);
-                    break;
-                };
-                d.deinit();
+                list.drop(d);
                 u.changed = true;
             },
         }
@@ -361,7 +395,7 @@ pub const Downloads = struct {
 
     /// Names the file: the suggested name in the download directory,
     /// numbered past files that exist and those on the bar.
-    fn onDecideDestination(dl: *c.WebKitDownload, suggested: [*:0]const u8, d: *Download) callconv(.c) c.gboolean {
+    fn onDecideDestination(_: *c.WebKitDownload, suggested: [*:0]const u8, d: *Download) callconv(.c) c.gboolean {
         const dir = downloadDir(d.list.folder) orelse return 0;
         defer gpa.free(dir);
         const base = safeName(gpa, std.mem.span(suggested)) catch return 0;
@@ -375,21 +409,47 @@ pub const Downloads = struct {
                 gpa.free(path);
                 continue;
             }
-            d.path = path;
-            c.webkit_download_set_destination(dl, path.ptr);
-            const req = c.webkit_download_get_request(dl);
-            const src = if (req != null) std.mem.span(c.webkit_uri_request_get_uri(req)) else "";
-            if (d.list.newRecord(path, src, c.time(null))) |r| {
-                r.download = d;
-                r.id = d.id;
-                d.record = r;
-                d.list.save();
-            } else |_| {}
-            d.list.tell(d, true);
-            d.list.win.redraw();
+            if (d.list.ask) {
+                d.askWhere(dir, path) catch {
+                    gpa.free(path);
+                    return 0;
+                };
+                return 1;
+            }
+            d.goesTo(path);
             return 1;
         }
         return 0;
+    }
+
+    /// `path` is where it goes when there is no one to ask.
+    const Asked = struct { list: *Downloads, dl: *c.WebKitDownload, path: [:0]u8 };
+
+    fn onAsked(ctx: *anyopaque, what: desktop.Chosen) void {
+        const a: *Asked = @ptrCast(@alignCast(ctx));
+        defer {
+            c.g_object_unref(a.dl);
+            gpa.free(a.path);
+            gpa.destroy(a);
+        }
+        // It may have failed and been cleared away meanwhile.
+        const d = for (a.list.items.items) |x| {
+            if (x.dl == a.dl) break x;
+        } else return;
+        const path = switch (what) {
+            .files => |f| f[0],
+            // Nothing was saved, so the bar has nothing to show.
+            .cancelled => {
+                d.state = .cancelled;
+                d.settle();
+                a.list.drop(d);
+                return c.webkit_download_cancel(a.dl);
+            },
+            .unavailable => a.path,
+        };
+        // The chooser asked before giving a file that exists.
+        if (what == .files) c.webkit_download_set_allow_overwrite(a.dl, 1);
+        d.goesTo(gpa.dupeSentinel(u8, path, 0) catch return c.webkit_download_cancel(a.dl));
     }
 
     fn onReceivedData(_: *c.WebKitDownload, _: u64, d: *Download) callconv(.c) void {

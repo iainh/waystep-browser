@@ -34,6 +34,7 @@ const match_pattern = @import("match_pattern.zig");
 const dnr_mod = @import("dnr.zig");
 const native = @import("native_messaging.zig");
 const history = @import("history.zig");
+const desktop = @import("desktop.zig");
 const Page = @import("platform.zig").Page;
 
 const gpa = std.heap.c_allocator;
@@ -343,13 +344,8 @@ pub const Engine = struct {
     /// The add-on whose pop-up the last press closed, so its button's
     /// click does not open it again.
     dismissed: ?*AddOn = null,
-    /// A notification shown in the window, when no notification
-    /// service answers, and when it goes.
-    toast: ?[]u8 = null,
-    toast_timer: c_uint = 0,
-    /// The session bus, for notifications.
-    bus: ?*c.GDBusConnection = null,
-    bus_tried: bool = false,
+    /// What happens to notifications is told (`onNoteEvent`).
+    watching: bool = false,
 
     pub fn create(app: *App, io: std.Io, env: *const std.process.Environ.Map) !*Engine {
         const list = main.dataPath(env, "extensions/list") orelse return error.NoDataDirectory;
@@ -2929,14 +2925,18 @@ fn writeTab(e: *Engine, w: *std.Io.Writer, t: *Tab, a: ?*const AddOn) !void {
     const app = e.app;
     const active = app.tabs.items.len > 0 and app.tab() == t;
     const r = app.platform.rect;
-    try w.print("{{\"id\":{d},\"index\":{d},\"windowId\":{d},\"active\":{},\"highlighted\":{},\"selected\":{},\"pinned\":false,\"incognito\":{},\"discarded\":false,\"hidden\":false,\"audible\":false,\"mutedInfo\":{{\"muted\":false}},\"status\":\"{s}\",\"width\":{d},\"height\":{d},\"lastAccessed\":{d}", .{
+    try w.print("{{\"id\":{d},\"index\":{d},\"windowId\":{d},\"active\":{},\"highlighted\":{},\"selected\":{},\"pinned\":{},\"incognito\":{},\"discarded\":{},\"hidden\":false,\"audible\":{},\"mutedInfo\":{{\"muted\":{}}},\"status\":\"{s}\",\"width\":{d},\"height\":{d},\"lastAccessed\":{d}", .{
         t.id,
         app.indexOf(t) orelse 0,
         window_id,
         active,
         active,
         active,
+        t.pinned,
         app.private,
+        t.asleep != null,
+        t.sound() == .playing,
+        t.sound() == .muted,
         if (c.webkit_web_view_is_loading(t.web_view) != 0) "loading" else "complete",
         r.w,
         r.h,
@@ -2998,6 +2998,15 @@ pub fn tabUpdated(e: *Engine, t: *Tab, ch: TabChange) void {
         var id_buf: [16]u8 = undefined;
         emit(e, a, "tabs.onUpdated", &.{ std.fmt.bufPrint(&id_buf, "{d}", .{t.id}) catch continue, info.written(), tab.written() }, .pages);
     }
+}
+
+/// tabs.onMoved: the user, or an add-on, moved a tab.
+pub fn tabMoved(e: *Engine, t: *Tab, from: usize, to: usize) void {
+    var id: [16]u8 = undefined;
+    var info: [96]u8 = undefined;
+    const i = std.fmt.bufPrint(&id, "{d}", .{t.id}) catch return;
+    const o = std.fmt.bufPrint(&info, "{{\"windowId\":{d},\"fromIndex\":{d},\"toIndex\":{d}}}", .{ window_id, from, to }) catch return;
+    for (e.addons.items) |a| if (a.enabled) emit(e, a, "tabs.onMoved", &.{ i, o }, .pages);
 }
 
 /// The tab shown changed from `previous`.
@@ -3064,8 +3073,8 @@ fn tabsQuery(cl: *Call) !Answer {
         const active = i == e.app.current;
         if (fieldBool(q, "active")) |want| if (want != active) continue;
         if (fieldBool(q, "highlighted")) |want| if (want != active) continue;
-        if (fieldBool(q, "pinned")) |want| if (want) continue;
-        if (fieldBool(q, "audible")) |want| if (want) continue;
+        if (fieldBool(q, "pinned")) |want| if (want != t.pinned) continue;
+        if (fieldBool(q, "audible")) |want| if (want != (t.sound() == .playing)) continue;
         if (fieldBool(q, "discarded")) |want| if (want) continue;
         if (fieldBool(q, "currentWindow") orelse fieldBool(q, "lastFocusedWindow")) |want| if (!want) continue;
         if (intOf(field(q, "windowId"))) |wid| if (wid != window_id and wid != -2) continue;
@@ -4463,16 +4472,6 @@ fn menuClicked(e: *Engine, a: *AddOn, head: []const u8, t: *Tab) void {
 
 // ---- notifications ----
 
-fn notifyBus(e: *Engine) ?*c.GDBusConnection {
-    if (e.bus_tried) return e.bus;
-    e.bus_tried = true;
-    e.bus = c.g_bus_get_sync(c.G_BUS_TYPE_SESSION, null, null);
-    if (e.bus) |b| {
-        _ = c.g_dbus_connection_signal_subscribe(b, null, "org.freedesktop.Notifications", null, "/org/freedesktop/Notifications", null, c.G_DBUS_SIGNAL_FLAGS_NONE, &onNotifySignal, e, null);
-    }
-    return e.bus;
-}
-
 const NotifyCall = struct { e: *Engine, addon_id: []u8, id: []u8, title: []u8, message: []u8 };
 
 fn notificationsCreate(cl: *Call) !Answer {
@@ -4487,33 +4486,19 @@ fn notificationsCreate(cl: *Call) !Answer {
     };
     const title = fieldStr(opts, "title") orelse "";
     const message = fieldStr(opts, "message") orelse "";
-    for (a.notifications.items) |n| if (std.mem.eql(u8, n.id, id)) closeNotification(e, n.dbus_id);
+    for (a.notifications.items) |n| if (std.mem.eql(u8, n.id, id)) desktop.closeNotification(n.dbus_id);
     removeNotification(a, id);
     try a.notifications.append(gpa, .{ .id = try gpa.dupe(u8, id) });
     jstr(cl.out, id) catch {};
     const nc = try gpa.create(NotifyCall);
     nc.* = .{ .e = e, .addon_id = try gpa.dupe(u8, a.id), .id = try gpa.dupe(u8, id), .title = try std.fmt.allocPrint(gpa, "{s}", .{title}), .message = try gpa.dupe(u8, message) };
-    const bus = notifyBus(e) orelse {
-        onNotified(null, null, nc);
-        return .now;
-    };
+    if (!e.watching) {
+        e.watching = true;
+        desktop.watchNotifications(e, onNoteEvent);
+    }
     const tz = try cl.a.dupeSentinel(u8, title, 0);
     const mz = try cl.a.dupeSentinel(u8, message, 0);
-    const actions = [_:null]?[*:0]const u8{ "default", "Open" };
-    const sv = c.g_variant_type_new("{sv}");
-    defer c.g_variant_type_free(sv);
-    var children = [_]?*c.GVariant{
-        c.g_variant_new_string("WayStep Browser"),
-        c.g_variant_new_uint32(0),
-        c.g_variant_new_string(""),
-        c.g_variant_new_string(tz.ptr),
-        c.g_variant_new_string(mz.ptr),
-        c.g_variant_new_strv(@ptrCast(&actions), 2),
-        c.g_variant_new_array(sv, null, 0),
-        c.g_variant_new_int32(-1),
-    };
-    const params = c.g_variant_new_tuple(@ptrCast(&children), children.len);
-    c.g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", params, null, c.G_DBUS_CALL_FLAGS_NONE, 5000, null, &onNotified, nc);
+    if (!desktop.notify(tz, mz, &onNotified, nc)) onNotified(null, null, nc);
     return .now;
 }
 
@@ -4524,13 +4509,8 @@ fn onNotified(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callco
         gpa.destroy(nc);
     }
     const e = nc.e;
-    const reply = if (src != null) c.g_dbus_connection_call_finish(@ptrCast(src), res, null) else null;
     const a = e.find(nc.addon_id);
-    if (reply) |r| {
-        defer c.g_variant_unref(r);
-        const child = c.g_variant_get_child_value(r, 0);
-        defer c.g_variant_unref(child);
-        const dbus_id = c.g_variant_get_uint32(child);
+    if (if (src != null) desktop.notificationId(src, res) else null) |dbus_id| {
         if (a) |ad| for (ad.notifications.items) |*n| if (std.mem.eql(u8, n.id, nc.id)) {
             n.dbus_id = dbus_id;
         };
@@ -4540,11 +4520,8 @@ fn onNotified(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callco
     }
     // No notification service: shown in the window for a while.
     const text = std.fmt.allocPrint(gpa, "{s}: {s}{s}{s}", .{ if (a) |ad| ad.name else "", nc.title, if (nc.message.len > 0) " — " else "", nc.message }) catch return;
-    if (e.toast) |old| gpa.free(old);
-    e.toast = text;
-    if (e.toast_timer != 0) _ = c.g_source_remove(e.toast_timer);
-    e.toast_timer = c.g_timeout_add_seconds(6, &onToastTimeout, e);
-    e.app.redraw();
+    defer gpa.free(text);
+    e.app.say(text);
     log("notification: {s}", .{text});
 }
 
@@ -4557,43 +4534,21 @@ fn jsonStr(s: []const u8) ?[]const u8 {
     return w.buffered();
 }
 
-fn onToastTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
-    const e: *Engine = @ptrCast(@alignCast(data));
-    e.toast_timer = 0;
-    if (e.toast) |t| gpa.free(t);
-    e.toast = null;
-    e.app.redraw();
-    return 0;
-}
-
-fn onNotifySignal(_: ?*c.GDBusConnection, _: [*c]const u8, _: [*c]const u8, _: [*c]const u8, signal: [*c]const u8, params: ?*c.GVariant, data: ?*anyopaque) callconv(.c) void {
-    const e: *Engine = @ptrCast(@alignCast(data));
-    const p = params orelse return;
-    const first = c.g_variant_get_child_value(p, 0);
-    defer c.g_variant_unref(first);
-    if (c.g_variant_is_of_type(first, @ptrCast("u")) == 0) return;
-    const id = c.g_variant_get_uint32(first);
-    const sig = std.mem.span(signal);
+fn onNoteEvent(ctx: *anyopaque, id: u32, ev: desktop.NoteEvent) void {
+    const e: *Engine = @ptrCast(@alignCast(ctx));
     for (e.addons.items) |a| for (a.notifications.items) |n| {
-        if (n.dbus_id != id or id == 0) continue;
+        if (n.dbus_id != id) continue;
         const nid = jsonStr(n.id) orelse return;
-        if (std.mem.eql(u8, sig, "ActionInvoked")) {
-            emit(e, a, "notifications.onClicked", &.{nid}, .pages);
-        } else if (std.mem.eql(u8, sig, "NotificationClosed")) {
-            const reason_v = c.g_variant_get_child_value(p, 1);
-            defer c.g_variant_unref(reason_v);
-            const by_user = c.g_variant_get_uint32(reason_v) == 2;
-            emit(e, a, "notifications.onClosed", &.{ nid, if (by_user) "true" else "false" }, .pages);
-            removeNotification(a, n.id);
+        switch (ev) {
+            .clicked => emit(e, a, "notifications.onClicked", &.{nid}, .pages),
+            .closed => |by_user| {
+                emit(e, a, "notifications.onClosed", &.{ nid, if (by_user) "true" else "false" }, .pages);
+                removeNotification(a, n.id);
+            },
+            .token => {},
         }
         return;
     };
-}
-
-fn closeNotification(e: *Engine, dbus_id: u32) void {
-    if (dbus_id == 0) return;
-    const bus = notifyBus(e) orelse return;
-    c.g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "CloseNotification", c.g_variant_new_tuple(@ptrCast(&[_]?*c.GVariant{c.g_variant_new_uint32(dbus_id)}), 1), null, c.G_DBUS_CALL_FLAGS_NONE, -1, null, null, null);
 }
 
 fn removeNotification(a: *AddOn, id: []const u8) void {
@@ -4607,7 +4562,7 @@ fn removeNotification(a: *AddOn, id: []const u8) void {
 fn notificationsClear(cl: *Call) !Answer {
     const id = try cl.str(0);
     for (cl.addon.notifications.items) |n| if (std.mem.eql(u8, n.id, id)) {
-        closeNotification(cl.e, n.dbus_id);
+        desktop.closeNotification(n.dbus_id);
         removeNotification(cl.addon, id);
         try cl.out.writeAll("true");
         return .now;
@@ -5431,7 +5386,6 @@ fn emptyList(cl: *Call) !Answer {
 /// `<key>-<hash of what made them>-<n>`, so a start with the same rules
 /// only loads them; new rules are translated on a thread and compiled
 /// by WebKit, and the tabs take them once they are ready.
-
 /// The rules an add-on's compile reads, gathered on the main thread.
 const FilterJob = struct {
     e: *Engine,

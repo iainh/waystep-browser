@@ -60,7 +60,7 @@ pub const Window = struct {
             .ui = &w.ui,
             .input = input,
             .close = close,
-        }, "Browser Settings", "waystep-browser", 700, 520);
+        }, "Browser Settings", "waystep-browser", 700, 560);
         w.win.setMinSize(560, 420);
         // Placed over the browser's window, as its dialog.
         w.win.setParent(app.win);

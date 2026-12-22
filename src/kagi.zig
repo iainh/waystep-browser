@@ -83,7 +83,7 @@ pub fn parseSuggestions(a: std.mem.Allocator, body: []const u8) ![]const []const
     return out.items;
 }
 
-/// Asks Kagi what to suggest for the words typed, one request at a
+/// Asks the search engine what to suggest for the words typed, one request at a
 /// time: a newer one cancels the one before. Its own HTTP session sends
 /// no cookies, so the suggestions know nothing of who asks.
 pub const Suggester = struct {

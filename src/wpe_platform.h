@@ -27,6 +27,8 @@ typedef struct {
     void (*set_cursor)(void *ctx, WPEView *view, const char *name);
     /* A view joined a toplevel or left one. */
     void (*view_toplevel_changed)(void *ctx, WPEView *view);
+    /* A page wants to cover the screen, or to stop. */
+    gboolean (*toplevel_set_fullscreen)(void *ctx, WPEToplevel *toplevel, gboolean on);
     /* The desktop's clipboard as `format`, or NULL (transfer full). */
     GBytes *(*clipboard_read)(void *ctx, const char *format);
     /* A page put `content` on the clipboard, readable as `formats`; NULL

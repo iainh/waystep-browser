@@ -42,6 +42,10 @@ pub const Platform = struct {
     /// at.
     rect: ui.Rect = .{},
     scale: f64 = 0,
+    /// The page that covers the screen, or will once the window does, as
+    /// a video or a game does, and who is told when one begins or stops.
+    full: ?*Page = null,
+    full_changed: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void } = null,
     /// What pages last put on the clipboard, while it is still there.
     copied: ?*const anyopaque = null,
     /// The windows WebKit opened, such as the Web Inspector's.
@@ -64,6 +68,7 @@ pub const Platform = struct {
                 .render_buffer = renderBuffer,
                 .set_cursor = setCursor,
                 .view_toplevel_changed = viewToplevelChanged,
+                .toplevel_set_fullscreen = toplevelSetFullscreen,
                 .clipboard_read = clipboardRead,
                 .clipboard_set = clipboardSet,
             },
@@ -314,11 +319,37 @@ pub const Platform = struct {
 
     /// The page shown gains or loses the keyboard.
     pub fn focus(self: *Platform, on: bool) void {
-        for (self.pages.items) |p| if (p.toplevel) |t| {
-            c.wpe_toplevel_state_changed(t, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
-        };
+        self.tellStates();
         const p = self.keyboardPage() orelse return;
         if (on) c.wpe_view_focus_in(p.view) else c.wpe_view_focus_out(p.view);
+    }
+
+    /// Tells every page whether its window is active, and the one that
+    /// covers the screen that it does.
+    fn tellStates(self: *Platform) void {
+        for (self.pages.items) |p| if (p.toplevel) |t| c.wpe_toplevel_state_changed(t, self.state(p == self.full));
+    }
+
+    fn state(self: *const Platform, full: bool) c.WPEToplevelState {
+        return @as(c.WPEToplevelState, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0) |
+            @as(c.WPEToplevelState, if (full and self.win.fullscreen) c.WPE_TOPLEVEL_STATE_FULLSCREEN else 0);
+    }
+
+    /// The window began or stopped covering the screen: the page that
+    /// asked for it is told, and one still covering it that it no longer
+    /// does.
+    pub fn fullscreened(self: *Platform) void {
+        if (!self.win.fullscreen) return self.endFullscreen();
+        self.tellStates();
+    }
+
+    /// Takes the page that covers the screen back to its place.
+    pub fn endFullscreen(self: *Platform) void {
+        if (self.full == null) return;
+        self.full = null;
+        // WebKit then has the page leave, which finds it has left.
+        self.tellStates();
+        if (self.full_changed) |h| h.f(h.ctx);
     }
 
     /// Whether the pointer at (x, y) of the window belongs to the page
@@ -465,7 +496,7 @@ pub const Platform = struct {
         const t = toplevel orelse return;
         if (self.scale > 0) c.wpe_toplevel_scale_changed(t, self.scale);
         if (self.rect.w > 0 and self.rect.h > 0) c.wpe_toplevel_resized(t, self.rect.w, self.rect.h);
-        c.wpe_toplevel_state_changed(t, if (self.win.focused) c.WPE_TOPLEVEL_STATE_ACTIVE else 0);
+        c.wpe_toplevel_state_changed(t, self.state(false));
     }
 
     /// Pages may not resize the window. A toplevel with no view yet is a
@@ -490,6 +521,24 @@ pub const Platform = struct {
         const v = view orelse return;
         if (pageOf(v) != null or c.wpe_view_get_toplevel(v) == null) return;
         Window.open(of(ctx), v) catch |err| std.log.err("opening a window for WebKit: {t}", .{err});
+    }
+
+    /// The page shown may cover the screen; the browser hides the rest of
+    /// its window (`full_changed`) and has it cover the screen if it does
+    /// not yet.
+    fn toplevelSetFullscreen(ctx: ?*anyopaque, toplevel: ?*c.WPEToplevel, on: c.gboolean) callconv(.c) c.gboolean {
+        const self = of(ctx);
+        const p = self.active orelse return 0;
+        if (p.toplevel != toplevel) return 0;
+        if ((on != 0) == (self.full == p)) return 1;
+        if (on == 0) {
+            self.endFullscreen();
+            return 1;
+        }
+        self.full = p;
+        if (self.full_changed) |h| h.f(h.ctx);
+        self.tellStates();
+        return 1;
     }
 
     // ---- the clipboard ----
@@ -805,6 +854,7 @@ pub const Page = struct {
         const pl = p.platform;
         if (pl.popup == p) pl.hidePopup();
         pl.hideOverlay(p);
+        if (pl.full == p) pl.endFullscreen();
         if (pl.active == p) {
             p.leave();
             pl.active = null;

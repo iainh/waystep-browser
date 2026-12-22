@@ -9,6 +9,7 @@
 //! Settings window that change them.
 
 const std = @import("std");
+const c = @import("c");
 const Allocator = std.mem.Allocator;
 const toolkit = @import("toolkit");
 const ui = toolkit.ui;
@@ -20,16 +21,23 @@ const kagi = @import("kagi.zig");
 
 /// `suggest`, where an engine has one, is where its suggestions for the
 /// words typed are asked for.
-pub const Engine = struct { name: []const u8, prefix: []const u8, suggest: ?[]const u8 = null };
+pub const Engine = struct {
+    name: []const u8,
+    prefix: []const u8,
+    suggest: ?[]const u8 = null,
+    /// Its suggestions are asked for only once the user turns them on, as
+    /// they send it each word typed.
+    opt_in: bool = true,
+};
 
 /// The search engines offered, DuckDuckGo first as before.
 pub const engines = [_]Engine{
-    .{ .name = "DuckDuckGo", .prefix = url.search_prefix },
-    .{ .name = "Google", .prefix = "https://www.google.com/search?q=" },
-    .{ .name = "Bing", .prefix = "https://www.bing.com/search?q=" },
+    .{ .name = "DuckDuckGo", .prefix = url.search_prefix, .suggest = "https://duckduckgo.com/ac/?type=list&q=" },
+    .{ .name = "Google", .prefix = "https://www.google.com/search?q=", .suggest = "https://suggestqueries.google.com/complete/search?client=firefox&q=" },
+    .{ .name = "Bing", .prefix = "https://www.bing.com/search?q=", .suggest = "https://api.bing.com/osjson.aspx?query=" },
     .{ .name = "Startpage", .prefix = "https://www.startpage.com/do/search?q=" },
-    .{ .name = "Kagi", .prefix = kagi.search_prefix, .suggest = kagi.suggest_prefix },
-    .{ .name = "Wikipedia", .prefix = "https://en.wikipedia.org/w/index.php?search=" },
+    .{ .name = "Kagi", .prefix = kagi.search_prefix, .suggest = kagi.suggest_prefix, .opt_in = false },
+    .{ .name = "Wikipedia", .prefix = "https://en.wikipedia.org/w/index.php?search=", .suggest = "https://en.wikipedia.org/w/api.php?action=opensearch&search=" },
 };
 
 const engine_names = blk: {
@@ -93,6 +101,18 @@ pub const Settings = struct {
     /// Whether the address field lists what the search engine suggests,
     /// where it suggests.
     suggest: bool = true,
+    /// The same for the engines that are asked only once the user says so
+    /// (`Engine.opt_in`).
+    suggest_others: bool = false,
+    /// Whether the user says where each download goes.
+    ask_download: bool = false,
+    /// Whether what is typed in pages is checked for spelling, and in
+    /// what language, such as "en_CA"; empty for the desktop's.
+    spell_check: bool = true,
+    spell_language: []u8 = &.{},
+    /// Whether sites are kept from following the user from one to another
+    /// with cookies (WebKit's Intelligent Tracking Prevention).
+    limit_tracking: bool = true,
     /// When the bookmarks toolbar shows, while there are bookmarks.
     bookmarks_bar: BookmarksBar = .always,
     path: ?[:0]const u8 = null,
@@ -126,7 +146,9 @@ pub const Settings = struct {
             std.mem.eql(u8, n.download_dir, s.download_dir) and n.update_addons == s.update_addons and
             n.privacy_signals == s.privacy_signals and n.block_ads == s.block_ads and
             std.mem.eql(u8, n.kagi_token, s.kagi_token) and n.suggest == s.suggest and
-            n.bookmarks_bar == s.bookmarks_bar)
+            n.bookmarks_bar == s.bookmarks_bar and n.suggest_others == s.suggest_others and
+            n.ask_download == s.ask_download and n.spell_check == s.spell_check and
+            std.mem.eql(u8, n.spell_language, s.spell_language) and n.limit_tracking == s.limit_tracking)
         {
             n.deinit();
             return false;
@@ -166,6 +188,16 @@ pub const Settings = struct {
                 s.setText(&s.kagi_token, v);
             } else if (std.mem.eql(u8, k, "search-suggestions")) {
                 flag(v, &s.suggest);
+            } else if (std.mem.eql(u8, k, "suggest-as-typed")) {
+                flag(v, &s.suggest_others);
+            } else if (std.mem.eql(u8, k, "ask-download")) {
+                flag(v, &s.ask_download);
+            } else if (std.mem.eql(u8, k, "spell-check")) {
+                flag(v, &s.spell_check);
+            } else if (std.mem.eql(u8, k, "spell-language")) {
+                s.setText(&s.spell_language, v);
+            } else if (std.mem.eql(u8, k, "limit-tracking")) {
+                flag(v, &s.limit_tracking);
             } else if (std.mem.eql(u8, k, "bookmarks-bar")) {
                 for (bar_keys, 0..) |b, i| if (std.mem.eql(u8, b, v)) {
                     s.bookmarks_bar = @enumFromInt(i);
@@ -187,6 +219,7 @@ pub const Settings = struct {
         s.gpa.free(s.home_page);
         s.gpa.free(s.download_dir);
         s.gpa.free(s.kagi_token);
+        s.gpa.free(s.spell_language);
     }
 
     fn setText(s: *Settings, field: *[]u8, v: []const u8) void {
@@ -208,7 +241,26 @@ pub const Settings = struct {
     /// Where the search engine's suggestions are asked for, while the
     /// settings let it suggest.
     pub fn suggestPrefix(s: *const Settings) ?[]const u8 {
-        return if (s.suggest) engines[s.engine].suggest else null;
+        const e = engines[s.engine];
+        return if (if (e.opt_in) s.suggest_others else s.suggest) e.suggest else null;
+    }
+
+    /// The language spelling is checked in: the one chosen, else the
+    /// desktop's; null when neither names one.
+    pub fn spelling(s: *const Settings) ?[:0]const u8 {
+        const S = struct {
+            var buf: [32]u8 = undefined;
+        };
+        var name: []const u8 = s.spell_language;
+        for ([_][*:0]const u8{ "LC_ALL", "LC_CTYPE", "LANG" }) |v| {
+            if (name.len > 0) break;
+            const e = c.getenv(v);
+            if (e != null) name = std.mem.span(e);
+        }
+        // "en_CA.UTF-8@euro" is "en_CA".
+        name = name[0 .. std.mem.indexOfAny(u8, name, ".@") orelse name.len];
+        if (name.len < 2 or std.mem.eql(u8, name, "POSIX")) return null;
+        return std.fmt.bufPrintSentinel(&S.buf, "{s}", .{name}, 0) catch null;
     }
 
     pub fn zoomLevel(s: *const Settings) f64 {
@@ -219,7 +271,7 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\nbookmarks-bar={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\nbookmarks-bar={s}\nsuggest-as-typed={s}\nask-download={s}\nspell-check={s}\nspell-language={s}\nlimit-tracking={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
@@ -233,6 +285,11 @@ pub const Settings = struct {
             s.kagi_token,
             yesNo(s.suggest),
             bar_keys[@intFromEnum(s.bookmarks_bar)],
+            yesNo(s.suggest_others),
+            yesNo(s.ask_download),
+            yesNo(s.spell_check),
+            s.spell_language,
+            yesNo(s.limit_tracking),
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
@@ -294,7 +351,7 @@ pub const Page = struct {
 
     /// `changed`: `s` was changed, to be saved and applied; `zoom` gives
     /// the level pages opened at before.
-    pub const Outcome = union(enum) { none, close, changed, zoom: f64, clear_data };
+    pub const Outcome = union(enum) { none, close, changed, zoom: f64, clear_data, clear_permissions };
 
     /// Draws `section` in `r` and handles the pass's event, changing `s`.
     /// While `locked`, as in a private window, nothing can be changed.
@@ -328,7 +385,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Bookmarks bar", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Bookmarks bar", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data", "Permissions", "Spelling" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @max(120, @min(r.w - 48 - lw, 520));
@@ -364,6 +421,9 @@ pub const Page = struct {
                     } else p.note = null;
                 }
                 p.folder_focused = focused;
+                y += bh + 8;
+                const al = "Ask where to save each file";
+                if (u.checkBox(Id.of("settings-ask-download", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(al), .h = bh }, al, &s.ask_download)) out = .changed;
                 y += bh + 14;
                 u.text(f, x, y + ty, pal.black, "Page zoom");
                 const zw = u.popUpWidth(&zoom_names, 80);
@@ -379,6 +439,10 @@ pub const Page = struct {
                     out = .changed;
                 }
                 y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Spelling");
+                const sl = "Check spelling as I type";
+                if (u.checkBox(Id.of("settings-spell", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(sl), .h = bh }, sl, &s.spell_check)) out = .changed;
+                y += bh + 14;
             },
             .search => {
                 u.text(f, x, y + ty, pal.black, "Search engine");
@@ -388,7 +452,7 @@ pub const Page = struct {
                 if (engines[s.engine].suggest != null) {
                     u.text(f, x, y + ty, pal.black, "Suggestions");
                     const sl = "Show what the search engine suggests";
-                    if (u.checkBox(Id.of("settings-suggest", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(sl), .h = bh }, sl, &s.suggest)) out = .changed;
+                    if (u.checkBox(Id.of("settings-suggest", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(sl), .h = bh }, sl, if (engines[s.engine].opt_in) &s.suggest_others else &s.suggest)) out = .changed;
                     y += bh + 14;
                 }
                 if (s.usesKagi()) {
@@ -425,6 +489,9 @@ pub const Page = struct {
                 const tl = "Tell websites not to track me or sell my data";
                 if (u.checkBox(Id.of("settings-privacy-signals", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(tl), .h = bh }, tl, &s.privacy_signals)) out = .changed;
                 y += bh + 8;
+                const cl = "Keep sites from following me with cookies";
+                if (u.checkBox(Id.of("settings-limit-tracking", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(cl), .h = bh }, cl, &s.limit_tracking)) out = .changed;
+                y += bh + 8;
                 const bl = "Block ads and trackers";
                 if (u.checkBox(Id.of("settings-block-ads", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(bl), .h = bh }, bl, &s.block_ads)) out = .changed;
                 y += bh + 14;
@@ -432,6 +499,10 @@ pub const Page = struct {
                 u.text(f, x, y + ty, pal.black, "Website data");
                 const clear = "Clear Cookies and Website Data Now";
                 if (u.button(Id.of("settings-clear-data", 0), .{ .x = x + lw, .y = y, .w = u.buttonWidth(clear, 120), .h = bh }, clear, .{ .enabled = !locked })) out = .clear_data;
+                y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Permissions");
+                const ask = "Have Sites Ask Again";
+                if (u.button(Id.of("settings-clear-permissions", 0), .{ .x = x + lw, .y = y, .w = u.buttonWidth(ask, 120), .h = bh }, ask, .{ .enabled = !locked })) out = .clear_permissions;
                 y += bh + 14;
             },
         }
@@ -457,7 +528,11 @@ test "settings are read back, unknown keys and engines ignored" {
     try std.testing.expect(!s.restore and !s.update_addons and s.privacy_signals and !s.block_ads);
     try std.testing.expectEqualStrings("/tmp/dl", s.download_dir);
     try std.testing.expectEqualStrings("https://www.bing.com/search?q=", s.searchPrefix());
-    try std.testing.expect(s.suggestPrefix() == null and !s.usesKagi());
+    // Kagi's suggestions being on does not send another engine what is
+    // typed.
+    try std.testing.expect(s.suggest and s.suggestPrefix() == null and !s.usesKagi());
+    s.parse("suggest-as-typed=yes\n");
+    try std.testing.expectEqualStrings("https://api.bing.com/osjson.aspx?query=", s.suggestPrefix().?);
     s.parse("search=Kagi\nkagi-token=abc\n");
     try std.testing.expect(s.usesKagi());
     try std.testing.expectEqualStrings("abc", s.kagi_token);
@@ -469,12 +544,12 @@ test "settings are read back, unknown keys and engines ignored" {
 test "settings read again change only when a setting differs" {
     var s: Settings = .{ .gpa = std.testing.allocator };
     defer s.deinit();
-    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\nbookmarks-bar=never\n";
+    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\nbookmarks-bar=never\nsuggest-as-typed=yes\nask-download=yes\nspell-check=no\nspell-language=en_CA\nlimit-tracking=no\n";
     try std.testing.expect(s.replace(saved));
     // The same, read back after a save, changes nothing.
     try std.testing.expect(!s.replace(saved));
     // Any one setting another browser changed is taken.
-    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes", "bookmarks-bar=start-page" }) |line| {
+    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes", "bookmarks-bar=start-page", "suggest-as-typed=no", "ask-download=no", "spell-check=yes", "spell-language=fr", "limit-tracking=yes" }) |line| {
         try std.testing.expect(s.replace(saved ++ line ++ "\n"));
         try std.testing.expect(s.replace(saved));
     }

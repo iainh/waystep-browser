@@ -12,5 +12,6 @@
 #include <xf86drm.h>
 #include <gst/gst.h>
 #include "linux-dmabuf-v1-client-protocol.h"
+#include "xdg-foreign-unstable-v2-client-protocol.h"
 #include <wpe/webkit.h>
 #include "wpe_platform.h"

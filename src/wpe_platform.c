@@ -51,12 +51,19 @@ static gboolean toplevel_resize(WPEToplevel *toplevel, int width, int height)
     return h->toplevel_resize(h->ctx, toplevel, width, height);
 }
 
+static gboolean toplevel_set_fullscreen(WPEToplevel *toplevel, gboolean on)
+{
+    const WaystepWPEHooks *h = hooks_of(wpe_toplevel_get_display(toplevel));
+    return h->toplevel_set_fullscreen(h->ctx, toplevel, on);
+}
+
 static void waystep_wpe_toplevel_class_init(WaystepWPEToplevelClass *klass)
 {
     WPEToplevelClass *toplevel_class = WPE_TOPLEVEL_CLASS(klass);
     toplevel_class->set_title = toplevel_set_title;
     toplevel_class->get_screen = toplevel_get_screen;
     toplevel_class->resize = toplevel_resize;
+    toplevel_class->set_fullscreen = toplevel_set_fullscreen;
 }
 
 static void waystep_wpe_toplevel_init(WaystepWPEToplevel *toplevel)
