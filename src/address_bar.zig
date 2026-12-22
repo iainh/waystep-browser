@@ -413,6 +413,8 @@ pub const List = struct {
         for (l.rows[0..l.n], 0..) |r, i| {
             const row: Rect = .{ .x = l.rect.x + 1, .y = l.rect.y + 1 + @as(i32, @intCast(i)) * l.row_h, .w = l.rect.w - 2, .h = l.row_h };
             if (l.highlighted == i) cv.fill(row, pal.menu_highlight);
+            // Mid gray is lost on the chosen row's band.
+            const dim = if (l.highlighted == i) pal.mark else pal.dark_gray;
             const ty = row.y + @divTrunc(row.h - @as(i32, @intCast(f.height)), 2);
             const pad = @divTrunc(row.h - icon, 2);
             const image = switch (r.kind) {
@@ -439,15 +441,15 @@ pub const List = struct {
             x += boldMatches(u, f, bold, x, ty, tw, title, words, pal.black, &buf);
             var sbuf: [256]u8 = undefined;
             const second: []const u8, const col = switch (r.kind) {
-                .visit => .{ "Visit", pal.dark_gray },
-                .search => .{ std.fmt.bufPrint(&sbuf, "Search with {s}", .{engine}) catch "Search", pal.dark_gray },
-                .suggestion => .{ "", pal.dark_gray },
+                .visit => .{ "Visit", dim },
+                .search => .{ std.fmt.bufPrint(&sbuf, "Search with {s}", .{engine}) catch "Search", dim },
+                .suggestion => .{ "", dim },
                 .tab => .{ "Switch to Tab", pal.focus },
-                .history, .bookmark => .{ if (r.title.len > 0) trimmed(r.uri) else "", pal.dark_gray },
+                .history, .bookmark => .{ if (r.title.len > 0) trimmed(r.uri) else "", dim },
             };
             if (second.len == 0) continue;
             const dash = " \u{2014} ";
-            u.text(f, x, ty, pal.dark_gray, dash);
+            u.text(f, x, ty, dim, dash);
             x += ui.textWidth(f, dash);
             _ = boldMatches(u, f, bold, x, ty, right - x, second, if (r.kind == .history or r.kind == .bookmark) words else "", col, &buf);
         }
