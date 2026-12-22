@@ -945,7 +945,8 @@ test cursorNamed {
     try std.testing.expectEqual(ui.Context.Cursor.text, cursorNamed("text"));
     try std.testing.expectEqual(ui.Context.Cursor.col_resize, cursorNamed("col-resize"));
     try std.testing.expectEqual(ui.Context.Cursor.nwse_resize, cursorNamed("nwse-resize"));
-    try std.testing.expectEqual(ui.Context.Cursor.default, cursorNamed("none"));
+    try std.testing.expectEqual(ui.Context.Cursor.none, cursorNamed("none"));
+    try std.testing.expectEqual(ui.Context.Cursor.default, cursorNamed("url(x.png)"));
 }
 
 test button {
