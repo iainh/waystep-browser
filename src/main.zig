@@ -2517,7 +2517,8 @@ pub const App = struct {
         var buf: [256]u8 = undefined;
         const s = ui.fit(f, link, @max(40, @divTrunc(pr.w * 2, 3) - 12), &buf);
         const h: i32 = @as(i32, @intCast(f.height)) + 6;
-        const r: Rect = .{ .x = pr.x, .y = pr.y + pr.h - h, .w = ui.textWidth(f, s) + 12, .h = h };
+        // Over the page's outline at the left and the foot, not beside it.
+        const r: Rect = .{ .x = pr.x - 1, .y = pr.y + pr.h - h + 1, .w = ui.textWidth(f, s) + 12, .h = h };
         u.surface = p.surface();
         defer u.surface = null;
         const cv = p.canvas();
