@@ -18,6 +18,8 @@ pub const Favicons = struct {
     /// Each page's icon by address; null while asked for, or when it has
     /// none.
     map: std.StringHashMapUnmanaged(?*raster.Image) = .empty,
+    /// Icons another took the place of, which an open menu may still draw.
+    replaced: std.ArrayList(*raster.Image) = .empty,
     /// Called when an icon arrives, to draw it.
     changed: *const fn (ctx: *anyopaque) void,
     ctx: *anyopaque,
@@ -45,7 +47,7 @@ pub const Favicons = struct {
             return;
         };
         if (gop.found_existing) {
-            if (gop.value_ptr.*) |old| old.release();
+            if (gop.value_ptr.*) |old| f.replaced.append(gpa, old) catch {};
         } else {
             gop.key_ptr.* = gpa.dupeSentinel(u8, uri, 0) catch {
                 f.map.removeByPtr(gop.key_ptr);
@@ -55,6 +57,12 @@ pub const Favicons = struct {
         }
         gop.value_ptr.* = img;
         f.changed(f.ctx);
+    }
+
+    /// Lets the icons replaced go, once no menu shows them.
+    pub fn sweep(f: *Favicons) void {
+        for (f.replaced.items) |img| img.release();
+        f.replaced.clearRetainingCapacity();
     }
 
     const Request = struct { f: *Favicons, uri: [:0]const u8 };

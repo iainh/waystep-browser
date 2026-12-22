@@ -1521,11 +1521,12 @@ pub const App = struct {
         return items.items;
     }
 
-    /// Entry `i`'s menu entry, its name fit to a menu of a sensible width.
+    /// Entry `i`'s menu entry, with its icon, or a plain page's until it
+    /// has one, and its name fit to a menu of a sensible width.
     fn bookmarkItem(app: *App, a: std.mem.Allocator, i: usize, base: usize) !menu.Item {
         const b = app.bookmarks.items.items[i];
         const buf = try a.create([256]u8);
-        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i };
+        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i, .icon = app.barIcon(b) orelse app.icons.get(.@"text-html", true) };
     }
 
     /// The app menu, below its button, with entry `highlighted` lit: what
@@ -2444,6 +2445,7 @@ pub const App = struct {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.paint_to = p;
         app.dialog_rect = null;
+        if (!app.menus.isOpen()) app.favicons.sweep();
         defer app.paint_to = null;
         app.ui.begin(.none, p.surface());
         app.pass() catch |e| std.log.err("drawing the window: {t}", .{e});
@@ -4182,6 +4184,10 @@ pub fn main(init: std.process.Init) !void {
         .px = 2 * @as(u32, @intCast(@max(16, app.ui.theme.metrics.button_height - 8))),
         .changed = App.onFaviconsChanged,
         .ctx = app,
+    };
+    // Asked for now, as a folder's menu shows only those already here.
+    for (app.bookmarks.items.items) |b| if (!b.folder) {
+        _ = app.favicons.get(b.uri);
     };
     app.signInToKagi();
     if (!private) app.suggester = kagi.Suggester.create(app, App.onSuggestions) catch null;
