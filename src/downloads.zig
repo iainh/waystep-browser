@@ -261,7 +261,7 @@ pub const Downloads = struct {
                     // How far it has come, along the entry's foot.
                     const p = c.webkit_download_get_estimated_progress(d.dl);
                     const pw: i32 = @intFromFloat(@as(f64, @floatFromInt(er.w - 2)) * std.math.clamp(p, 0, 1));
-                    cv.fill(.{ .x = er.x + 1, .y = er.y + er.h - 4, .w = pw, .h = 3 }, pal.menu_highlight);
+                    cv.fill(.{ .x = er.x + 1, .y = er.y + er.h - 4, .w = pw, .h = 3 }, pal.focus);
                 }
             }
             x += er.w + 4;
@@ -345,7 +345,7 @@ pub const Downloads = struct {
             if (running and u.painting()) if (rec.download) |d| {
                 const p = c.webkit_download_get_estimated_progress(d.dl);
                 const pw: i32 = @intFromFloat(@as(f64, @floatFromInt(tw)) * std.math.clamp(p, 0, 1));
-                u.fill(.{ .x = row.x + 12, .y = row.y + row.h - 6, .w = pw, .h = 3 }, pal.menu_highlight);
+                u.fill(.{ .x = row.x + 12, .y = row.y + row.h - 6, .w = pw, .h = 3 }, pal.focus);
             };
         }
         u.endScroll(sv);
