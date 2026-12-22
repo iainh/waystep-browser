@@ -125,7 +125,7 @@ Bookmarks Toolbar, a right click on the toolbar or the bar, or
 Settings choose), outlined while the pointer is over it; a
 click opens one, a middle click opens it in a new tab, and » lists
 those that do not fit. Each, in folders and menus too, shows its
-page's icon once the browser has seen it. Drag one along the bar to move it; a line
+page's icon once the browser has seen it, and a plain page's until then. Drag one along the bar to move it; a line
 shows where it will go. A right click on one offers to open it, open
 it in a new tab, edit its name and address, move it left or right, or
 delete it; the Bookmarks menu's Edit This Bookmark edits the page's

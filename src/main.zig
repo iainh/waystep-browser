@@ -1521,12 +1521,12 @@ pub const App = struct {
         return items.items;
     }
 
-    /// Entry `i`'s menu entry, with its icon, or a plain page's until it
-    /// has one, and its name fit to a menu of a sensible width.
+    /// Entry `i`'s menu entry, with its icon and its name fit to a menu of
+    /// a sensible width.
     fn bookmarkItem(app: *App, a: std.mem.Allocator, i: usize, base: usize) !menu.Item {
         const b = app.bookmarks.items.items[i];
         const buf = try a.create([256]u8);
-        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i, .icon = app.barIcon(b) orelse app.icons.get(.@"text-html", true) };
+        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i, .icon = app.barIcon(b) };
     }
 
     /// The app menu, below its button, with entry `highlighted` lit: what
@@ -1733,10 +1733,10 @@ pub const App = struct {
         return if (b.title.len > 0) b.title else b.uri;
     }
 
-    /// The icon the bookmarks bar shows for entry `b`: a folder's, or its
-    /// page's once the browser has seen it.
+    /// The icon the bookmarks bar and menus show for entry `b`: a folder's,
+    /// or its page's, or a plain page's until the browser has seen it.
     fn barIcon(app: *App, b: Bookmark) ?*toolkit.raster.Image {
-        return if (b.folder) app.icons.get(.folder, true) else app.favicons.get(b.uri);
+        return if (b.folder) app.icons.get(.folder, true) else app.favicons.get(b.uri) orelse app.icons.get(.@"text-html", true);
     }
 
     /// A menu, below `under`, of the bookmarks and folders on the bar
