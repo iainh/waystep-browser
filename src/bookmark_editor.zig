@@ -118,7 +118,7 @@ pub const Editor = struct {
         const m = u.theme.metrics;
         const w: i32 = @max(160, @min(page.w - 24, @divTrunc(480 * m.row_height, 20)));
         const h = 16 + m.line_height + 12 + e.rows() * (m.field_height + 8) + m.line_height + 8 + m.button_height + 16;
-        return .{ .x = page.x + @divTrunc(page.w - w, 2), .y = page.y + @max(12, @divTrunc(page.h - h, 3)), .w = w, .h = h };
+        return ui.Context.dialogRect(page, w, h);
     }
 
     /// Draws and handles the dialog at `r`, taking the pass's event;
@@ -127,12 +127,6 @@ pub const Editor = struct {
         const m = u.theme.metrics;
         const pal = &u.theme.palette;
         const f = u.theme.fonts.normal;
-        u.cursor = .default;
-        if (u.painting()) {
-            u.fill(r, pal.gray);
-            u.canvas().outline(r, pal.black);
-            u.relief(r.inset(1), .raised);
-        }
         if (u.focus != name_id and u.focus != address_id) u.focus = name_id;
         if (e.folder and u.focus == address_id) u.focus = name_id;
         // Tab goes between the fields, before they see it.
@@ -141,10 +135,8 @@ pub const Editor = struct {
             u.event = .none;
             u.changed = true;
         }
-        var y = r.y + 16;
         const title = if (!e.folder) "Edit Bookmark" else if (e.index == null) "New Folder" else "Edit Folder";
-        u.text(u.theme.fonts.bold, r.x + 16, y, pal.black, title);
-        y += m.line_height + 12;
+        var y = u.dialogFrame(r, title) + 12;
         const lw = labelWidth(u);
         const fr_x = r.x + 16 + lw;
         const fr_w = r.w - 32 - lw;
@@ -166,21 +158,10 @@ pub const Editor = struct {
             y += m.field_height + 8;
         }
         if (e.problem) |p| u.text(f, fr_x, y, pal.black, p);
-        const bh = m.button_height;
-        const by = r.y + r.h - 16 - bh;
-        var right = r.x + r.w - 16;
-        const sw = u.buttonWidth("Save", 84);
-        if (u.button(Id.of("bookmark-save", 0), .{ .x = right - sw, .y = by, .w = sw, .h = bh }, "Save", .{})) out = .save;
-        right -= sw + 8;
-        const cw = u.buttonWidth("Cancel", 84);
-        if (u.button(Id.of("bookmark-cancel", 0), .{ .x = right - cw, .y = by, .w = cw, .h = bh }, "Cancel", .{})) out = .cancel;
-        if (u.event == .key) switch (u.event.key.key) {
-            .escape => out = .cancel,
-            .enter => out = .save,
-            else => {},
+        return switch (u.dialogButtons(.of("bookmark", 0), r, "Save", "Cancel")) {
+            .none => out,
+            .ok => .save,
+            .cancel => .cancel,
         };
-        // Nothing under the dialog sees its input.
-        if (u.event != .motion) u.event = .none;
-        return out;
     }
 };

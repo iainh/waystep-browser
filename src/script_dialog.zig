@@ -79,22 +79,13 @@ pub const ScriptDialog = struct {
         const fixed = 16 + m.line_height + 8 + 12 + field_h + m.button_height + 16;
         const text_h = @min(u.wrapHeight(null, w - 24, s.message()), @max(m.line_height, page.h - 24 - fixed));
         const h = fixed + text_h;
-        return .{ .x = page.x + @divTrunc(page.w - w, 2), .y = page.y + @max(12, @divTrunc(page.h - h, 3)), .w = w, .h = h };
+        return ui.Context.dialogRect(page, w, h);
     }
 
     /// Draws and handles the dialog at `r`, taking the pass's event.
     pub fn pass(s: *ScriptDialog, u: *ui.Context, r: Rect) !Outcome {
         const m = u.theme.metrics;
-        const pal = &u.theme.palette;
-        u.cursor = .default;
-        if (u.painting()) {
-            u.fill(r, pal.gray);
-            u.canvas().outline(r, pal.black);
-            u.relief(r.inset(1), .raised);
-        }
-        var y = r.y + 16;
-        u.text(u.theme.fonts.bold, r.x + 16, y, pal.black, s.title);
-        y += m.line_height + 8;
+        var y = u.dialogFrame(r, s.title) + 8;
         const bh = m.button_height;
         const prompt = s.kind == c.WEBKIT_SCRIPT_DIALOG_PROMPT;
         const field_h = if (prompt) m.field_height + 12 else 0;
@@ -106,28 +97,16 @@ pub const ScriptDialog = struct {
             if (u.focus == null) u.focus = field_id;
             if (try u.textField(field_id, &s.field, .{ .x = r.x + 16, .y = y, .w = r.w - 32, .h = m.field_height }, .{}) == .submitted) out = .ok;
         }
-        const labels: [2][]const u8 = switch (s.kind) {
-            c.WEBKIT_SCRIPT_DIALOG_ALERT => .{ "", "OK" },
-            c.WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM => .{ "Stay on Page", "Leave Page" },
-            else => .{ "Cancel", "OK" },
+        const labels: struct { []const u8, ?[]const u8 } = switch (s.kind) {
+            c.WEBKIT_SCRIPT_DIALOG_ALERT => .{ "OK", null },
+            c.WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM => .{ "Leave Page", "Stay on Page" },
+            else => .{ "OK", "Cancel" },
         };
-        const by = r.y + r.h - 16 - bh;
-        var right = r.x + r.w - 16;
-        const ok_w = u.buttonWidth(labels[1], 84);
-        if (u.button(Id.of("script-dialog-ok", 0), .{ .x = right - ok_w, .y = by, .w = ok_w, .h = bh }, labels[1], .{})) out = .ok;
-        right -= ok_w + 8;
-        if (labels[0].len > 0) {
-            const cw = u.buttonWidth(labels[0], 84);
-            if (u.button(Id.of("script-dialog-cancel", 0), .{ .x = right - cw, .y = by, .w = cw, .h = bh }, labels[0], .{})) out = .cancel;
-        }
-        if (u.event == .key) switch (u.event.key.key) {
-            .escape => out = if (s.kind == c.WEBKIT_SCRIPT_DIALOG_ALERT) .ok else .cancel,
-            .enter => out = .ok,
-            else => {},
+        return switch (u.dialogButtons(.of("script-dialog", 0), r, labels[0], labels[1])) {
+            .none => out,
+            .ok => .ok,
+            .cancel => .cancel,
         };
-        // Nothing under the dialog sees its input.
-        if (u.event != .motion) u.event = .none;
-        return out;
     }
 };
 
