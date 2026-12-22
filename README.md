@@ -199,7 +199,9 @@ and pages see `navigator.doNotTrack` and
 `navigator.globalPrivacyControl` set, from their next load), and its
 Clear Cookies and Website Data Now signs you out
 of sites at once, emptying their cookies, caches and storage; the
-history and bookmarks stay. Escape or Ctrl+W closes the window. While
+history and bookmarks stay. Otherwise sites keep you signed in from
+one start to the next, their cookies kept in
+`$XDG_DATA_HOME/waystep-browser/cookies.sqlite`. Escape or Ctrl+W closes the window. While
 there is a home page, a Home button after Reload goes to it. Private
 windows use the same settings, and their Settings window shows them
 but changes none. They are kept in

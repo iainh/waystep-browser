@@ -3075,6 +3075,12 @@ pub fn main(init: std.process.Init) !void {
     makePageSheet(&app.ui.theme.palette) catch std.log.warn("pages keep WebKit's look: out of memory", .{});
     app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
     connect(app.net, "download-started", &App.onDownloadStarted, app);
+    // WebKit keeps cookies in memory unless given a file, which would
+    // sign the user out of every site at each start.
+    if (!private) if (dataPath(init.environ_map, "cookies.sqlite")) |p| {
+        defer gpa.free(p);
+        c.webkit_cookie_manager_set_persistent_storage(c.webkit_network_session_get_cookie_manager(app.net), p.ptr, c.WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    };
     // Pages' icons are kept, so the tabs and bookmarks can show them; in
     // a private window, only in memory.
     const dm = c.webkit_network_session_get_website_data_manager(app.net);
