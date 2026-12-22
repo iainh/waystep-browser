@@ -1075,7 +1075,8 @@ pub const App = struct {
         const lock: ?icons.Name = if (unloaded) null else if (std.mem.startsWith(u8, page_uri, "https://"))
             (if (app.tab().trusted()) .@"channel-secure-symbolic" else .@"channel-insecure-symbolic")
         else if (std.mem.startsWith(u8, page_uri, "http://")) .@"channel-insecure-symbolic" else null;
-        const lock_w: i32 = if (lock != null) bh - 8 else 0;
+        const lock_room = bh - 8;
+        const lock_w: i32 = if (lock != null) lock_room else 0;
         // A press in the field, which has taken the keyboard from it
         // already: whether the field had it is asked of the pass before.
         // As in GTK, a click puts the cursor where it lands, and only
@@ -1172,7 +1173,7 @@ pub const App = struct {
             const w: i32 = @intFromFloat(@as(f64, @floatFromInt(field.w - 4)) * std.math.clamp(p, 0.05, 1));
             u.fill(.{ .x = field.x + 2, .y = field.y + field.h - 4, .w = w, .h = 2 }, pal.focus);
         }
-        app.completion.place(field, app.bar_h);
+        app.completion.place(field, app.bar_h, lock_room, lock_room - (ui.look.Corners.radius + 1) + app.address.offsetWidth() + 1);
         // A right click on the toolbar, but in the address field, which
         // has its own menu: when the bookmarks toolbar shows.
         if (u.event == .press and u.event.press.button == c.BTN_RIGHT and

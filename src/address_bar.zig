@@ -308,6 +308,10 @@ pub const List = struct {
     /// Where it is, laid out.
     rect: Rect = .{},
     row_h: i32 = 0,
+    /// The width of the field's padlock and where its text starts after
+    /// it, from the list's left, which the rows' icons and text follow.
+    lock_w: i32 = 0,
+    text_x: i32 = 0,
     /// Holds the rows' text, from one update to the next.
     arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator),
 
@@ -368,9 +372,12 @@ pub const List = struct {
         } else if (down) l.highlighted = 0;
     }
 
-    /// The list `row_h` a row, under `field` and as wide.
-    pub fn place(l: *List, field: Rect, row_h: i32) void {
+    /// The list `row_h` a row, under `field` and as wide, lined up with
+    /// its padlock, `lock_w` wide, and its text, `text_x` in.
+    pub fn place(l: *List, field: Rect, row_h: i32, lock_w: i32, text_x: i32) void {
         l.row_h = row_h;
+        l.lock_w = lock_w;
+        l.text_x = text_x;
         l.rect = .{ .x = field.x, .y = field.y + field.h, .w = field.w, .h = @as(i32, @intCast(l.n)) * row_h + 2 };
     }
 
@@ -412,9 +419,9 @@ pub const List = struct {
                 .search, .suggestion => img.search,
                 else => img.favicon(img.ctx, r.uri) orelse img.page,
             };
-            const ix = row.x + pad + 2;
+            const ix = l.rect.x + @divTrunc(l.lock_w - icon, 2) + 2;
             if (image) |im| u.image(im, .{ .x = ix, .y = row.y + pad, .w = icon, .h = icon });
-            var x = ix + icon + pad + 2;
+            var x = l.rect.x + l.text_x;
             var right = row.x + row.w - pad;
             if (r.kind == .bookmark) if (img.star) |s| {
                 right -= icon;
