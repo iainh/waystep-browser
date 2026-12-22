@@ -42,6 +42,8 @@ pub const Platform = struct {
     /// at.
     rect: ui.Rect = .{},
     scale: f64 = 0,
+    /// What pages last put on the clipboard, while it is still there.
+    copied: ?*const anyopaque = null,
     /// The windows WebKit opened, such as the Web Inspector's.
     windows: std.ArrayList(*Window) = .empty,
 
@@ -62,6 +64,8 @@ pub const Platform = struct {
                 .render_buffer = renderBuffer,
                 .set_cursor = setCursor,
                 .view_toplevel_changed = viewToplevelChanged,
+                .clipboard_read = clipboardRead,
+                .clipboard_set = clipboardSet,
             },
         };
         self.screen = c.waystep_wpe_screen_new(1) orelse return error.NoScreen;
@@ -76,6 +80,8 @@ pub const Platform = struct {
             if (err) |e| c.g_error_free(e);
             return error.ConnectFailed;
         }
+        disp.selection_changed = .{ .ctx = self, .f = selectionChanged };
+        selectionChanged(self);
     }
 
     /// Puts pages at `r` of the window, laid out, at the window's scale,
@@ -484,6 +490,59 @@ pub const Platform = struct {
         const v = view orelse return;
         if (pageOf(v) != null or c.wpe_view_get_toplevel(v) == null) return;
         Window.open(of(ctx), v) catch |err| std.log.err("opening a window for WebKit: {t}", .{err});
+    }
+
+    // ---- the clipboard ----
+
+    /// How long another program may take to send what a page pastes.
+    const paste_ms = 1000;
+
+    fn clipboardRead(ctx: ?*anyopaque, format: [*c]const u8) callconv(.c) ?*c.GBytes {
+        const data = of(ctx).disp.readSelectionNow(std.mem.span(format), paste_ms) orelse return null;
+        defer gpa.free(data);
+        return c.g_bytes_new(data.ptr, data.len);
+    }
+
+    /// A page copied: the desktop's clipboard takes it in every format it
+    /// comes in.
+    fn clipboardSet(ctx: ?*anyopaque, formats: ?*c.GPtrArray, content: ?*c.WPEClipboardContent) callconv(.c) void {
+        const self = of(ctx);
+        const list = formats orelse return;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var items: std.ArrayList(client.PayloadItem) = .empty;
+        for (0..list.*.len) |i| {
+            const mime: [*:0]const u8 = @ptrCast(list.*.pdata[i]);
+            const stream = c.g_memory_output_stream_new_resizable() orelse return;
+            defer c.g_object_unref(stream);
+            if (c.wpe_clipboard_content_serialize(content, mime, stream) == 0) continue;
+            _ = c.g_output_stream_close(stream, null, null);
+            const m: *c.GMemoryOutputStream = @ptrCast(stream);
+            const n = c.g_memory_output_stream_get_data_size(m);
+            const data = if (c.g_memory_output_stream_get_data(m)) |d| @as([*]const u8, @ptrCast(d))[0..n] else "";
+            items.append(a, .{ .mime = std.mem.span(mime), .data = a.dupe(u8, data) catch return }) catch return;
+        }
+        if (items.items.len == 0) return;
+        self.disp.setSelection(.{ .items = items.items });
+        self.copied = self.disp.selection_source;
+    }
+
+    /// The desktop's clipboard changed: unless a page's own copy did it,
+    /// pages read it from there.
+    fn selectionChanged(ctx: *anyopaque) void {
+        const self = of(ctx);
+        const source: ?*const anyopaque = self.disp.selection_source;
+        if (source != null and source == self.copied) return;
+        self.copied = null;
+        const types = self.disp.selectionTypes();
+        var names: std.ArrayList([*c]const u8) = .empty;
+        defer {
+            for (names.items) |n| c.g_free(@ptrCast(@constCast(n)));
+            names.deinit(gpa);
+        }
+        for (types) |t| names.append(gpa, c.g_strndup(t.ptr, t.len)) catch return;
+        c.waystep_wpe_clipboard_foreign(c.waystep_wpe_display_clipboard(self.display), @ptrCast(names.items.ptr), names.items.len);
     }
 
     fn getScreen(ctx: ?*anyopaque) callconv(.c) ?*c.WPEScreen {

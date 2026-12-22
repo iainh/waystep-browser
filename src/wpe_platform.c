@@ -12,6 +12,7 @@ G_DECLARE_FINAL_TYPE(WaystepWPEDisplay, waystep_wpe_display, WAYSTEP, WPE_DISPLA
 struct _WaystepWPEDisplay {
     WPEDisplay parent;
     const WaystepWPEHooks *hooks;
+    WPEClipboard *clipboard;
 };
 
 G_DEFINE_FINAL_TYPE(WaystepWPEDisplay, waystep_wpe_display, WPE_TYPE_DISPLAY)
@@ -153,7 +154,63 @@ WPEScreen *waystep_wpe_screen_new(guint32 id)
     return WPE_SCREEN(g_object_new(WAYSTEP_TYPE_WPE_SCREEN, "id", id, NULL));
 }
 
+/* ---- clipboard ---- */
+
+#define WAYSTEP_TYPE_WPE_CLIPBOARD (waystep_wpe_clipboard_get_type())
+G_DECLARE_FINAL_TYPE(WaystepWPEClipboard, waystep_wpe_clipboard, WAYSTEP, WPE_CLIPBOARD, WPEClipboard)
+
+struct _WaystepWPEClipboard {
+    WPEClipboard parent;
+};
+
+G_DEFINE_FINAL_TYPE(WaystepWPEClipboard, waystep_wpe_clipboard, WPE_TYPE_CLIPBOARD)
+
+static GBytes *clipboard_read(WPEClipboard *clipboard, const char *format)
+{
+    const WaystepWPEHooks *h = hooks_of(wpe_clipboard_get_display(clipboard));
+    return h->clipboard_read(h->ctx, format);
+}
+
+static void clipboard_changed(WPEClipboard *clipboard, GPtrArray *formats, gboolean is_local, WPEClipboardContent *content)
+{
+    WPE_CLIPBOARD_CLASS(waystep_wpe_clipboard_parent_class)->changed(clipboard, formats, is_local, content);
+    if (!is_local)
+        return;
+    const WaystepWPEHooks *h = hooks_of(wpe_clipboard_get_display(clipboard));
+    h->clipboard_set(h->ctx, formats, content);
+}
+
+static void waystep_wpe_clipboard_class_init(WaystepWPEClipboardClass *klass)
+{
+    WPEClipboardClass *clipboard_class = WPE_CLIPBOARD_CLASS(klass);
+    clipboard_class->read = clipboard_read;
+    clipboard_class->changed = clipboard_changed;
+}
+
+static void waystep_wpe_clipboard_init(WaystepWPEClipboard *clipboard)
+{
+    (void)clipboard;
+}
+
+void waystep_wpe_clipboard_foreign(WPEClipboard *clipboard, const char *const *formats, gsize n)
+{
+    /* WebKit compares formats by their interned pointers. */
+    GPtrArray *list = g_ptr_array_new_null_terminated(n + 1, NULL, TRUE);
+    for (gsize i = 0; i < n; i++)
+        g_ptr_array_add(list, (gpointer)g_intern_string(formats[i]));
+    WPE_CLIPBOARD_GET_CLASS(clipboard)->changed(clipboard, list, FALSE, NULL);
+    g_ptr_array_unref(list);
+}
+
 /* ---- the display's methods ---- */
+
+WPEClipboard *waystep_wpe_display_clipboard(WPEDisplay *display)
+{
+    WaystepWPEDisplay *self = WAYSTEP_WPE_DISPLAY(display);
+    if (!self->clipboard)
+        self->clipboard = g_object_new(WAYSTEP_TYPE_WPE_CLIPBOARD, "display", display, NULL);
+    return self->clipboard;
+}
 
 static gboolean display_connect(WPEDisplay *display, GError **error)
 {
@@ -216,6 +273,7 @@ static void waystep_wpe_display_class_init(WaystepWPEDisplayClass *klass)
     display_class->get_n_screens = display_get_n_screens;
     display_class->get_screen = display_get_screen;
     display_class->get_drm_device = display_get_drm_device;
+    display_class->get_clipboard = waystep_wpe_display_clipboard;
 }
 
 static void waystep_wpe_display_init(WaystepWPEDisplay *display)

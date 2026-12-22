@@ -27,6 +27,11 @@ typedef struct {
     void (*set_cursor)(void *ctx, WPEView *view, const char *name);
     /* A view joined a toplevel or left one. */
     void (*view_toplevel_changed)(void *ctx, WPEView *view);
+    /* The desktop's clipboard as `format`, or NULL (transfer full). */
+    GBytes *(*clipboard_read)(void *ctx, const char *format);
+    /* A page put `content` on the clipboard, readable as `formats`; NULL
+     * empties it. */
+    void (*clipboard_set)(void *ctx, GPtrArray *formats, WPEClipboardContent *content);
 } WaystepWPEHooks;
 
 /* A display calling `hooks`, which must outlive it. */
@@ -34,3 +39,10 @@ WPEDisplay *waystep_wpe_display_new(const WaystepWPEHooks *hooks);
 
 /* A screen whose size and scale the browser sets. */
 WPEScreen *waystep_wpe_screen_new(guint32 id);
+
+/* The clipboard `display` gives its pages: the desktop's. */
+WPEClipboard *waystep_wpe_display_clipboard(WPEDisplay *display);
+
+/* The desktop's clipboard holds another program's data now, or none, to
+ * be had as `formats` (NULL-terminated, `n` of them). */
+void waystep_wpe_clipboard_foreign(WPEClipboard *clipboard, const char *const *formats, gsize n);
