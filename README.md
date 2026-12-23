@@ -138,10 +138,13 @@ folder lists what it holds, a folder in it as a submenu, and in the
 Bookmarks menu each folder is a submenu. Drop a bookmark or folder on
 the middle of a folder to put it last in it, or choose its folder in
 its Edit dialog. Drag one out of a folder's list, or out of », onto
-the bar to put it there, or onto another folder. A folder's right
-click menu offers to open its bookmarks in tabs (as a middle click
-does), edit its name and folder, move it, or delete it, which leaves
-what it held where it was, a level up. Bookmarks and folders
+the bar to put it there, or onto another folder. Held over a folder
+for a moment, a drag opens its list, and its folders' lists as it
+passes over them: drop it on the middle of a folder there to put it
+last in it, or where a line shows, between two entries. A folder's
+right click menu offers to open its bookmarks in tabs (as a middle
+click does), edit its name and folder, move it, or delete it, which
+leaves what it held where it was, a level up. Bookmarks and folders
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A tab shows its page's icon, a line along its foot while it loads, and

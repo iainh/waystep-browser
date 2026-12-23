@@ -106,6 +106,11 @@ const app_menu_history = 5;
 const AppAction = enum(usize) { new_tab, new_window, private_window, fullscreen, downloads, addons, settings, zoom_in, zoom_out, zoom_reset, save, find, source, kagi_summarize, kagi_translate, quit, bar_always, bar_start_page, bar_never };
 /// The entries of a bookmark's or folder's menu on the bookmarks toolbar.
 const BookmarkAction = enum(usize) { open, open_tab, edit, left, right, new_folder, delete };
+
+/// A folder on the bookmarks bar a drag is held over, and its button.
+const Spring = struct { e: usize, under: Rect };
+/// How long a drag is held over a folder before it opens.
+const spring_ms = 500;
 /// The entries of a tab's menu, and of the strip's after them.
 const TabAction = enum(usize) { new_tab, reload, duplicate, pin, mute, close, close_others, close_right, reopen };
 /// How many pages the Back and Forward buttons' menus list.
@@ -432,6 +437,11 @@ pub const App = struct {
     /// The bookmark being dragged along the bookmarks toolbar, from it or
     /// from a menu it opened.
     bar_drag: ?usize = null,
+    /// The folder on the bar the drag is held over, which opens after
+    /// `spring_ms`, and the one whose menu it opened to drop in.
+    spring: ?Spring = null,
+    spring_timer: c_uint = 0,
+    drop_menu: ?usize = null,
     /// What the address field suggests, listed under it.
     completion: address_bar.List = .{},
     home: ?[]const u8,
@@ -1663,8 +1673,9 @@ pub const App = struct {
         // the marker is, or into the folder outlined, instead of opening.
         if (app.bar_drag == null and u.event == .motion) for (at[0..shown]) |e| {
             if (u.active == Id.of("bookmark", e) and @abs(u.pointer.x - u.press.x) > 4) {
-                app.bar_drag = e;
+                app.startBarDrag(e, app.win);
                 u.changed = true;
+                break;
             }
         };
         // The button of the folder a bookmark dragged goes into.
@@ -1687,6 +1698,15 @@ pub const App = struct {
                         slot = k;
                         break;
                     }
+                }
+                // Held over the middle of a folder's button, it opens to
+                // drop in, and stays open while over any of the button.
+                if (u.event == .motion) {
+                    var over: ?Spring = null;
+                    for (rects[0..shown], at[0..shown], 0..) |br, e, k| {
+                        if (br.contains(u.pointer) and (into == k or app.drop_menu == e)) over = .{ .e = e, .under = br };
+                    }
+                    app.springTo(over);
                 }
                 if (u.event == .release) {
                     u.event = .none;
@@ -1780,14 +1800,17 @@ pub const App = struct {
         return t;
     }
 
-    /// Starts dragging the entry `id` names out of menu `from`: the
-    /// compositor follows it, and the window's `onDnd` passes it on to
-    /// the bar.
     fn onBarMenuDrag(ctx: *anyopaque, id: usize, from: *client.Surface) void {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.releaseMenu(null);
         // Ids are each entry's index plus one (`bookmarkEntries`).
-        const i = id - 1;
+        app.startBarDrag(id - 1, from);
+    }
+
+    /// Starts dragging entry `i`, held on `from`, a bar's button or a
+    /// menu it opened: the compositor follows it, and the windows' drag
+    /// handlers (`onDnd`, and the menus opened to drop in) take it.
+    fn startBarDrag(app: *App, i: usize, from: *client.Surface) void {
         const b = app.bookmarks.items.items[i];
         app.bar_drag = i;
         app.ui.active = Id.of("bookmark", i);
@@ -1799,18 +1822,27 @@ pub const App = struct {
         app.win.redraw();
     }
 
-    /// A drag from a menu ended: dropped on the bar, or anywhere else,
+    /// The drag ended: dropped on the bar or a menu, or anywhere else,
     /// where it does nothing.
     fn onBarDragDone(ctx: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(ctx));
+        app.springTo(null);
         if (app.bar_drag == null) return;
         app.bar_drag = null;
+        app.dragLeft();
+    }
+
+    /// The drag ended off the window: nothing there is held or under the
+    /// pointer any more.
+    fn dragLeft(app: *App) void {
         app.ui.active = null;
+        app.ui.pointer = .{ .x = -1, .y = -1 };
+        app.ui.flat_hot = null;
         app.win.redraw();
     }
 
-    /// A drag over the window: only one from a menu of the bar's, which
-    /// moves along the bar and drops as a drag of its buttons does.
+    /// A drag over the window: only the bar's own, which moves along the
+    /// bar and drops as its buttons did when dragged by hand.
     fn onDnd(ctx: *anyopaque, ev: client.Dnd) client.DndReply {
         const app: *App = @ptrCast(@alignCast(ctx));
         if (app.bar_drag == null) return .none;
@@ -1818,9 +1850,72 @@ pub const App = struct {
             .enter => |p| input(app, .{ .motion = .{ .x = p.x, .y = p.y } }),
             .motion => |p| input(app, .{ .motion = .{ .x = p.x, .y = p.y } }),
             .drop => |d| input(app, .{ .release = .{ .x = d.x, .y = d.y, .button = c.BTN_LEFT } }),
-            .leave => {},
+            // Into a menu it opened, maybe: that stays open.
+            .leave => app.stopSpringTimer(),
         }
         return .move;
+    }
+
+    /// The drag is held over folder `to` on the bar, or none: its menu
+    /// opens to drop in once it has been held there `spring_ms`. Off
+    /// every folder, the menu it opened closes.
+    fn springTo(app: *App, to: ?Spring) void {
+        if (to) |s| {
+            if (app.drop_menu == s.e and app.menus.isOpen()) return app.stopSpringTimer();
+            if (app.spring) |p| if (p.e == s.e and app.spring_timer != 0) return;
+            app.stopSpringTimer();
+            app.spring = s;
+            app.spring_timer = c.g_timeout_add(spring_ms, &onSpringTimer, app);
+            return;
+        }
+        app.stopSpringTimer();
+        if (app.drop_menu != null) {
+            app.drop_menu = null;
+            app.menus.close();
+        }
+    }
+
+    fn stopSpringTimer(app: *App) void {
+        if (app.spring_timer != 0) _ = c.g_source_remove(app.spring_timer);
+        app.spring_timer = 0;
+    }
+
+    fn onSpringTimer(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const app: *App = @ptrCast(@alignCast(data));
+        app.spring_timer = 0;
+        const s = app.spring orelse return 0;
+        if (app.bar_drag == null) return 0;
+        app.menus.close();
+        const items = app.folderItems(app.menus.alloc(), s.e, 0) catch return 0;
+        app.menu_for = .bookmarks;
+        app.drop_menu = s.e;
+        app.menus.openForDrop(app.win, .{ .anchor = .{ s.under.x, s.under.y + s.under.h, s.under.w, 1 } }, items, 0, .{
+            .ctx = app,
+            .choose = onMenuChoose,
+            .dismissed = onMenuDismissed,
+            .drop = onMenuDrop,
+        });
+        return 0;
+    }
+
+    /// The drag was dropped at entry `id` of a menu it opened: into it,
+    /// a folder, or just before or after it in its folder.
+    fn onMenuDrop(ctx: *anyopaque, id: usize, where: menu.Where) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.drop_menu = null;
+        app.releaseMenu(null);
+        const from = app.bar_drag orelse return;
+        app.bar_drag = null;
+        app.closeEditor();
+        const bm = &app.bookmarks;
+        const to = id - 1;
+        const depth = bm.items.items[to].depth;
+        switch (where) {
+            .into => bm.setFolder(from, to),
+            .before => bm.moveTo(from, to, depth),
+            .after => bm.moveTo(from, bm.end(to), depth),
+        }
+        app.dragLeft();
     }
 
     /// Opens the bookmarks in folder `f`, not in the folders in it, in
