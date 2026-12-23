@@ -149,7 +149,8 @@ are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
 A tab shows its page's icon, a line along its foot while it loads, and
 a speaker while it plays sound, which a click mutes. Drag a tab along
-the others to move it. A right click on one offers to reload,
+the others to move it; a faded copy follows the pointer, and a line
+shows where it will go. A right click on one offers to reload,
 duplicate, pin or mute it, and to close it, those to its right or all
 the others. A pinned tab is only as wide as its icon and stays before
 the others. A tab reopened or duplicated keeps where it has been. A
