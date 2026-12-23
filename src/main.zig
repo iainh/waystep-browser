@@ -429,7 +429,8 @@ pub const App = struct {
     /// What every page is allowed to do, from the settings; shared by
     /// all the tabs.
     web_settings: *c.WebKitSettings = undefined,
-    /// The bookmark being dragged along the bookmarks toolbar.
+    /// The bookmark being dragged along the bookmarks toolbar, from it or
+    /// from a menu it opened.
     bar_drag: ?usize = null,
     /// What the address field suggests, listed under it.
     completion: address_bar.List = .{},
@@ -1540,7 +1541,7 @@ pub const App = struct {
     fn bookmarkItem(app: *App, a: std.mem.Allocator, i: usize, base: usize) !menu.Item {
         const b = app.bookmarks.items.items[i];
         const buf = try a.create([256]u8);
-        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i, .icon = app.barIcon(b) };
+        return .{ .label = ui.fit(app.ui.theme.fonts.normal, if (b.title.len > 0) b.title else b.uri, 360, buf), .id = base + 1 + i, .icon = app.barIcon(b), .drags = true };
     }
 
     /// The app menu, below its button, with entry `highlighted` lit: what
@@ -1759,7 +1760,7 @@ pub const App = struct {
         app.menus.close();
         const items = app.bookmarkEntries(app.menus.alloc(), from, 0) catch return;
         app.menu_for = .bookmarks;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.barMenuTarget());
     }
 
     /// A menu, below `under`, of folder `f`'s bookmarks.
@@ -1767,7 +1768,59 @@ pub const App = struct {
         app.menus.close();
         const items = app.folderItems(app.menus.alloc(), f, 0) catch return;
         app.menu_for = .bookmarks;
-        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.menuTarget());
+        app.menus.open(app.win, .{ .anchor = .{ under.x, under.y + under.h, under.w, 1 } }, items, 0, null, app.barMenuTarget());
+    }
+
+    /// The target of the menus the bookmarks toolbar opens: an entry
+    /// dragged off them is dragged along the bar, as its buttons are, to
+    /// move it out of its folder.
+    fn barMenuTarget(app: *App) menu.Target {
+        var t = app.menuTarget();
+        t.drag = onBarMenuDrag;
+        return t;
+    }
+
+    /// Starts dragging the entry `id` names out of menu `from`: the
+    /// compositor follows it, and the window's `onDnd` passes it on to
+    /// the bar.
+    fn onBarMenuDrag(ctx: *anyopaque, id: usize, from: *client.Surface) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        app.releaseMenu(null);
+        // Ids are each entry's index plus one (`bookmarkEntries`).
+        const i = id - 1;
+        const b = app.bookmarks.items.items[i];
+        app.bar_drag = i;
+        app.ui.active = Id.of("bookmark", i);
+        // Its address, for other programs; a folder has none.
+        const items = [_]client.PayloadItem{.{ .mime = "text/uri-list", .data = b.uri }};
+        const px: u32 = @intCast(app.faviconSize());
+        const h: i32 = @intCast(px / 2);
+        app.disp.startDrag(from, .{ .items = &items }, app.barIcon(b), .{ px, px }, h, h, .{ .ctx = app, .f = onBarDragDone });
+        app.win.redraw();
+    }
+
+    /// A drag from a menu ended: dropped on the bar, or anywhere else,
+    /// where it does nothing.
+    fn onBarDragDone(ctx: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        if (app.bar_drag == null) return;
+        app.bar_drag = null;
+        app.ui.active = null;
+        app.win.redraw();
+    }
+
+    /// A drag over the window: only one from a menu of the bar's, which
+    /// moves along the bar and drops as a drag of its buttons does.
+    fn onDnd(ctx: *anyopaque, ev: client.Dnd) client.DndReply {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        if (app.bar_drag == null) return .none;
+        switch (ev) {
+            .enter => |p| input(app, .{ .motion = .{ .x = p.x, .y = p.y } }),
+            .motion => |p| input(app, .{ .motion = .{ .x = p.x, .y = p.y } }),
+            .drop => |d| input(app, .{ .release = .{ .x = d.x, .y = d.y, .button = c.BTN_LEFT } }),
+            .leave => {},
+        }
+        return .move;
     }
 
     /// Opens the bookmarks in folder `f`, not in the folders in it, in
@@ -1872,7 +1925,7 @@ pub const App = struct {
         app.win.redraw();
     }
 
-    /// Moves entry `from` on the bar to before entry `to`, or, with
+    /// Moves entry `from` onto the bar, before entry `to`, or, with
     /// `into`, into that folder.
     fn moveBookmark(app: *App, from: usize, to: usize, into: ?usize) void {
         app.closeEditor();
@@ -4147,6 +4200,7 @@ pub fn main(init: std.process.Init) !void {
         .precise = App.precise,
         .close = App.onWindowClose,
         .fullscreened = App.onFullscreened,
+        .dnd = App.onDnd,
     }, if (private) "Private Browsing" else "Web Browser", "waystep-browser", 1024, 768);
     app.win.setMinSize(320, 240);
     // For the file chooser to stay over it.
