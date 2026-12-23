@@ -158,7 +158,7 @@ pub const Editor = struct {
             y += m.field_height + 8;
         }
         if (e.problem) |p| u.text(f, fr_x, y, pal.black, p);
-        return switch (u.dialogButtons(.of("bookmark", 0), r, "Save", "Cancel")) {
+        return switch (u.dialogButtons(.of("bookmark", 0), r, "Save", "Cancel", .{})) {
             .none => out,
             .ok => .save,
             .cancel => .cancel,

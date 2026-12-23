@@ -102,7 +102,7 @@ pub const ScriptDialog = struct {
             c.WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM => .{ "Leave Page", "Stay on Page" },
             else => .{ "OK", "Cancel" },
         };
-        return switch (u.dialogButtons(.of("script-dialog", 0), r, labels[0], labels[1])) {
+        return switch (u.dialogButtons(.of("script-dialog", 0), r, labels[0], labels[1], .{})) {
             .none => out,
             .ok => .ok,
             .cancel => .cancel,

@@ -128,7 +128,7 @@ pub const AuthDialog = struct {
             }
             y += m.field_height + 8;
         }
-        const answer = u.dialogButtons(.of("auth", 0), r, "Sign In", "Cancel");
+        const answer = u.dialogButtons(.of("auth", 0), r, "Sign In", "Cancel", .{});
         return if (submitted) .ok else answer;
     }
 };
