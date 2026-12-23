@@ -1,6 +1,6 @@
 //! waystep-browser: web pages in tabs in a WayStep toolkit window. A row
 //! of tabs and a toolbar with Back, Forward, Reload (Stop while a page
-//! loads), an address field, a bookmark star and the app menu, which
+//! loads), an address field with a bookmark star and the app menu, which
 //! F10 also opens and which holds Bookmarks and History, with icons
 //! from the icon theme (src/icons.zig),
 //! sit over the page shown, which WebKit renders into a surface below
@@ -1046,36 +1046,28 @@ pub const App = struct {
             if (u.button(Id.of("zoom", 0), .{ .x = x, .y = y, .w = bw, .h = bh }, s, .{})) app.zoom(.reset);
             x += bw + 4;
         }
-        // The blocker's switch for the site, before the star, when the
+        // The blocker's switch for the site, before the app menu, when the
         // page is a site's and blocking is on.
         const shield_w: i32 = if (app.blocker) |b| blk: {
             const site = blocker_mod.hostOf(app.tab().uri());
             if (!b.enabled or site.len == 0) break :blk 0;
             const on = !b.siteAllowed(site);
-            const r: Rect = .{ .x = area.x + area.w - 3 * bh - 4, .y = y, .w = bh, .h = bh };
+            const r: Rect = .{ .x = area.x + area.w - 2 * bh - 2, .y = y, .w = bh, .h = bh };
             if (app.iconButton(Id.of("blocker", 0), r, if (on) .@"security-high" else .@"security-low", if (on) "◆" else "◇", true)) {
                 _ = b.toggleSite(app.tab().uri());
                 c.webkit_web_view_reload(wv);
             }
             break :blk bh + 2;
         } else 0;
-        // The add-ons' buttons, between the address field and the star.
-        const actions_w = shield_w + app.actionButtons(area.x + area.w - 2 * bh - 4 - shield_w, y);
-        // The star after the address field, lit when the page is
-        // bookmarked; a click bookmarks it or removes its bookmark.
-        {
-            const uri = app.tab().uri();
-            const marked = uri.len > 0 and app.bookmarks.find(uri) != null;
-            const r: Rect = .{ .x = area.x + area.w - 2 * bh - 2, .y = y, .w = bh, .h = bh };
-            if (app.iconButton(Id.of("star", 0), r, if (marked) .starred else .@"non-starred", if (marked) "★" else "☆", uri.len > 0)) app.toggleBookmark();
-        }
+        // The add-ons' buttons, between the address field and the shield.
+        const actions_w = shield_w + app.actionButtons(area.x + area.w - bh - 2 - shield_w, y);
         // The app menu, at the end, opening on the press as menus do.
         {
             const r: Rect = .{ .x = area.x + area.w - bh, .y = y, .w = bh, .h = bh };
             app.app_menu_rect = r;
             if (u.button(Id.of("app-menu", 0), r, "≡", .{ .menu = true, .icon = app.icons.get(.@"open-menu", true), .icon_size = @intCast(app.icons.px) })) app.openAppMenu(null);
         }
-        const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - 2 * bh - 6 - actions_w - x, .h = bh };
+        const field: Rect = .{ .x = x, .y = y, .w = area.x + area.w - bh - 4 - actions_w - x, .h = bh };
         app.address_rect = field;
         const page_uri = app.tab().uri();
         // A padlock at the start of the field, open for a page not sent
@@ -1090,6 +1082,23 @@ pub const App = struct {
         else if (std.mem.startsWith(u8, page_uri, "http://")) .@"channel-insecure-symbolic" else null;
         const lock_room = bh - 8;
         const lock_w: i32 = if (lock != null) lock_room else 0;
+        // The star at the end of the field, lit when the page is
+        // bookmarked; a click bookmarks it or removes its bookmark. Only its
+        // icon shows, until the pointer is over it. The text stops short
+        // of it, by as much as it starts short of the padlock.
+        const under = ui.look.Corners.radius + 1;
+        const star_n = bh - 6;
+        const star: Rect = .{ .x = field.x + field.w - 3 - star_n, .y = field.y + 3, .w = star_n, .h = star_n };
+        const star_w = field.x + field.w - star.x + under;
+        const corners = if (u.painting()) ui.look.Corners.save(u.canvas(), field.x, field.y, field.w, field.h) else null;
+        if (u.painting()) u.fill(.{ .x = field.x + field.w - star_w, .y = field.y, .w = star_w, .h = field.h }, pal.white);
+        {
+            const marked = page_uri.len > 0 and app.bookmarks.find(page_uri) != null;
+            const icon: icons.Name = if (marked) .@"starred-symbolic" else .@"non-starred-symbolic";
+            if (u.button(Id.of("star", 0), star, if (marked) "★" else "☆", .{ .flat = true, .enabled = page_uri.len > 0, .icon = app.icons.get(icon, page_uri.len > 0), .icon_size = @intCast(app.icons.px) })) app.toggleBookmark();
+        }
+        // The field's text, the part a press goes to.
+        const text_r: Rect = .{ .x = field.x, .y = field.y, .w = field.w - star_w, .h = field.h };
         // A press in the field, which has taken the keyboard from it
         // already: whether the field had it is asked of the pass before.
         // As in GTK, a click puts the cursor where it lands, and only
@@ -1101,7 +1110,7 @@ pub const App = struct {
             u.event = .none;
             app.openSiteMenu(.{ .x = field.x, .y = field.y, .w = lock_w, .h = field.h });
         }
-        const pressed = u.event == .press and field.contains(u.pointer);
+        const pressed = u.event == .press and text_r.contains(u.pointer);
         if (pressed) {
             const p = u.event.press;
             const on_text = u.pointer.x >= field.x + lock_w;
@@ -1155,12 +1164,11 @@ pub const App = struct {
             }
             app.address_focused = focused;
         }
-        const corners = if (lock != null and u.painting()) ui.look.Corners.save(u.canvas(), field.x, field.y, field.w, field.h) else null;
         const had_focus = u.focus == address_id;
-        const under: i32 = if (lock != null) ui.look.Corners.radius + 1 else 0;
+        const lead: i32 = if (lock != null) under else 0;
         const held = if (corners != null) u.surface.?.canvas else null;
-        if (held) |cv| u.surface.?.canvas = cv.within(.{ .x = field.x + lock_w, .y = field.y, .w = field.w - lock_w, .h = field.h });
-        const result = try u.textField(address_id, &app.address, .{ .x = field.x + lock_w - under, .y = field.y, .w = field.w - lock_w + under, .h = field.h }, .{ .placeholder = "Search or enter address" });
+        if (held) |cv| u.surface.?.canvas = cv.within(.{ .x = field.x + lock_w, .y = field.y, .w = text_r.w - lock_w, .h = field.h });
+        const result = try u.textField(address_id, &app.address, .{ .x = field.x + lock_w - lead, .y = field.y, .w = text_r.w - lock_w + lead + under, .h = field.h }, .{ .placeholder = "Search or enter address" });
         if (held) |cv| u.surface.?.canvas = cv;
         switch (result) {
             .submitted => {
@@ -1174,9 +1182,11 @@ pub const App = struct {
         if (corners) |k| {
             const cv = u.canvas();
             const focused = u.focus == address_id;
-            u.fill(.{ .x = field.x, .y = field.y, .w = lock_w, .h = field.h }, pal.white);
-            const n: i32 = @max(16, @divTrunc(bh, 2));
-            if (app.icons.get(lock.?, true)) |img| u.image(img, .{ .x = field.x + @divTrunc(lock_w - n, 2) + 2, .y = field.y + @divTrunc(field.h - n, 2), .w = n, .h = n });
+            if (lock) |l| {
+                u.fill(.{ .x = field.x, .y = field.y, .w = lock_w, .h = field.h }, pal.white);
+                const n: i32 = @max(16, @divTrunc(bh, 2));
+                if (app.icons.get(l, true)) |img| u.image(img, .{ .x = field.x + @divTrunc(lock_w - n, 2) + 2, .y = field.y + @divTrunc(field.h - n, 2), .w = n, .h = n });
+            }
             ui.look.well(cv, pal, field, focused);
             k.round(cv, if (focused) pal.focus else pal.outline);
         }

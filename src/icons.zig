@@ -18,8 +18,8 @@ pub const Name = enum {
     @"go-next",
     @"view-refresh",
     @"process-stop",
+    // A bookmark in the address field's list.
     starred,
-    @"non-starred",
     @"go-home",
     @"open-menu",
     // A folder on the bookmarks bar.
@@ -37,6 +37,9 @@ pub const Name = enum {
     // The address field's padlock, shut and open.
     @"channel-secure-symbolic",
     @"channel-insecure-symbolic",
+    // The address field's star, for a page bookmarked and not.
+    @"starred-symbolic",
+    @"non-starred-symbolic",
 };
 
 pub const Icons = struct {

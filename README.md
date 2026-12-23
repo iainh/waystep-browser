@@ -117,7 +117,7 @@ and closes it again.
 
 The app menu's Bookmarks submenu lists your bookmarks, and its first
 entry bookmarks the page shown, checked when it is bookmarked. The star
-after the address field is lit when the page is bookmarked, and a
+at the end of the address field is lit when the page is bookmarked, and a
 click on it bookmarks the page or removes its bookmark. While there
 are bookmarks, a bar under the toolbar shows each as its icon and
 name (always, only over the start page, or never, as the app menu's
@@ -311,7 +311,7 @@ are hidden. Filters WebKit's rules cannot express are left out: those
 that run scripts in the page, change or redirect requests, or pick
 elements by their text or other procedural tests.
 
-The shield before the bookmark star shows whether blocking is on for
+The shield after the address field shows whether blocking is on for
 the site in the tab. A click turns it off for that site, or back on,
 and reloads the page. Privacy in Settings turns blocking off
 everywhere with Block ads and trackers. The lists, their compiled form
