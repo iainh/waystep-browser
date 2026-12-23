@@ -1529,7 +1529,8 @@ pub const App = struct {
     /// `bookmarkEntries` gives them.
     fn folderItems(app: *App, a: std.mem.Allocator, f: usize, base: usize) ![]menu.Item {
         const stop = app.bookmarks.end(f);
-        if (stop == f + 1) return a.dupe(menu.Item, &.{.{ .label = "Empty", .enabled = false }});
+        // Its id is the folder's, so a drag dropped on it goes in.
+        if (stop == f + 1) return a.dupe(menu.Item, &.{.{ .label = "Empty", .enabled = false, .id = base + 1 + f }});
         return app.entriesBetween(a, f + 1, stop, base);
     }
 
