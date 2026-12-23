@@ -118,7 +118,7 @@ pub const Page = struct {
         if (p.found.len == 0 and u.painting()) {
             const s = if (h.entries.items.len == 0) "No pages visited" else "No pages found";
             const f = u.theme.fonts.normal;
-            u.text(f, box.x + @divTrunc(box.w - ui.textWidth(f, s), 2), box.y + 24, pal.dark_gray, s);
+            u.text(f, box.x + @divTrunc(box.w - ui.textWidth(f, s), 2), box.y + 24, pal.secondary, s);
         }
         if (middle) {
             const i = p.st.top + @as(usize, @intCast(@max(0, @divTrunc(u.pointer.y - box.y - 2, row_h))));
@@ -158,7 +158,7 @@ pub const Page = struct {
             var when_buf: [32]u8 = undefined;
             const when = whenText(e.last, d.now, &when_buf);
             const ww = ui.textWidth(f, when);
-            u.text(f, r.x + r.w - 8 - ww, ty, pal.dark_gray, when);
+            u.text(f, r.x + r.w - 8 - ww, ty, pal.secondary, when);
             const x = r.x + 28;
             const room = r.x + r.w - 16 - ww - x;
             var buf: [256]u8 = undefined;
@@ -166,7 +166,7 @@ pub const Page = struct {
             u.text(f, x, ty, pal.black, title);
             if (e.title.len == 0) return;
             const tw = ui.textWidth(f, title) + 12;
-            u.text(f, x + tw, ty, pal.dark_gray, ui.fit(f, history.bare(e.uri), room - tw, &buf));
+            u.text(f, x + tw, ty, pal.secondary, ui.fit(f, history.bare(e.uri), room - tw, &buf));
         }
     };
 };

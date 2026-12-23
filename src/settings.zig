@@ -391,7 +391,7 @@ pub const Page = struct {
         const fw = @max(120, @min(r.w - 48 - lw, 520));
         const ty = @divTrunc(bh - @as(i32, @intCast(f.height)), 2);
         if (locked) {
-            u.text(f, x, y + ty, pal.dark_gray, "Settings can't be changed in a private window.");
+            u.text(f, x, y + ty, pal.secondary, "Settings can't be changed in a private window.");
             y += bh + 14;
         }
         switch (section) {
@@ -476,7 +476,7 @@ pub const Page = struct {
                     }
                     p.kagi_focused = focused;
                     y += bh + 4;
-                    u.text(f, x + lw, y, pal.dark_gray, "Signs every window into Kagi, private windows too.");
+                    u.text(f, x + lw, y, pal.secondary, "Signs every window into Kagi, private windows too.");
                     y += m.line_height + 14;
                 }
             },

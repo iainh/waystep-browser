@@ -413,8 +413,8 @@ pub const List = struct {
         for (l.rows[0..l.n], 0..) |r, i| {
             const row: Rect = .{ .x = l.rect.x + 1, .y = l.rect.y + 1 + @as(i32, @intCast(i)) * l.row_h, .w = l.rect.w - 2, .h = l.row_h };
             if (l.highlighted == i) cv.fill(row, pal.menu_highlight);
-            // Mid gray is lost on the chosen row's band.
-            const dim = if (l.highlighted == i) pal.mark else pal.dark_gray;
+            // Darker on the chosen row's band.
+            const dim = if (l.highlighted == i) pal.mark else pal.secondary;
             const ty = row.y + @divTrunc(row.h - @as(i32, @intCast(f.height)), 2);
             const pad = @divTrunc(row.h - icon, 2);
             const image = switch (r.kind) {

@@ -28,7 +28,7 @@ pub fn pass(u: *ui.Context, r: Rect, h: *const History, favicons: *Favicons, ico
     var chosen: ?[]const u8 = null;
     if (sites.len == 0) {
         const s = "The sites you visit most will be shown here.";
-        u.text(f, r.x + @divTrunc(r.w - ui.textWidth(f, s), 2), r.y + @divTrunc(r.h, 3), pal.dark_gray, s);
+        u.text(f, r.x + @divTrunc(r.w - ui.textWidth(f, s), 2), r.y + @divTrunc(r.h, 3), pal.secondary, s);
     } else {
         const gap = 12;
         const tile_w = 10 * m.row_height;
@@ -76,7 +76,7 @@ pub fn pass(u: *ui.Context, r: Rect, h: *const History, favicons: *Favicons, ico
             const ty = t.y + @divTrunc(t.h - 2 * m.line_height, 2) + d;
             var buf: [256]u8 = undefined;
             u.text(f, tx, ty, pal.black, ui.fit(f, if (e.title.len > 0) e.title else host, tw, &buf));
-            u.text(f, tx, ty + m.line_height, pal.dark_gray, ui.fit(f, host, tw, &buf));
+            u.text(f, tx, ty + m.line_height, pal.secondary, ui.fit(f, host, tw, &buf));
         }
     }
     // Nothing under the page sees its input.

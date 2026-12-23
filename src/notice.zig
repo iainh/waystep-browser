@@ -34,7 +34,7 @@ pub fn pass(u: *ui.Context, r: Rect, n: Notice) ?usize {
     u.label(.{ .x = x, .y = y, .w = w, .h = text_h }, n.message, .{ .wrap = true });
     y += text_h;
     if (detail_h > 0) {
-        u.label(.{ .x = x, .y = y + 8, .w = w, .h = detail_h - 8 }, n.detail, .{ .wrap = true, .color = pal.dark_gray });
+        u.label(.{ .x = x, .y = y + 8, .w = w, .h = detail_h - 8 }, n.detail, .{ .wrap = true, .color = pal.secondary });
         y += detail_h;
     }
     y += 16;

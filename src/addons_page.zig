@@ -136,7 +136,7 @@ pub const Page = struct {
         }
         y += 8;
         const list = e.addons.items;
-        if (list.len == 0) u.text(f, x, y, pal.dark_gray, "No add-ons are installed.");
+        if (list.len == 0) u.text(f, x, y, pal.secondary, "No add-ons are installed.");
         // One row each: icon, name and version, description, buttons.
         const icon_px: i32 = 32;
         const row_h = 2 * @as(i32, @intCast(f.height)) + bh + 28;
@@ -157,8 +157,8 @@ pub const Page = struct {
             var buf: [256]u8 = undefined;
             var name_buf: [256]u8 = undefined;
             const name = std.fmt.bufPrint(&name_buf, "{s}  {s}{s}", .{ a.name[0..@min(a.name.len, 180)], a.manifest.version[0..@min(a.manifest.version.len, 40)], if (a.enabled) "" else "  (off)" }) catch a.name;
-            u.text(u.theme.fonts.bold, tx, y + 6, if (a.enabled) pal.black else pal.dark_gray, ui.fit(u.theme.fonts.bold, name, inner - icon_px - 12, &buf));
-            u.text(f, tx, y + 8 + @as(i32, @intCast(f.height)), pal.dark_gray, ui.fit(f, a.description, inner - icon_px - 12, &buf));
+            u.text(u.theme.fonts.bold, tx, y + 6, if (a.enabled) pal.black else pal.secondary, ui.fit(u.theme.fonts.bold, name, inner - icon_px - 12, &buf));
+            u.text(f, tx, y + 8 + @as(i32, @intCast(f.height)), pal.secondary, ui.fit(f, a.description, inner - icon_px - 12, &buf));
             var bx = tx;
             const by = y + 12 + 2 * @as(i32, @intCast(f.height));
             const sw_label = if (a.enabled) "Turn Off" else "Turn On";
@@ -190,7 +190,7 @@ pub const Page = struct {
                             .failed => |why| std.fmt.bufPrint(&sbuf, "Not checked: {s}", .{clip(why, 160)}) catch "Not checked",
                             .available => unreachable,
                         };
-                        u.text(f, bx, by + ty, pal.dark_gray, ui.fit(f, l, @max(0, x + inner - bx), &buf));
+                        u.text(f, bx, by + ty, pal.secondary, ui.fit(f, l, @max(0, x + inner - bx), &buf));
                     },
                 }
             };

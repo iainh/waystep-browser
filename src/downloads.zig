@@ -251,7 +251,7 @@ pub const Downloads = struct {
                 const tw = er.w - 12 - 20;
                 u.text(f, er.x + 6, er.y + 4, pal.black, ui.fit(f, d.name(), tw, &buf));
                 var sbuf: [64]u8 = undefined;
-                u.text(f, er.x + 6, er.y + 4 + lh, pal.dark_gray, ui.fit(f, status(d, &sbuf), tw, &buf));
+                u.text(f, er.x + 6, er.y + 4 + lh, pal.secondary, ui.fit(f, status(d, &sbuf), tw, &buf));
                 const cx: f32 = @floatFromInt(close_r.x + 4);
                 const cy: f32 = @floatFromInt(close_r.y + 4);
                 const col = if (close_r.contains(u.pointer)) pal.black else pal.dark_gray;
@@ -305,7 +305,7 @@ pub const Downloads = struct {
         const n = list.records.items.len;
         if (n == 0) {
             const s = "No downloads";
-            u.text(f, area.x + @divTrunc(area.w - ui.textWidth(f, s), 2), area.y + 24, pal.dark_gray, s);
+            u.text(f, area.x + @divTrunc(area.w - ui.textWidth(f, s), 2), area.y + 24, pal.secondary, s);
         }
         const row_h = 2 * m.line_height + 16;
         var action: union(enum) { none, open: *Record, folder: *Record, remove: *Record } = .none;
@@ -341,7 +341,7 @@ pub const Downloads = struct {
             const st = if (rec.download) |d| (if (running) status(d, &sbuf) else recordStatus(rec, &sbuf)) else recordStatus(rec, &sbuf);
             const host = hostOf(rec.source);
             const line = (if (host.len > 0) std.fmt.bufPrint(&lbuf, "{s} \u{2014} {s}", .{ st, host }) else std.fmt.bufPrint(&lbuf, "{s}", .{st})) catch st;
-            u.text(f, row.x + 12, row.y + 8 + m.line_height, pal.dark_gray, ui.fit(f, line, tw, &buf));
+            u.text(f, row.x + 12, row.y + 8 + m.line_height, pal.secondary, ui.fit(f, line, tw, &buf));
             if (running and u.painting()) if (rec.download) |d| {
                 const p = c.webkit_download_get_estimated_progress(d.dl);
                 const pw: i32 = @intFromFloat(@as(f64, @floatFromInt(tw)) * std.math.clamp(p, 0, 1));
