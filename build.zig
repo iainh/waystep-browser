@@ -13,7 +13,7 @@ const system_libs = [_][]const u8{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const wstk = b.dependency("wstk", .{ .target = target, .optimize = optimize });
+    const wstk = b.dependency("wstk", .{ .target = target, .optimize = optimize, .svg = true });
 
     // One "c" module for the browser and the toolkit, so both see the
     // same C types.
