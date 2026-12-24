@@ -75,7 +75,7 @@ The pages visited are kept in
 | Keys | Action |
 | --- | --- |
 | Ctrl+T | Open a tab, at the home page when there is one |
-| Ctrl+W | Close the tab |
+| Ctrl+W | Close the tab; on a pinned tab, show the first tab not pinned |
 | Ctrl+Shift+T | Open the tab closed last again |
 | Ctrl+N | Open a separate window |
 | Ctrl+Shift+N | Open a private window |
@@ -147,14 +147,33 @@ click does), edit its name and folder, move it, or delete it, which
 leaves what it held where it was, a level up. Bookmarks and folders
 are kept in order in `$XDG_DATA_HOME/waystep-browser/bookmarks`.
 
-A tab shows its page's icon, a line along its foot while it loads, and
-a speaker while it plays sound, which a click mutes. Drag a tab along
+A tab shows its page's icon, a line along its foot while it loads, a
+speaker while it plays sound, which a click mutes, and a microphone and
+a camera while the page records from them, which stay three seconds
+after it stops so that even a moment's recording is seen. Drag a tab along
 the others to move it; a faded copy follows the pointer, and a line
 shows where it will go. A right click on one offers to reload,
 duplicate, pin or mute it, and to close it, those to its right or all
 the others. A pinned tab is only as wide as its icon and stays before
-the others. A tab reopened or duplicated keeps where it has been. A
-right click on Back or Forward lists the pages that way.
+the others; its speaker, microphone and camera show in place of its
+icon, the tab wide enough for them. Ctrl+W does not close a pinned tab
+but shows the first tab not pinned; its menu's Close Tab closes it. A
+tab reopened or duplicated keeps where it has been. A right click on
+Back or Forward lists the pages that way.
+
+A tab you have not looked at for two hours (as Settings chooses, or
+never) is unloaded to give its memory back, and loads again where it
+was when you show it, as a tab from last time does. While the system is
+about to run out of memory, the tab seen least lately goes too, one at
+a time, once it has been hidden ten minutes. A tab stays loaded while
+it is pinned, loading, playing sound or did in the last minute,
+recording from the microphone, camera or screen, asking something, or
+holding text typed into its page (only its top frame is looked at,
+and while JavaScript is off every page counts as holding some), while the Web Inspector is open, and
+when it shares its process with a page it opened or that opened it, or
+is an add-on's page. Unloading for time also spares a tab whose title
+or icon changed while hidden, as a count of unread mail does, and one
+from a site allowed to send notifications.
 
 A middle click on a tab closes it, and a link that opens a new window
 opens a tab after its own. A middle click or Ctrl+click on a link
@@ -245,8 +264,9 @@ and Ctrl+T open (the start page when empty), the download folder, which must
 be a full path and is kept on Return or when the field loses the
 keyboard, and the zoom level pages open at, which also applies to the
 open tabs except those zoomed by hand, and whether zooming makes only
-the text bigger, when the bookmarks toolbar shows, whether to ask
-where to save each file, and whether to check spelling. Search sets the search engine (DuckDuckGo, Google,
+the text bigger, when the bookmarks toolbar shows, how long a hidden tab
+stays loaded, whether to ask where to save each file, and whether to
+check spelling. Search sets the search engine (DuckDuckGo, Google,
 Bing, Startpage, Kagi or Wikipedia) and whether the address list shows
 what it suggests, which sends it what you type and so is off at first
 except for Kagi. Privacy sets whether pages may run

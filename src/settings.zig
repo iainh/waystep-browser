@@ -4,7 +4,8 @@
 //! download folder, whether add-ons update by themselves, and whether
 //! requests ask sites not to track (DNT and Sec-GPC) and whether ads
 //! and trackers are blocked, Kagi's Session Link and whether the search
-//! engine suggests searches, when the bookmarks toolbar shows, kept in
+//! engine suggests searches, when the bookmarks toolbar shows, how long
+//! a hidden tab stays loaded, kept in
 //! the data directory as "key=value" lines; and the sections of the
 //! Settings window that change them.
 
@@ -18,6 +19,7 @@ const Rect = ui.Rect;
 const history = @import("history.zig");
 const url = @import("url.zig");
 const kagi = @import("kagi.zig");
+const discard = @import("discard.zig");
 
 /// `suggest`, where an engine has one, is where its suggestions for the
 /// words typed are asked for.
@@ -64,6 +66,13 @@ pub const BookmarksBar = enum { always, start_page, never };
 /// Each choice as the settings file keeps it, and as it is offered.
 const bar_keys = [_][]const u8{ "always", "start-page", "never" };
 pub const bar_names = [_][]const u8{ "Always", "Only on Start Page", "Never" };
+
+/// The choices of how long a hidden tab stays loaded, for the pop-up.
+const unload_names = blk: {
+    var n: [discard.names.len][]const u8 = undefined;
+    for (discard.names, &n) |name, *x| x.* = name;
+    break :blk n;
+};
 
 /// 100%.
 const actual_size = std.mem.indexOfScalar(f64, &zoom_steps, 1).?;
@@ -115,6 +124,9 @@ pub const Settings = struct {
     limit_tracking: bool = true,
     /// When the bookmarks toolbar shows, while there are bookmarks.
     bookmarks_bar: BookmarksBar = .always,
+    /// How long a tab is hidden before it is unloaded, an index into
+    /// `discard.minutes`.
+    unload: usize = discard.default_choice,
     path: ?[:0]const u8 = null,
 
     pub fn load(gpa: Allocator, path: ?[:0]const u8) Settings {
@@ -148,7 +160,8 @@ pub const Settings = struct {
             std.mem.eql(u8, n.kagi_token, s.kagi_token) and n.suggest == s.suggest and
             n.bookmarks_bar == s.bookmarks_bar and n.suggest_others == s.suggest_others and
             n.ask_download == s.ask_download and n.spell_check == s.spell_check and
-            std.mem.eql(u8, n.spell_language, s.spell_language) and n.limit_tracking == s.limit_tracking)
+            std.mem.eql(u8, n.spell_language, s.spell_language) and n.limit_tracking == s.limit_tracking and
+            n.unload == s.unload)
         {
             n.deinit();
             return false;
@@ -201,6 +214,10 @@ pub const Settings = struct {
             } else if (std.mem.eql(u8, k, "bookmarks-bar")) {
                 for (bar_keys, 0..) |b, i| if (std.mem.eql(u8, b, v)) {
                     s.bookmarks_bar = @enumFromInt(i);
+                };
+            } else if (std.mem.eql(u8, k, "unload-tabs")) {
+                for (discard.keys, 0..) |key, i| if (std.mem.eql(u8, v, key)) {
+                    s.unload = i;
                 };
             } else if (std.mem.eql(u8, k, "search")) {
                 for (engines, 0..) |e, i| if (std.mem.eql(u8, e.name, v)) {
@@ -263,6 +280,13 @@ pub const Settings = struct {
         return std.fmt.bufPrintSentinel(&S.buf, "{s}", .{name}, 0) catch null;
     }
 
+    /// How long a tab must be hidden before it is unloaded, in
+    /// microseconds; null for never.
+    pub fn unloadAfter(s: *const Settings) ?i64 {
+        const m = discard.minutes[s.unload];
+        return if (m == 0) null else @as(i64, m) * std.time.us_per_min;
+    }
+
     pub fn zoomLevel(s: *const Settings) f64 {
         return zoom_steps[s.zoom];
     }
@@ -271,7 +295,7 @@ pub const Settings = struct {
         const p = s.path orelse return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\nbookmarks-bar={s}\nsuggest-as-typed={s}\nask-download={s}\nspell-check={s}\nspell-language={s}\nlimit-tracking={s}\n", .{
+        buf.print(s.gpa, "home={s}\nsearch={s}\nzoom={s}\nzoom-text-only={s}\njavascript={s}\nrestore-session={s}\ndownload-dir={s}\nupdate-addons={s}\nprivacy-signals={s}\nblock-ads={s}\nkagi-token={s}\nsearch-suggestions={s}\nbookmarks-bar={s}\nsuggest-as-typed={s}\nask-download={s}\nspell-check={s}\nspell-language={s}\nlimit-tracking={s}\nunload-tabs={s}\n", .{
             s.home_page,
             engines[s.engine].name,
             zoom_names[s.zoom],
@@ -290,6 +314,7 @@ pub const Settings = struct {
             yesNo(s.spell_check),
             s.spell_language,
             yesNo(s.limit_tracking),
+            discard.keys[s.unload],
         }) catch return;
         history.writeFile(s.gpa, p, buf.items);
     }
@@ -385,7 +410,7 @@ pub const Page = struct {
         u.fill(.{ .x = r.x, .y = y - 1, .w = r.w, .h = 1 }, pal.outline);
         y += 16;
         var lw: i32 = 0;
-        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Bookmarks bar", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data", "Permissions", "Spelling" }) |l| lw = @max(lw, ui.textWidth(f, l));
+        for ([_][]const u8{ "At start-up", "Home page", "Download folder", "Page zoom", "Bookmarks bar", "Hidden tabs", "Search engine", "Session Link", "Suggestions", "Content", "Tracking", "Website data", "Permissions", "Spelling" }) |l| lw = @max(lw, ui.textWidth(f, l));
         lw += 16;
         const x = r.x + 24;
         const fw = @max(120, @min(r.w - 48 - lw, 520));
@@ -439,6 +464,13 @@ pub const Page = struct {
                     out = .changed;
                 }
                 y += bh + 14;
+                u.text(f, x, y + ty, pal.black, "Hidden tabs");
+                if (try u.popUp(Id.of("settings-unload", 0), .{ .x = x + lw, .y = y, .w = u.popUpWidth(&unload_names, 120), .h = bh }, &s.unload, .{ .items = &unload_names })) out = .changed;
+                y += bh + 4;
+                u.text(f, x + lw, y, pal.secondary, "Unloads tabs you haven't looked at, which load again when shown.");
+                y += m.line_height;
+                u.text(f, x + lw, y, pal.secondary, "Pinned tabs, and tabs with sound, recording or typing, stay loaded.");
+                y += m.line_height + 14;
                 u.text(f, x, y + ty, pal.black, "Spelling");
                 const sl = "Check spelling as I type";
                 if (u.checkBox(Id.of("settings-spell", 0), .{ .x = x + lw, .y = y, .w = u.checkWidth(sl), .h = bh }, sl, &s.spell_check)) out = .changed;
@@ -544,12 +576,12 @@ test "settings are read back, unknown keys and engines ignored" {
 test "settings read again change only when a setting differs" {
     var s: Settings = .{ .gpa = std.testing.allocator };
     defer s.deinit();
-    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\nbookmarks-bar=never\nsuggest-as-typed=yes\nask-download=yes\nspell-check=no\nspell-language=en_CA\nlimit-tracking=no\n";
+    const saved = "home=https://a.org/\nsearch=Bing\nzoom=150%\nzoom-text-only=yes\njavascript=no\nrestore-session=no\ndownload-dir=/tmp/dl\nupdate-addons=no\nprivacy-signals=yes\nblock-ads=no\nkagi-token=abc\nsearch-suggestions=no\nbookmarks-bar=never\nsuggest-as-typed=yes\nask-download=yes\nspell-check=no\nspell-language=en_CA\nlimit-tracking=no\nunload-tabs=30\n";
     try std.testing.expect(s.replace(saved));
     // The same, read back after a save, changes nothing.
     try std.testing.expect(!s.replace(saved));
     // Any one setting another browser changed is taken.
-    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes", "bookmarks-bar=start-page", "suggest-as-typed=no", "ask-download=no", "spell-check=yes", "spell-language=fr", "limit-tracking=yes" }) |line| {
+    inline for (.{ "home=https://b.org/", "search=Google", "zoom=100%", "zoom-text-only=no", "javascript=yes", "restore-session=yes", "download-dir=/tmp/other", "update-addons=yes", "privacy-signals=no", "block-ads=yes", "kagi-token=def", "search-suggestions=yes", "bookmarks-bar=start-page", "suggest-as-typed=no", "ask-download=no", "spell-check=yes", "spell-language=fr", "limit-tracking=yes", "unload-tabs=never" }) |line| {
         try std.testing.expect(s.replace(saved ++ line ++ "\n"));
         try std.testing.expect(s.replace(saved));
     }
@@ -561,4 +593,16 @@ test "settings read again change only when a setting differs" {
     try std.testing.expectEqualStrings("", s.download_dir);
     try std.testing.expect(s.suggest and s.kagi_token.len == 0);
     try std.testing.expectEqual(BookmarksBar.always, s.bookmarks_bar);
+    try std.testing.expectEqual(@as(?i64, 2 * std.time.us_per_hour), s.unloadAfter());
+}
+
+test "how long hidden tabs stay loaded is read back" {
+    var s: Settings = .{ .gpa = std.testing.allocator };
+    defer s.deinit();
+    s.parse("unload-tabs=30\n");
+    try std.testing.expectEqual(@as(?i64, 30 * std.time.us_per_min), s.unloadAfter());
+    s.parse("unload-tabs=never\nunload-tabs=45\n");
+    try std.testing.expectEqual(@as(?i64, null), s.unloadAfter());
+    s.parse("unload-tabs=480\n");
+    try std.testing.expectEqual(@as(?i64, 8 * std.time.us_per_hour), s.unloadAfter());
 }

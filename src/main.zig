@@ -64,6 +64,7 @@ const icons = @import("icons.zig");
 const bookmark_editor = @import("bookmark_editor.zig");
 const Favicons = @import("favicons.zig").Favicons;
 const session = @import("session.zig");
+const discard = @import("discard.zig");
 const desktop = @import("desktop.zig");
 const permissions = @import("permissions.zig");
 const LoadError = @import("load_error.zig").LoadError;
@@ -87,6 +88,9 @@ const address_id = Id.of("address", 0);
 const page_tabs: ui.tabs.Options = .{ .inset = 4, .new_button = true, .asks = true };
 /// How many closed tabs Ctrl+Shift+T can open again.
 const max_closed = 20;
+/// How long a tab's microphone or camera stays on it after the page
+/// stops recording, so even a moment's recording is seen.
+const capture_linger_us = 3 * std.time.us_per_s;
 /// How many pages the History menu lists.
 const max_history_menu = 15;
 /// The Bookmarks menu's Edit This Bookmark entry, past any 1 + i.
@@ -264,6 +268,31 @@ pub const Tab = struct {
     /// Opened blank by the browser, not by a page, so it shows the start
     /// page while it has no address.
     start: bool = false,
+    /// When it was last shown, in GLib's monotonic microseconds, while
+    /// another tab is; null while it shows.
+    hidden_since: ?i64 = null,
+    /// When it last stopped playing sound.
+    quiet_since: ?i64 = null,
+    /// Its title or icon changed while it was hidden, as a mail page's
+    /// count of unread messages does: it works for the user out of sight.
+    changed_hidden: bool = false,
+    /// When its page finished loading; null while it loads.
+    loaded_at: ?i64 = null,
+    /// It shares its web process with another view: one it opened, or
+    /// one that opened it. Ending that process for it would end the
+    /// other's too.
+    shares_process: bool = false,
+    /// Its page is being asked whether the user typed into it, before it
+    /// is unloaded, and when it last answered yes: it is asked again only
+    /// a while later.
+    unloading: bool = false,
+    edited_at: ?i64 = null,
+    /// Whether the page records from the microphone and the camera, by
+    /// `Device`, and when it last stopped, as their marks on its tab
+    /// linger for `capture_linger_us` after; and the timer that takes the
+    /// marks away.
+    capture: [2]struct { on: bool = false, stopped: ?i64 = null } = .{ .{}, .{} },
+    linger_timer: c_uint = 0,
 
     /// Whether it shows the start page (src/start_page.zig).
     fn showsStart(t: *const Tab) bool {
@@ -298,6 +327,52 @@ pub const Tab = struct {
     pub fn sound(t: *const Tab) @FieldType(ui.tabs.Mark, "sound") {
         if (c.webkit_web_view_get_is_muted(t.web_view) != 0) return .muted;
         return if (c.webkit_web_view_is_playing_audio(t.web_view) != 0) .playing else .none;
+    }
+
+    pub const Device = enum { microphone, camera };
+
+    /// Whether the page records from `d`, muted or not, now.
+    fn records(t: *const Tab, d: Device) bool {
+        return switch (d) {
+            .microphone => c.webkit_web_view_get_microphone_capture_state(t.web_view),
+            .camera => c.webkit_web_view_get_camera_capture_state(t.web_view),
+        } != c.WEBKIT_MEDIA_CAPTURE_STATE_NONE;
+    }
+
+    /// Whether its tab shows `d`: while the page records from it, and for
+    /// a moment after, so even a moment's recording is seen.
+    pub fn marks(t: *const Tab, d: Device, now: i64) bool {
+        const k = t.capture[@intFromEnum(d)];
+        if (k.on) return true;
+        return if (k.stopped) |s| now - s < capture_linger_us else false;
+    }
+
+    /// Its title or icon changed: while it is hidden, and a while after
+    /// its page loaded (when its icon may still be coming), the page did
+    /// so for the user to see from another tab.
+    fn changedHidden(t: *Tab) void {
+        const loaded = t.loaded_at orelse return;
+        if (t.hidden_since != null and c.g_get_monotonic_time() - loaded > discard.settle_us) t.changed_hidden = true;
+    }
+
+    /// Takes the marks away when the first of those lingering should go.
+    fn armLinger(t: *Tab, now: i64) void {
+        if (t.linger_timer != 0) _ = c.g_source_remove(t.linger_timer);
+        t.linger_timer = 0;
+        var next: ?i64 = null;
+        for (t.capture) |k| if (!k.on) if (k.stopped) |s| if (s + capture_linger_us > now) {
+            next = @min(next orelse s + capture_linger_us, s + capture_linger_us);
+        };
+        const at = next orelse return;
+        t.linger_timer = c.g_timeout_add(@intCast(@divTrunc(at - now + 999, 1000)), &onLinger, t);
+    }
+
+    fn onLinger(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const t: *Tab = @ptrCast(@alignCast(data.?));
+        t.linger_timer = 0;
+        t.armLinger(c.g_get_monotonic_time());
+        t.app.win.redraw();
+        return 0;
     }
 
     /// The page's origin, such as "https://example.org"; the caller frees
@@ -597,6 +672,10 @@ pub const App = struct {
         connect(wv, "show-notification", &onShowNotification, t);
         connect(wv, "notify::is-playing-audio", &onSound, t);
         connect(wv, "notify::is-muted", &onSound, t);
+        connect(wv, "notify::microphone-capture-state", &onCapture, t);
+        connect(wv, "notify::camera-capture-state", &onCapture, t);
+        t.shares_process = related != null;
+        t.hidden_since = c.g_get_monotonic_time();
         t.id = app.next_tab_id;
         app.next_tab_id += 1;
         if (app.addons) |e| addons.attachTab(e, t, related) catch |err| std.log.warn("add-ons cannot reach a tab: {t}", .{err});
@@ -621,6 +700,14 @@ pub const App = struct {
         app.setHoverLink("");
         app.current = i;
         const t = app.tab();
+        // The others are hidden from now, those hidden already since
+        // they were.
+        const now = c.g_get_monotonic_time();
+        for (app.tabs.items) |o| if (o != t and o.hidden_since == null) {
+            o.hidden_since = now;
+        };
+        t.hidden_since = null;
+        t.changed_hidden = false;
         // Another tab's page does not keep the screen.
         if (app.platform.full) |p| if (p != t.page) app.platform.endFullscreen();
         app.wake(t);
@@ -666,6 +753,7 @@ pub const App = struct {
         t.asks.deinit(gpa);
         t.forgetFailure();
         if (t.asleep) |*s| s.arena.deinit();
+        if (t.linger_timer != 0) _ = c.g_source_remove(t.linger_timer);
         var k: usize = 0;
         while (k < app.notes.items.len) if (app.notes.items[k].tab == t.id) app.dropNote(k) else {
             k += 1;
@@ -685,6 +773,138 @@ pub const App = struct {
         }
         if (app.current >= app.tabs.items.len) app.current -|= 1;
         app.select(app.current);
+    }
+
+    /// Ctrl+W: closes the tab shown, but for a pinned one, which the key
+    /// never closes by mistake: it shows the first tab not pinned instead.
+    /// Its menu's Close Tab still closes it.
+    fn closeShownTab(app: *App) void {
+        if (!app.tab().pinned) return app.closeTab(app.current);
+        const n = app.pinnedCount();
+        if (n < app.tabs.items.len) app.select(n);
+    }
+
+    // ---- unloading hidden tabs (src/discard.zig) ----
+
+    const UnloadReason = enum { hidden, memory };
+
+    /// Whether `t` may be unloaded for `why`, hidden for at least
+    /// `hidden` microseconds by `now`: shown in no window, from a page the
+    /// browser can load again as it was, and doing nothing for the user
+    /// that unloading would stop.
+    fn mayUnload(app: *App, t: *Tab, why: UnloadReason, hidden: i64, now: i64) bool {
+        const since = t.hidden_since orelse return false;
+        if (now - since < hidden or t == app.tab() or t.asleep != null or t.unloading) return false;
+        if (t.edited_at) |e| if (now - e < discard.quiet_us) return false;
+        // An add-on's page shares its process with the add-on, and a
+        // page with the page it opened or that opened it.
+        const u = t.uri();
+        if (u.len == 0 or std.mem.startsWith(u8, u, addons.scheme ++ ":") or t.shares_process) return false;
+        // The user keeps a pinned tab at hand. A page loading has nothing
+        // to come back to yet, and one waiting on the user would lose
+        // what it asks.
+        if (t.pinned or t.blocked() or t.asks.items.len > 0 or c.webkit_web_view_is_loading(t.web_view) != 0) return false;
+        // The user would hear or see it stop.
+        if (c.webkit_web_view_is_playing_audio(t.web_view) != 0) return false;
+        if (t.quiet_since) |q| if (now - q < discard.quiet_us) return false;
+        if (t.capture[0].on or t.capture[1].on or c.webkit_web_view_get_display_capture_state(t.web_view) != c.WEBKIT_MEDIA_CAPTURE_STATE_NONE) return false;
+        // The Web Inspector may be looking at it.
+        if (app.platform.windows.items.len > 0) return false;
+        if (why == .hidden) {
+            // Changing its title or icon, as a count of unread mail does,
+            // or able to notify, it works for the user out of sight.
+            if (t.changed_hidden) return false;
+            if (t.origin()) |o| {
+                defer gpa.free(o);
+                if (app.permissions.get(o, .notifications) == .allow) return false;
+            }
+        }
+        return true;
+    }
+
+    fn onUnloadCheck(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const app: *App = @ptrCast(@alignCast(data.?));
+        app.unloadHiddenTabs();
+        return 1;
+    }
+
+    /// Unloads the tabs hidden as long as the settings say; and while the
+    /// system is short of memory, the one seen least lately. That is one
+    /// at a time, as its memory comes back only once its process ends,
+    /// and the next check sees whether more is needed.
+    fn unloadHiddenTabs(app: *App) void {
+        const now = c.g_get_monotonic_time();
+        var oldest: ?*Tab = null;
+        for (app.tabs.items) |t| if (app.mayUnload(t, .memory, discard.pressure_hidden_us, now)) {
+            if (oldest == null or t.hidden_since.? < oldest.?.hidden_since.?) oldest = t;
+        };
+        if (oldest) |t| if (discard.systemMemoryShort()) app.askToUnload(t, .memory);
+        const after = app.settings.unloadAfter() orelse return;
+        for (app.tabs.items) |t| if (app.mayUnload(t, .hidden, after, now)) app.askToUnload(t, .hidden);
+    }
+
+    const UnloadAsk = struct { app: *App, tab: i32, why: UnloadReason };
+
+    /// Whether the user changed a field of the page, or is editing it: what
+    /// they typed would be lost. Only the top frame's are seen.
+    const edits_script =
+        \\(() => {
+        \\  for (const e of document.querySelectorAll('input, textarea')) {
+        \\    if (e.type === 'checkbox' || e.type === 'radio') { if (e.checked !== e.defaultChecked) return true; }
+        \\    else if (!['hidden', 'submit', 'button', 'reset', 'image', 'file'].includes(e.type) && e.value !== e.defaultValue) return true;
+        \\  }
+        \\  for (const s of document.querySelectorAll('select:not([multiple])')) {
+        \\    const d = [...s.options].findIndex(o => o.defaultSelected);
+        \\    if (s.selectedIndex !== Math.max(d, 0)) return true;
+        \\  }
+        \\  return document.activeElement?.isContentEditable === true;
+        \\})()
+    ;
+
+    /// Asks `t`'s page whether the user typed into it, and unloads it if
+    /// not, and if it still may be.
+    fn askToUnload(app: *App, t: *Tab, why: UnloadReason) void {
+        const a = gpa.create(UnloadAsk) catch return;
+        a.* = .{ .app = app, .tab = t.id, .why = why };
+        t.unloading = true;
+        c.webkit_web_view_evaluate_javascript(t.web_view, edits_script, edits_script.len, "waystep-unload", null, null, &onEditsAnswer, a);
+    }
+
+    fn onEditsAnswer(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const a: *UnloadAsk = @ptrCast(@alignCast(data.?));
+        defer gpa.destroy(a);
+        const app = a.app;
+        var err: ?*c.GError = null;
+        const v = c.webkit_web_view_evaluate_javascript_finish(@ptrCast(src), res, &err);
+        // What cannot be asked, as with JavaScript off, may have edits.
+        const edited = if (v) |x| c.jsc_value_to_boolean(x) != 0 else true;
+        if (v) |x| c.g_object_unref(x);
+        if (err) |x| c.g_error_free(x);
+        const t = for (app.tabs.items) |x| {
+            if (x.id == a.tab) break x;
+        } else return;
+        t.unloading = false;
+        const now = c.g_get_monotonic_time();
+        if (edited) {
+            t.edited_at = now;
+            return;
+        }
+        if (!app.mayUnload(t, a.why, 0, now)) return;
+        app.unload(t, a.why, now);
+    }
+
+    /// Puts `t` to sleep as a tab from last time is, and ends its page's
+    /// process; shown, it loads again where it was.
+    fn unload(app: *App, t: *Tab, why: UnloadReason, now: i64) void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        const s = t.saved(arena.allocator()) catch return arena.deinit();
+        t.asleep = .{ .tab = s, .arena = arena };
+        switch (why) {
+            .hidden => std.log.info("unloaded {s}, hidden for {d} minutes", .{ s.uri, @divTrunc(now - t.hidden_since.?, std.time.us_per_min) }),
+            .memory => std.log.info("unloaded {s}, as memory is short", .{s.uri}),
+        }
+        c.webkit_web_view_terminate_web_process(t.web_view);
+        app.win.redraw();
     }
 
     fn keepClosed(app: *App, t: *const Tab, i: usize) !void {
@@ -2577,6 +2797,7 @@ pub const App = struct {
         // frame; the next one draws them.
         const titles = u.arena.allocator().alloc([]const u8, app.tabs.items.len) catch return ui.tabs.content(u, r, page_tabs);
         const marks = u.arena.allocator().alloc(ui.tabs.Mark, app.tabs.items.len) catch return ui.tabs.content(u, r, page_tabs);
+        const now = c.g_get_monotonic_time();
         for (titles, marks, app.tabs.items, 0..) |*s, *m, t, i| {
             s.* = t.title();
             const uri = t.uri();
@@ -2585,6 +2806,8 @@ pub const App = struct {
                 // The shown tab's is along the address field.
                 .progress = if (i != app.current and t.asleep == null and c.webkit_web_view_is_loading(t.web_view) != 0) @floatCast(c.webkit_web_view_get_estimated_load_progress(t.web_view)) else null,
                 .sound = t.sound(),
+                .microphone = t.marks(.microphone, now),
+                .camera = t.marks(.camera, now),
                 .pinned = t.pinned,
             };
         }
@@ -2818,7 +3041,7 @@ pub const App = struct {
                     c.XKB_KEY_equal, c.XKB_KEY_plus, c.XKB_KEY_KP_Add => return app.zoom(.in),
                     c.XKB_KEY_minus, c.XKB_KEY_KP_Subtract => return app.zoom(.out),
                     c.XKB_KEY_0, c.XKB_KEY_KP_0 => return app.zoom(.reset),
-                    c.XKB_KEY_w => return app.closeTab(app.current),
+                    c.XKB_KEY_w => return app.closeShownTab(),
                     c.XKB_KEY_Tab, c.XKB_KEY_Page_Down => return if (k.mods.shift and k.sym == c.XKB_KEY_Page_Down) app.shiftTab(true) else app.cycle(1),
                     c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Page_Up => return if (k.mods.shift and k.sym == c.XKB_KEY_Page_Up) app.shiftTab(false) else app.cycle(-1),
                     else => {},
@@ -2980,6 +3203,7 @@ pub const App = struct {
     fn onPageIcons(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
         const u = c.webkit_web_view_get_uri(wv) orelse return;
         t.app.favicons.set(std.mem.span(u), c.webkit_web_view_get_page_icons(wv));
+        t.changedHidden();
     }
 
     fn onProgress(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
@@ -3006,6 +3230,7 @@ pub const App = struct {
         // Leaving a page, WebKit empties its title before the address
         // changes: the visit keeps the title it had.
         if (u != null and title != null and title[0] != 0) app.history.setTitle(std.mem.span(u), std.mem.span(title));
+        t.changedHidden();
         if (app.tab() == t) app.updateTitle();
         app.win.redraw();
         if (app.addons) |e| if (title != null) addons.tabUpdated(e, t, .{ .title = std.mem.span(title) });
@@ -3014,6 +3239,12 @@ pub const App = struct {
     /// A page that arrived is a visit.
     fn onLoadChanged(wv: *c.WebKitWebView, event: c.WebKitLoadEvent, t: *Tab) callconv(.c) void {
         const app = t.app;
+        // Another page: what the last one did out of sight is forgotten.
+        if (event == c.WEBKIT_LOAD_STARTED) {
+            t.loaded_at = null;
+            t.changed_hidden = false;
+        }
+        if (event == c.WEBKIT_LOAD_FINISHED) t.loaded_at = c.g_get_monotonic_time();
         app.win.redraw();
         // The empty page in place of one that failed is not a visit.
         if (t.alternate) {
@@ -3388,7 +3619,24 @@ pub const App = struct {
         app.comeForward(token);
     }
 
-    fn onSound(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+    fn onSound(wv: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        if (c.webkit_web_view_is_playing_audio(wv) == 0) {
+            if (t.quiet_since == null) t.quiet_since = c.g_get_monotonic_time();
+        } else t.quiet_since = null;
+        t.app.win.redraw();
+    }
+
+    /// The page began or stopped recording from the microphone or the
+    /// camera. One stopping keeps its mark for a moment, and the timer
+    /// takes it away; one starting again keeps it with no end.
+    fn onCapture(_: *c.WebKitWebView, _: *c.GParamSpec, t: *Tab) callconv(.c) void {
+        const now = c.g_get_monotonic_time();
+        for (&t.capture, [_]Tab.Device{ .microphone, .camera }) |*k, d| {
+            const on = t.records(d);
+            if (k.on and !on) k.stopped = now;
+            k.on = on;
+        }
+        t.armLinger(now);
         t.app.win.redraw();
     }
 
@@ -3396,6 +3644,7 @@ pub const App = struct {
     /// tab after the page's, shown when WebKit says it is ready.
     fn onCreate(wv: *c.WebKitWebView, nav: *c.WebKitNavigationAction, t: *Tab) callconv(.c) ?*c.WebKitWebView {
         const nt = t.app.newTab(null, wv) catch return null;
+        t.shares_process = true;
         if (c.webkit_navigation_action_get_request(nav)) |r| addons.tabOpened(nt, cText(c.webkit_uri_request_get_uri(r)));
         return nt.web_view;
     }
@@ -3983,6 +4232,8 @@ pub const App = struct {
     /// The tab says so until the page is loaded again.
     fn onWebProcessTerminated(_: *c.WebKitWebView, reason: c.WebKitWebProcessTerminationReason, t: *Tab) callconv(.c) void {
         const app = t.app;
+        // Unloaded: it sleeps until it is shown.
+        if (reason == c.WEBKIT_WEB_PROCESS_TERMINATED_BY_API and t.asleep != null) return;
         std.log.warn("the web process for {s} ended ({s})", .{ t.uri(), if (reason == c.WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) "out of memory" else "crashed" });
         if (app.addons) |e| addons.tabCrashed(e, t);
         if (t.crashed == null) {
@@ -4377,6 +4628,7 @@ pub fn main(init: std.process.Init) !void {
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
     app.platform.full_changed = .{ .ctx = app, .f = App.onPageFullscreen };
+    _ = c.g_timeout_add_seconds(discard.check_seconds, &App.onUnloadCheck, app);
     desktop.watchNotifications(app, App.onNoteEvent);
     if (dataPath(init.environ_map, "filter-lists/x")) |p| {
         defer gpa.free(p);
@@ -4458,6 +4710,7 @@ test {
     _ = @import("start_page.zig");
     _ = @import("favicons.zig");
     _ = @import("session.zig");
+    _ = @import("discard.zig");
     _ = @import("desktop.zig");
     _ = @import("permissions.zig");
     _ = @import("load_error.zig");
