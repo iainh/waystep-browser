@@ -1207,8 +1207,11 @@ pub const App = struct {
         }
         // The web page in a well, then the find bar on its foot.
         // The bookmarks toolbar, when there are bookmarks and the settings
-        // show it here.
-        var top = y + bh + 4;
+        // show it here. Each bar has an etched line above it and 2 pixels
+        // either side, so its buttons sit midway between that line and
+        // the next one or the page; `top` is where the next line goes.
+        var top = y + bh + 2;
+        var page_top = top + 2;
         const th = u.theme.metrics.button_height;
         const bar_shown = switch (app.settings.bookmarks_bar) {
             .always => true,
@@ -1216,19 +1219,20 @@ pub const App = struct {
             .never => false,
         };
         if (bar_shown and app.bookmarks.items.items.len > 0) {
-            etchedLine(u, area.x, top - 2, area.w);
-            top += 1;
-            app.bookmarksBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
-            top += th + 4;
+            etchedLine(u, area.x, top, area.w);
+            app.bookmarksBar(.{ .x = area.x, .y = top + 4, .w = area.w, .h = th });
+            top += th + 6;
+            page_top = top;
         }
         // What the page asks for, over it.
         if (app.tab().asks.items.len > 0) {
-            etchedLine(u, area.x, top - 2, area.w);
-            top += 1;
-            app.askBar(.{ .x = area.x, .y = top, .w = area.w, .h = th });
+            etchedLine(u, area.x, top, area.w);
+            app.askBar(.{ .x = area.x, .y = top + 4, .w = area.w, .h = th });
             if (app.tabs.items.len == 0) return;
-            top += th + 4;
+            top += th + 6;
+            page_top = top;
         }
+        top = page_top;
         const find_h = if (app.find.open) th + 8 else 0;
         const well: Rect = .{ .x = area.x, .y = top, .w = area.w, .h = @max(2, area.y + area.h - top - find_h) };
         if (u.painting()) u.canvas().outline(well, pal.outline);
