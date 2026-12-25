@@ -4459,8 +4459,23 @@ pub fn connect(instance: anytype, signal: [:0]const u8, handler: anytype, data: 
 /// The browser's file `name`, its directory made: in $XDG_DATA_HOME,
 /// else ~/.local/share.
 pub fn dataPath(env: *const std.process.Environ.Map, name: []const u8) ?[:0]u8 {
-    const dir = if (env.get("XDG_DATA_HOME")) |d| (if (d.len > 0 and d[0] == '/') gpa.dupe(u8, d) catch return null else null) else null;
-    const base = dir orelse std.fmt.allocPrint(gpa, "{s}/.local/share", .{env.get("HOME") orelse return null}) catch return null;
+    return xdgPath(env, "XDG_DATA_HOME", ".local/share", name);
+}
+
+/// The browser's own folder in `$XDG_DATA_HOME` (`cache` false) or
+/// `$XDG_CACHE_HOME`, made if it is missing.
+fn ownDir(env: *const std.process.Environ.Map, cache: bool) ?[:0]u8 {
+    const p = if (cache) xdgPath(env, "XDG_CACHE_HOME", ".cache", "x") else dataPath(env, "x");
+    const path = p orelse return null;
+    defer gpa.free(path);
+    return gpa.dupeSentinel(u8, std.fs.path.dirname(path).?, 0) catch null;
+}
+
+/// `name` in the browser's folder under the base directory `xdg` names,
+/// else `$HOME/fallback`, with each directory on the way made.
+fn xdgPath(env: *const std.process.Environ.Map, xdg: []const u8, fallback: []const u8, name: []const u8) ?[:0]u8 {
+    const dir = if (env.get(xdg)) |d| (if (d.len > 0 and d[0] == '/') gpa.dupe(u8, d) catch return null else null) else null;
+    const base = dir orelse std.fmt.allocPrint(gpa, "{s}/{s}", .{ env.get("HOME") orelse return null, fallback }) catch return null;
     defer gpa.free(base);
     const path = std.fmt.allocPrintSentinel(gpa, "{s}/waystep-browser/{s}", .{ base, name }, 0) catch return null;
     // Each directory on the way, as mkdir -p.
@@ -4589,7 +4604,17 @@ pub fn main(init: std.process.Init) !void {
     };
     connect(ctx, "initialize-web-process-extensions", &App.onInitExtensions, app);
     connect(ctx, "initialize-notification-permissions", &App.onInitNotifications, app);
-    app.net = (if (private) c.webkit_network_session_new_ephemeral() else c.webkit_network_session_get_default()) orelse return error.NoNetworkSession;
+    app.net = (if (private) c.webkit_network_session_new_ephemeral() else net: {
+        // Left to itself, WebKit names the folders for the sites' storage
+        // and caches after the program's name as GLib knows it, which
+        // has changed under the browser before and left the sites' data
+        // behind in another folder: so the browser names its own.
+        const data = ownDir(init.environ_map, false);
+        defer if (data) |d| gpa.free(d);
+        const cache = ownDir(init.environ_map, true);
+        defer if (cache) |d| gpa.free(d);
+        break :net c.webkit_network_session_new(if (data) |d| d.ptr else null, if (cache) |d| d.ptr else null);
+    }) orelse return error.NoNetworkSession;
     app.applyWebSettings();
     app.watchSettings();
     ui.scroller_arrows.* = .read(gpa, init.io, init.environ_map);
