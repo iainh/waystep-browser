@@ -1,7 +1,8 @@
 //! The name and password a server or a proxy asks for (HTTP
 //! authentication), drawn over the page as its script dialogs are. The
 //! page waits for the answer; what is typed is kept until the browser
-//! quits.
+//! quits, or, with Remember checked, in the keyring, when WebKit was
+//! built to keep logins there and the window is not private.
 
 const std = @import("std");
 const c = @import("c");
@@ -14,6 +15,8 @@ const gpa = std.heap.c_allocator;
 
 pub const user_id = Id.of("auth-user", 0);
 pub const password_id = Id.of("auth-password", 0);
+const remember_id = Id.of("auth-remember", 0);
+const remember_label = "Remember this username and password";
 
 fn text(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
@@ -24,6 +27,9 @@ pub const AuthDialog = struct {
     user: ui.TextField,
     password: ui.TextField,
     message: []u8,
+    /// Remember can be checked, and is.
+    can_remember: bool,
+    remember: bool,
 
     /// Takes `r` to answer later. `secure`: the page came over TLS;
     /// `name`: the one typed last time, empty when none was.
@@ -34,12 +40,20 @@ pub const AuthDialog = struct {
         const realm = text(c.webkit_authentication_request_get_realm(r));
         const proxy = c.webkit_authentication_request_is_for_proxy(r) != 0;
         const field = ui.TextField.init(u.theme.fonts.normal, .{ .h = u.theme.metrics.field_height });
+        // The login kept for the site, which the server turned down
+        // when this is a retry: its name is given again, and what is
+        // typed is kept in its place.
+        const kept = c.webkit_authentication_request_get_proposed_credential(r);
+        defer if (kept) |k| c.webkit_credential_free(k);
+        const kept_name = if (kept) |k| text(c.webkit_credential_get_username(k)) else "";
         a.* = .{
+            .can_remember = c.webkit_authentication_request_can_save_credentials(r) != 0,
+            .remember = kept != null,
             .request = @ptrCast(@alignCast(c.g_object_ref(r))),
             .user = field,
             .password = field,
-            .message = std.fmt.allocPrint(gpa, "{s}{s}{s} asks for a name and password{s}{s}{s}.{s}", .{
-                if (c.webkit_authentication_request_is_retry(r) != 0) "That name and password were not accepted. " else "",
+            .message = std.fmt.allocPrint(gpa, "{s}{s}{s} asks for a username and password{s}{s}{s}.{s}", .{
+                if (c.webkit_authentication_request_is_retry(r) != 0) "That username and password were not accepted. " else "",
                 if (proxy) "The proxy " else "",
                 host,
                 if (realm.len > 0) " for \u{201c}" else "",
@@ -53,7 +67,7 @@ pub const AuthDialog = struct {
         };
         a.password.secure = true;
         // After a mistake in the password, only that is typed again.
-        if (c.webkit_authentication_request_is_retry(r) != 0) a.user.setText(gpa, name) catch {};
+        if (c.webkit_authentication_request_is_retry(r) != 0) a.user.setText(gpa, if (kept_name.len > 0) kept_name else name) catch {};
         return a;
     }
 
@@ -71,7 +85,9 @@ pub const AuthDialog = struct {
             std.crypto.secureZero(u8, pass_z);
             gpa.free(pass_z);
         }
-        const k = c.webkit_credential_new(name.ptr, pass_z.ptr, c.WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
+        // WebKit keeps a permanent one in the keyring once the server
+        // accepts it.
+        const k = c.webkit_credential_new(name.ptr, pass_z.ptr, if (a.can_remember and a.remember) c.WEBKIT_CREDENTIAL_PERSISTENCE_PERMANENT else c.WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
         defer c.webkit_credential_free(k);
         c.webkit_authentication_request_authenticate(a.request, k);
     }
@@ -96,7 +112,8 @@ pub const AuthDialog = struct {
         const w = @divTrunc(440 * m.row_height, 20);
         const text_h = u.wrapHeight(null, @min(w, page.w - 24) - 24, a.message);
         const margin = ui.Context.dialog_margin;
-        return ui.Context.dialogRect(page, w, margin + m.line_height + 8 + text_h + 12 + 2 * (m.field_height + 8) + 4 + m.button_height + margin);
+        const check_h = if (a.can_remember) m.button_height + 8 else 0;
+        return ui.Context.dialogRect(page, w, margin + m.line_height + 8 + text_h + 12 + 2 * (m.field_height + 8) + check_h + 4 + m.button_height + margin);
     }
 
     /// Draws and handles it at `r`, taking the pass's event.
@@ -115,9 +132,9 @@ pub const AuthDialog = struct {
         u.label(.{ .x = r.x + 12, .y = y, .w = r.w - 24, .h = text_h }, a.message, .{ .wrap = true });
         y += text_h + 12;
         const x = r.x + ui.Context.dialog_margin;
-        const lw = @max(ui.textWidth(f, "Name"), ui.textWidth(f, "Password")) + 12;
+        const lw = @max(ui.textWidth(f, "Username"), ui.textWidth(f, "Password")) + 12;
         var submitted = false;
-        inline for (.{ .{ "Name", user_id, "user" }, .{ "Password", password_id, "password" } }) |row| {
+        inline for (.{ .{ "Username", user_id, "user" }, .{ "Password", password_id, "password" } }) |row| {
             if (u.painting()) u.text(f, x, y + @divTrunc(m.field_height - @as(i32, @intCast(f.height)), 2), u.theme.palette.black, row[0]);
             if (try u.textField(row[1], &@field(a, row[2]), .{ .x = x + lw, .y = y, .w = r.w - 2 * ui.Context.dialog_margin - lw, .h = m.field_height }, .{}) == .submitted) {
                 // Return in the name goes on to the password.
@@ -128,6 +145,7 @@ pub const AuthDialog = struct {
             }
             y += m.field_height + 8;
         }
+        if (a.can_remember) _ = u.checkBox(remember_id, .{ .x = x + lw, .y = y, .w = u.checkWidth(remember_label), .h = m.button_height }, remember_label, &a.remember);
         const answer = u.dialogButtons(.of("auth", 0), r, "Sign In", "Cancel", .{});
         return if (submitted) .ok else answer;
     }

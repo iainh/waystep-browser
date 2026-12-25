@@ -3334,6 +3334,15 @@ pub const App = struct {
             else => {},
         }
         t.forgetAuth();
+        // The login kept for the site signs in, unless the server just
+        // turned it down.
+        if (c.webkit_authentication_request_is_retry(req) == 0) if (c.webkit_authentication_request_get_proposed_credential(req)) |k| {
+            defer c.webkit_credential_free(k);
+            if (c.webkit_credential_has_password(k) != 0) {
+                c.webkit_authentication_request_authenticate(req, k);
+                return 1;
+            }
+        };
         const so = c.webkit_authentication_request_get_security_origin(req);
         const secure = so != null and std.mem.eql(u8, cText(c.webkit_security_origin_get_protocol(so)), "https");
         if (so != null) c.webkit_security_origin_unref(so);

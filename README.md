@@ -209,8 +209,14 @@ program, such as a mail address, asks in the same bar first.
 
 A page that cannot be loaded says why, with Try Again. One whose
 certificate is not trusted says what is wrong with it, and Continue
-Anyway opens it all the same. A site that wants a name and password
-asks for them in a dialog over the page.
+Anyway opens it all the same. A site that wants a username and password
+asks for them in a dialog over the page. With its Remember this username
+and password checked, the browser signs in to that site by itself
+from then on, and asks again only when the site turns them down. The
+logins are kept in the desktop's keyring (the Secret Service, such as
+GNOME Keyring), where its own tools list and delete them; the box shows
+only when WebKit was built with libsecret (see Building), and never in
+a private window.
 
 A page can cover the screen, as videos do, and Escape always takes it
 back. While the window itself covers the screen, the toolbar shows
@@ -459,7 +465,9 @@ fetches at the version `build.zig.zon` pins (`zig build --fork=../wstk`
 uses a checkout instead), and
 WPE WebKit 2.54 or later built with the WPEPlatform API
 (`wpe-webkit-2.0`, found with pkg-config). On Gentoo, `net-libs/wpewebkit`
-from the extras overlay provides it.
+from the extras overlay provides it. To remember the names and
+passwords sites ask for, WebKit must be built with
+`-DUSE_LIBSECRET=ON` (the ebuild's `keyring` flag).
 
 ```sh
 zig build -Doptimize=ReleaseSafe --prefix /usr/local install
