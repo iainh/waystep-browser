@@ -4661,6 +4661,11 @@ pub fn main(init: std.process.Init) !void {
     if (!private) app.suggester = kagi.Suggester.create(app, App.onSuggestions) catch null;
     try app.glib.attach(app.disp);
     try app.platform.init(app.disp, app.win);
+    // Pages' system-ui family is the desktop's font, as in GTK programs.
+    if (toolkit.gtk_settings.readFontName(gpa, init.io, init.environ_map, home orelse "/")) |name| {
+        defer gpa.free(name);
+        app.platform.setFont(name);
+    }
     app.platform.full_changed = .{ .ctx = app, .f = App.onPageFullscreen };
     _ = c.g_timeout_add_seconds(discard.check_seconds, &App.onUnloadCheck, app);
     desktop.watchNotifications(app, App.onNoteEvent);

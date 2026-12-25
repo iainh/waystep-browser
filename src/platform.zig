@@ -89,6 +89,15 @@ pub const Platform = struct {
         selectionChanged(self);
     }
 
+    /// Gives pages the desktop's font, a Pango name such as "Noto Sans
+    /// 10", for their system-ui family. WebKit's web processes take it
+    /// when they start, so it is set before any page loads.
+    pub fn setFont(self: *Platform, pango: []const u8) void {
+        const z = gpa.dupeSentinel(u8, pango, 0) catch return;
+        defer gpa.free(z);
+        _ = c.wpe_settings_set_string(c.wpe_display_get_settings(self.display), c.WPE_SETTING_FONT_NAME, z.ptr, c.WPE_SETTINGS_SOURCE_APPLICATION, null);
+    }
+
     /// Puts pages at `r` of the window, laid out, at the window's scale,
     /// telling WebKit when either changed. Pages not shown are sized
     /// too, so they are ready when they are.

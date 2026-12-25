@@ -225,7 +225,9 @@ when the pointer comes to the top edge.
 What a page copies other programs can paste, and the other way round.
 Spelling is checked as you type in the language of your locale, when
 Enchant has its dictionary; a right click on a word underlined offers
-others.
+others. Pages that ask for the system's font (`system-ui`) get the
+desktop's, GTK's `gtk-font-name`, as the browser found it when it
+started.
 
 The find bar along the foot of the window searches the page, ignoring
 case and going round the end, and counts the matches. Return goes to
