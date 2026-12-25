@@ -1,6 +1,7 @@
 //! The Settings window: a window of its own beside the browser's, with
-//! a list of sections down its left side (General, Search, Privacy and,
-//! but in a private window, Add-ons) and the one chosen beside it. Each
+//! a list of sections down its left side (General, Search, Privacy,
+//! Website Data and, but in a private window, Add-ons) and the one chosen
+//! beside it. Each
 //! change is kept as it is made. Escape or Ctrl+W closes it and Ctrl+Q
 //! quits. In a private window it shows the settings but changes none.
 
@@ -15,14 +16,15 @@ const main = @import("main.zig");
 const App = main.App;
 const settings = @import("settings.zig");
 const addons_page = @import("addons_page.zig");
+const site_data_page = @import("site_data_page.zig");
 const downloads = @import("downloads.zig");
 const icons = @import("icons.zig");
 
 const gpa = std.heap.c_allocator;
 
-pub const Section = enum { general, search, privacy, addons };
-const titles = [_][]const u8{ "General", "Search", "Privacy", "Add-ons" };
-const section_icons = [_]icons.Name{ .@"preferences-system", .@"system-search", .@"preferences-system-privacy", .@"package-x-generic" };
+pub const Section = enum { general, search, privacy, site_data, addons };
+const titles = [_][]const u8{ "General", "Search", "Privacy", "Website Data", "Add-ons" };
+const section_icons = [_]icons.Name{ .@"preferences-system", .@"system-search", .@"preferences-system-privacy", .@"drive-harddisk", .@"package-x-generic" };
 
 const side_w = 150;
 
@@ -33,6 +35,7 @@ pub const Window = struct {
     section: Section,
     page: settings.Page,
     addons: addons_page.Page,
+    site_data: site_data_page.Page,
 
     /// Opens it at `section`.
     pub fn open(app: *App, section: Section) !*Window {
@@ -45,6 +48,7 @@ pub const Window = struct {
             .section = section,
             .page = undefined,
             .addons = undefined,
+            .site_data = undefined,
         };
         errdefer w.ui.deinit();
         w.ui.theme.palette = app.ui.theme.palette;
@@ -52,6 +56,8 @@ pub const Window = struct {
         errdefer w.page.deinit(gpa);
         w.addons = try addons_page.Page.init(gpa, &w.ui);
         errdefer w.addons.deinit(gpa);
+        w.site_data = .init(&w.ui, c.webkit_network_session_get_website_data_manager(app.net).?);
+        errdefer w.site_data.deinit();
         if (section == .addons and app.addons == null) w.section = .general;
         w.win = try app.disp.window(.{
             .ctx = w,
@@ -64,6 +70,8 @@ pub const Window = struct {
         w.win.setMinSize(560, 420);
         // Placed over the browser's window, as its dialog.
         w.win.setParent(app.win);
+        w.site_data.win = w.win;
+        if (w.section == .site_data) w.site_data.refresh();
         return w;
     }
 
@@ -77,6 +85,7 @@ pub const Window = struct {
         if (section == .addons and w.app.addons == null) return;
         w.section = section;
         w.app.settings_section = section;
+        if (section == .site_data) w.site_data.refresh();
         w.ui.focus = null;
         w.win.redraw();
     }
@@ -120,6 +129,7 @@ pub const Window = struct {
                 if (out == .close) return app.disp.closeLater(w.win);
                 app.addonsOutcome(&w.addons, out);
             },
+            .site_data => if (try w.site_data.pass(u, area) == .close) return app.disp.closeLater(w.win),
             else => |s| {
                 const def = downloads.defaultDir();
                 defer if (def) |d| gpa.free(d);
@@ -130,6 +140,7 @@ pub const Window = struct {
                 };
                 const out = try w.page.pass(u, area, sec, &app.settings, def orelse "", app.private);
                 if (out == .close) return app.disp.closeLater(w.win);
+                if (out == .manage_data) return w.show(.site_data);
                 app.settingsOutcome(&w.page, out);
             },
         }
@@ -173,6 +184,7 @@ pub const Window = struct {
         w.win.destroy();
         w.page.deinit(gpa);
         w.addons.deinit(gpa);
+        w.site_data.deinit();
         w.ui.deinit();
         gpa.destroy(w);
         app.settings_window = null;

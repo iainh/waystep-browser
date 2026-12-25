@@ -376,7 +376,7 @@ pub const Page = struct {
 
     /// `changed`: `s` was changed, to be saved and applied; `zoom` gives
     /// the level pages opened at before.
-    pub const Outcome = union(enum) { none, close, changed, zoom: f64, clear_data, clear_permissions };
+    pub const Outcome = union(enum) { none, close, changed, zoom: f64, clear_data, clear_permissions, manage_data };
 
     /// Draws `section` in `r` and handles the pass's event, changing `s`.
     /// While `locked`, as in a private window, nothing can be changed.
@@ -531,6 +531,9 @@ pub const Page = struct {
                 u.text(f, x, y + ty, pal.black, "Website data");
                 const clear = "Clear Cookies and Website Data Now";
                 if (u.button(Id.of("settings-clear-data", 0), .{ .x = x + lw, .y = y, .w = u.buttonWidth(clear, 120), .h = bh }, clear, .{ .enabled = !locked })) out = .clear_data;
+                y += bh + 8;
+                const manage = "Manage Website Data…";
+                if (u.button(Id.of("settings-manage-data", 0), .{ .x = x + lw, .y = y, .w = u.buttonWidth(manage, 120), .h = bh }, manage, .{})) out = .manage_data;
                 y += bh + 14;
                 u.text(f, x, y + ty, pal.black, "Permissions");
                 const ask = "Have Sites Ask Again";

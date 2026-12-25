@@ -264,7 +264,7 @@ Escape or Close goes back to the page. The list is kept in
 
 Ctrl+, or the menu's Settings opens the Settings window beside the
 browser's, at the section it last showed; a list down its left side
-goes between General, Search, Privacy and Add-ons. Each change is kept
+goes between General, Search, Privacy, Website Data and Add-ons. Each change is kept
 as it is made: there is no Save. General sets whether a start with no
 addresses opens the tabs from last time (on at first; while it is
 off, the tabs are not kept at all), the home page, which a new window
@@ -291,7 +291,13 @@ history and bookmarks stay. Otherwise sites keep you signed in from
 one start to the next, their cookies kept in
 `$XDG_DATA_HOME/waystep-browser/cookies.sqlite` and their storage
 beside it, their caches in `$XDG_CACHE_HOME/waystep-browser`
-(`~/.cache` when unset). Escape or Ctrl+W closes the window. While
+(`~/.cache` when unset). Website Data, which Privacy's Manage Website
+Data… also opens, lists each site that keeps cookies, storage or
+cached files and which of them it keeps; its Remove forgets them,
+signing you out of that site alone, a field narrows the list to the
+sites whose names have the text typed, and Remove All forgets every
+site listed. In a private window it lists that window's sites. Escape
+or Ctrl+W closes the window. While
 there is a home page, a Home button after Reload goes to it. Private
 windows use the same settings, and their Settings window shows them
 but changes none. They are kept in

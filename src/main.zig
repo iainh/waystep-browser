@@ -2380,7 +2380,7 @@ pub const App = struct {
     /// Keeps and applies what the Settings window changed.
     pub fn settingsOutcome(app: *App, p: *settings.Page, out: settings.Page.Outcome) void {
         switch (out) {
-            .none, .close => return,
+            .none, .close, .manage_data => return,
             .clear_permissions => {
                 app.permissions.clear();
                 p.note = "Sites will ask again before they use your camera, your location and the like.";
