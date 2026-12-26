@@ -7,8 +7,8 @@
         // wstk, the WayStep Toolkit. To build against a local checkout,
         // run zig build --fork=../wstk.
         .wstk = .{
-            .url = "git+https://github.com/iainh/wstk?ref=v0.11.0#cd9ad4526cd4ce42186dece2670ec37822c76d01",
-            .hash = "wstk-0.11.0--GnrrXbWGABO_GEIvihEqfV3GtvPzpblT_ocYYbY9Ko5",
+            .url = "git+https://github.com/iainh/wstk?ref=v0.12.0#35a8d7d462dea8f1e3e36079e19b5f7b7db65cc3",
+            .hash = "wstk-0.12.0--GnrrfTWGAD3JezidgFVORRSwmetMqccAlQHxZ9-w7xk",
         },
     },
     .paths = .{
