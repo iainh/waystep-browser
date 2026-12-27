@@ -80,6 +80,9 @@ pub const Platform = struct {
         _ = c.wpe_settings_set_boolean(c.wpe_display_get_settings(self.display), c.WPE_SETTING_CREATE_VIEWS_WITH_A_TOPLEVEL, 0, c.WPE_SETTINGS_SOURCE_APPLICATION, null);
         // Pages' scrollbars stay shown, as the toolkit's scrollers do.
         _ = c.wpe_settings_set_boolean(c.wpe_display_get_settings(self.display), c.WPE_SETTING_OVERLAY_SCROLLBARS, 0, c.WPE_SETTINGS_SOURCE_APPLICATION, null);
+        // WPE defaults to slight hinting. Unhinted outlines let Skia keep
+        // fractional advances when the page is scaled to device pixels.
+        _ = c.wpe_settings_set_byte(c.wpe_display_get_settings(self.display), c.WPE_SETTING_FONT_HINTING_STYLE, c.WPE_SETTINGS_HINTING_STYLE_NONE, c.WPE_SETTINGS_SOURCE_APPLICATION, null);
         var err: ?*c.GError = null;
         if (c.wpe_display_connect(self.display, &err) == 0) {
             if (err) |e| c.g_error_free(e);
